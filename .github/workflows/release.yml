@@ -11,10 +11,10 @@ permissions:
 jobs:
   verify:
     name: Verify Release Tag and Checks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Verify tag matches Cargo.toml version
         run: |
@@ -42,10 +42,14 @@ jobs:
         run: cargo test --locked
 
       - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
+        uses: DeterminateSystems/nix-installer-action@v23
 
       - name: Configure Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@main
+        uses: DeterminateSystems/magic-nix-cache-action@v15
+        with:
+          use-flakehub: false
+          use-gha-cache: true
+        continue-on-error: true
 
       - name: Run Nix flake checks
         run: nix flake check -L
@@ -59,12 +63,12 @@ jobs:
       matrix:
         include:
           - target: x86_64-linux
-            os: ubuntu-latest
+            os: ubuntu-24.04
           - target: aarch64-linux
             os: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux build dependencies
         run: |
@@ -98,7 +102,7 @@ jobs:
           tar -C dist -czf "dist/${base}.tar.gz" "${base}"
 
       - name: Upload release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pacer-${{ matrix.target }}
           path: dist/pacer-*.tar.gz
@@ -112,7 +116,7 @@ jobs:
       contents: write
     steps:
       - name: Download release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -124,7 +128,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           body: |
             > **Installation notes**: NixOS users should install via the flake (`github:weiren2/nix-pacer`). Standalone Linux release archives dynamically link `glibc >= 2.39` and `libsqlite3`.
