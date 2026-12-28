@@ -1,0 +1,604 @@
+use std::io::{self, Write};
+
+use crate::types::{DrainTarget, PressureBand, UiEvent, UiSink, UiSnapshot};
+use crate::ui::{
+    collect_build_badges, first_non_empty_line, format_bytes, format_drain_target, format_duration,
+    format_ram_status, format_swap_status, pressure_badge, truncate_chars,
+};
+
+const MAX_DISPLAYED_ACTIVE: usize = 8;
+const DEFAULT_WIDTH: usize = 100;
+
+/// Inline ANSI progress footer pinned below scrolling event lines (preserving Ghostty/tmux scrollback).
+pub struct AnsiUi<W: Write + Send = io::Stderr> {
+    writer: W,
+    width: usize,
+    dynamic_width: bool,
+    footer_lines: usize,
+    last_snapshot: Option<UiSnapshot>,
+    finished: bool,
+}
+
+impl AnsiUi<io::Stderr> {
+    pub fn stderr() -> Self {
+        Self {
+            writer: io::stderr(),
+            width: detect_terminal_width().max(40),
+            dynamic_width: true,
+            footer_lines: 0,
+            last_snapshot: None,
+            finished: false,
+        }
+    }
+}
+
+impl<W: Write + Send> AnsiUi<W> {
+    pub fn with_writer(writer: W, width: usize) -> Self {
+        Self {
+            writer,
+            width: width.max(40),
+            dynamic_width: false,
+            footer_lines: 0,
+            last_snapshot: None,
+            finished: false,
+        }
+    }
+
+    fn clear_footer(&mut self) {
+        if self.footer_lines > 0 {
+            let _ = write!(self.writer, "\r\x1b[{}A\x1b[J", self.footer_lines);
+            self.footer_lines = 0;
+        }
+    }
+
+    fn draw_footer(&mut self) {
+        if self.dynamic_width {
+            self.width = detect_terminal_width().max(40);
+        }
+        let Some(snapshot) = &self.last_snapshot else {
+            return;
+        };
+        let lines = render_footer_lines(snapshot, self.width);
+        // Hide cursor only across the atomic redraw so even SIGKILL between ticks leaves it visible.
+        let _ = write!(self.writer, "\x1b[?25l");
+        for line in &lines {
+            let _ = writeln!(self.writer, "{line}\x1b[K");
+        }
+        let _ = write!(self.writer, "\x1b[?25h");
+        let _ = self.writer.flush();
+        self.footer_lines = lines.len();
+    }
+}
+
+impl<W: Write + Send> UiSink for AnsiUi<W> {
+    fn on_event(&mut self, event: &UiEvent) {
+        if self.finished {
+            return;
+        }
+        // Phase updates refresh the pinned footer in place to avoid flooding scrollback.
+        if let UiEvent::BuildPhase {
+            drv_path, phase, ..
+        } = event
+        {
+            if let Some(snap) = &mut self.last_snapshot
+                && let Some(active) = snap
+                    .active_builds
+                    .iter_mut()
+                    .find(|b| &b.drv_path == drv_path)
+            {
+                active.phase = Some(phase.clone());
+                self.clear_footer();
+                self.draw_footer();
+            }
+            return;
+        }
+
+        self.clear_footer();
+        if let Some(line) = format_event_line(event) {
+            let _ = writeln!(self.writer, "{line}");
+        }
+        if matches!(event, UiEvent::RunFinished { .. }) {
+            let _ = self.writer.flush();
+        } else {
+            self.draw_footer();
+        }
+    }
+
+    fn on_snapshot(&mut self, snapshot: &UiSnapshot) {
+        if self.finished {
+            return;
+        }
+        self.clear_footer();
+        self.last_snapshot = Some(snapshot.clone());
+        self.draw_footer();
+    }
+
+    fn finish(&mut self) {
+        if !self.finished {
+            self.clear_footer();
+            let _ = write!(self.writer, "\x1b[0m\x1b[?25h");
+            let _ = self.writer.flush();
+            self.finished = true;
+        }
+    }
+}
+
+impl<W: Write + Send> Drop for AnsiUi<W> {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn band_color(band: PressureBand) -> &'static str {
+    match band {
+        PressureBand::Green => "\x1b[1;32m",
+        PressureBand::Yellow => "\x1b[1;33m",
+        PressureBand::Red => "\x1b[1;31m",
+        PressureBand::Critical => "\x1b[1;41;97m",
+    }
+}
+
+pub fn render_footer_lines(snapshot: &UiSnapshot, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let badge_text = format!("[{}]", pressure_badge(snapshot.pressure_band));
+    let badge_colored = format!(
+        "{}{}\x1b[0m",
+        band_color(snapshot.pressure_band),
+        badge_text
+    );
+
+    let failed_part = if snapshot.failed > 0 {
+        format!(" (Failed {})", snapshot.failed)
+    } else {
+        String::new()
+    };
+    let pruned_part = if snapshot.pruned > 0 {
+        format!(" (Pruned {})", snapshot.pruned)
+    } else {
+        String::new()
+    };
+
+    let ram_part = format_ram_status(snapshot);
+    let swap_part = format_swap_status(snapshot)
+        .map(|s| format!(" | {s}"))
+        .unwrap_or_default();
+
+    let status_rest = format!(
+        " RAM {ram_part}{swap_part} | Cores {}/{} | Done {}/{}{}{} | {}",
+        snapshot.cores_used,
+        snapshot.core_budget,
+        snapshot.realized,
+        snapshot.total_nodes,
+        failed_part,
+        pruned_part,
+        format_duration(snapshot.elapsed_sec),
+    );
+    let max_rest = width.saturating_sub(badge_text.len());
+    lines.push(format!(
+        "{badge_colored}{}",
+        truncate_chars(&status_rest, max_rest)
+    ));
+
+    if let Some(drain) = format_drain_target(&snapshot.drain_target) {
+        let plain = format!("  -> Drain: {drain}");
+        lines.push(format!("\x1b[33m{}\x1b[0m", truncate_chars(&plain, width)));
+    }
+
+    for build in snapshot.active_builds.iter().take(MAX_DISPLAYED_ACTIVE) {
+        let phase = build.phase.as_deref().unwrap_or("starting");
+        let retry_tag = if build.attempt > 1 {
+            format!(" #{}", build.attempt)
+        } else {
+            String::new()
+        };
+        let badges = collect_build_badges(build.accelerator, false, build.is_mem_heavy);
+        let label = if badges.is_empty() {
+            build.mode.as_str().to_owned()
+        } else {
+            format!("{}, {}", build.mode, badges.join(", "))
+        };
+        let plain = format!(
+            "  * {} [{}] {}c{} | {} | {} | {}",
+            build.pkg_key,
+            label,
+            build.cores,
+            retry_tag,
+            phase,
+            format_bytes(build.live_commit_bytes),
+            format_duration(build.elapsed_sec),
+        );
+        lines.push(truncate_chars(&plain, width));
+    }
+
+    if snapshot.active_builds.len() > MAX_DISPLAYED_ACTIVE {
+        let extra = snapshot.active_builds.len() - MAX_DISPLAYED_ACTIVE;
+        lines.push(format!("\x1b[2m  ... +{extra} more active\x1b[0m"));
+    }
+
+    lines
+}
+
+fn format_event_line(event: &UiEvent) -> Option<String> {
+    let line = match event {
+        UiEvent::PlanReady { to_build, to_fetch } => {
+            format!("\x1b[1;36mPLAN\x1b[0m   {to_build} to build, {to_fetch} to fetch")
+        }
+        UiEvent::BuildStarted {
+            pkg_key,
+            mode,
+            mode_source,
+            accelerator,
+            quiet_host,
+            is_mem_heavy,
+            cores,
+            attempt,
+            ..
+        } => {
+            let attempt_str = if *attempt > 1 {
+                format!(" (attempt {attempt})")
+            } else {
+                String::new()
+            };
+            let badges = collect_build_badges(*accelerator, *quiet_host, *is_mem_heavy);
+            let meta_tag = if badges.is_empty() {
+                format!("{mode}/{mode_source}")
+            } else {
+                format!("{mode}/{mode_source}, {}", badges.join(", "))
+            };
+            format!("\x1b[34mSTART\x1b[0m  {pkg_key} [{meta_tag}] {cores}c{attempt_str}")
+        }
+        UiEvent::BuildPhase { .. } => return None,
+        UiEvent::BuildSucceeded {
+            pkg_key,
+            wall_sec,
+            peak_mem_bytes,
+            ..
+        } => {
+            let mem = peak_mem_bytes
+                .map(|b| format!(", peak {}", format_bytes(b)))
+                .unwrap_or_default();
+            format!(
+                "\x1b[32mOK\x1b[0m     {pkg_key} ({}{mem})",
+                format_duration(*wall_sec)
+            )
+        }
+        UiEvent::BuildFailed {
+            pkg_key,
+            report,
+            will_retry,
+            next_cores,
+            ..
+        } => {
+            let action = if *will_retry {
+                match next_cores {
+                    Some(c) => format!("retrying solo @ {c}c"),
+                    None => "retrying".to_owned(),
+                }
+            } else {
+                "permanent".to_owned()
+            };
+            let color = if *will_retry {
+                "\x1b[33m"
+            } else {
+                "\x1b[1;31m"
+            };
+            let excerpt = first_non_empty_line(&report.excerpt);
+            let detail = if excerpt.is_empty() {
+                String::new()
+            } else {
+                format!(": {excerpt}")
+            };
+            format!(
+                "{color}FAIL\x1b[0m   {pkg_key} [{}] exit={} ({action}){detail}",
+                report.class, report.exit_code
+            )
+        }
+        UiEvent::BuildPreempted {
+            pkg_key, reason, ..
+        } => format!("\x1b[33mPREEMPT\x1b[0m {pkg_key}: {reason}"),
+        UiEvent::NodesPruned { failed_drv, count } => {
+            format!(
+                "\x1b[31mPRUNED\x1b[0m {count} dependent(s) blocked by {}",
+                failed_drv.drv_name()
+            )
+        }
+        UiEvent::PressureChanged { from, to } => format!(
+            "{}PRESSURE\x1b[0m {} -> {}",
+            band_color(*to),
+            pressure_badge(*from),
+            pressure_badge(*to)
+        ),
+        UiEvent::DrainStateChanged { target } => match target {
+            DrainTarget::None => "\x1b[32mDRAIN\x1b[0m  cleared".to_owned(),
+            _ => format!(
+                "\x1b[33mDRAIN\x1b[0m  {}",
+                format_drain_target(target).unwrap_or_default()
+            ),
+        },
+        UiEvent::ProfileNotice {
+            pkg_key,
+            current_mode,
+            observed_mode,
+            confidence,
+        } => format!(
+            "\x1b[36mPROFILE\x1b[0m {pkg_key}: {current_mode} -> observed {observed_mode} (conf {:.0}%)",
+            confidence * 100.0
+        ),
+        UiEvent::Warning { message } => format!("\x1b[33mWARN\x1b[0m   {message}"),
+        UiEvent::RunFinished {
+            outcome,
+            realized,
+            failed,
+            pruned,
+            elapsed_sec,
+        } => format!(
+            "\x1b[1mDONE\x1b[0m   outcome={outcome} realized={realized} failed={failed} pruned={pruned} elapsed={}",
+            format_duration(*elapsed_sec)
+        ),
+    };
+    Some(line)
+}
+
+fn detect_terminal_width() -> usize {
+    #[cfg(unix)]
+    {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut ws) };
+        if rc == 0 && ws.ws_col >= 40 {
+            return usize::from(ws.ws_col);
+        }
+    }
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&c| c >= 40)
+        .unwrap_or(DEFAULT_WIDTH)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::types::{
+        Accelerator, ActiveBuildSummary, DrvPath, FailureClass, FailureReport, GIB, ModeSource,
+        OomAttributionSource, PkgKey, RunOutcome, ScheduleMode,
+    };
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl SharedBuf {
+        fn contents(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn sample_snapshot() -> UiSnapshot {
+        UiSnapshot {
+            total_nodes: 20,
+            realized: 5,
+            failed: 1,
+            pruned: 2,
+            ready: 4,
+            pending: 7,
+            pressure_band: PressureBand::Yellow,
+            drain_target: DrainTarget::Exclusive(DrvPath::from(
+                "/nix/store/0123456789abcdef0123456789abcdef-firefox-unwrapped-135.0.drv",
+            )),
+            effective_ram_bytes: 48 * GIB,
+            admit_budget_bytes: 32 * GIB,
+            mem_avail_bytes: 95 * GIB,
+            zfs_present: true,
+            arc_reclaimable_bytes: 32 * GIB,
+            disk_swap_used_ratio: Some(0.10),
+            zram_used_ratio: None,
+            psi_mem_some10: 12.0,
+            psi_mem_full10: 1.5,
+            psi_io_full10: 5.0,
+            cores_used: 16,
+            core_budget: 28,
+            active_builds: vec![ActiveBuildSummary {
+                drv_path: DrvPath::from(
+                    "/nix/store/0123456789abcdef0123456789abcdef-python3-torch-2.6.drv",
+                ),
+                pkg_key: PkgKey::from("python3-torch+cuda"),
+                mode: ScheduleMode::Parallel,
+                accelerator: Accelerator::Cuda,
+                is_mem_heavy: true,
+                cores: 16,
+                phase: Some("buildPhase".into()),
+                elapsed_sec: 142.0,
+                live_commit_bytes: 18 * GIB,
+                predicted_peak_bytes: 24 * GIB,
+                attempt: 1,
+            }],
+            elapsed_sec: 210.0,
+        }
+    }
+
+    #[test]
+    fn ansi_footer_renders_all_fields_and_clears_cleanly_on_drop() {
+        let buf = SharedBuf::default();
+        {
+            let mut ui = AnsiUi::with_writer(buf.clone(), 160);
+            ui.on_event(&UiEvent::PlanReady {
+                to_build: 20,
+                to_fetch: 50,
+            });
+            ui.on_snapshot(&sample_snapshot());
+            ui.on_event(&UiEvent::BuildStarted {
+                drv_path: DrvPath::from(
+                    "/nix/store/0123456789abcdef0123456789abcdef-firefox-unwrapped-135.0.drv",
+                ),
+                pkg_key: PkgKey::from("firefox-unwrapped"),
+                mode: ScheduleMode::Exclusive,
+                mode_source: ModeSource::Heuristic,
+                accelerator: Accelerator::None,
+                quiet_host: true,
+                is_mem_heavy: true,
+                cores: 32,
+                attempt: 1,
+            });
+            ui.on_event(&UiEvent::ProfileNotice {
+                pkg_key: PkgKey::from("racy-lib"),
+                current_mode: ScheduleMode::Parallel,
+                observed_mode: ScheduleMode::Flaky,
+                confidence: 0.72,
+            });
+            ui.on_event(&UiEvent::BuildFailed {
+                drv_path: DrvPath::from(
+                    "/nix/store/0123456789abcdef0123456789abcdef-broken-1.0.drv",
+                ),
+                pkg_key: PkgKey::from("broken"),
+                report: FailureReport {
+                    class: FailureClass::DeterministicCompile,
+                    exit_code: 2,
+                    failed_phase: Some("buildPhase".into()),
+                    tail_hash: None,
+                    excerpt: "undefined reference to foo".into(),
+                    oom_source: OomAttributionSource::None,
+                },
+                will_retry: false,
+                next_cores: None,
+            });
+            ui.on_event(&UiEvent::RunFinished {
+                outcome: RunOutcome::PartialFailed,
+                realized: 17,
+                failed: 1,
+                pruned: 2,
+                elapsed_sec: 300.0,
+            });
+            // Drop invokes finish() automatically.
+        }
+
+        let out = buf.contents();
+        assert!(out.contains("[YELLOW]"));
+        assert!(out.contains("RAM avail 95.0 GiB (+32.0 GiB ARC) | swap 10%"));
+        assert!(out.contains("Cores 16/28"));
+        assert!(out.contains("Done 5/20 (Failed 1) (Pruned 2)"));
+        assert!(out.contains("Drain: Exclusive firefox-unwrapped-135.0"));
+        assert!(out.contains(
+            "python3-torch+cuda [parallel, heavy, cuda] 16c | buildPhase | 18.0 GiB | 2m22s"
+        ));
+        assert!(out.contains("firefox-unwrapped [exclusive/heuristic, heavy, quiet] 32c"));
+        assert!(out.contains("racy-lib: parallel -> observed flaky (conf 72%)"));
+        assert!(out.contains("undefined reference to foo"));
+        // Must leave cursor visible and colors reset on finish/Drop.
+        assert!(out.ends_with("\x1b[0m\x1b[?25h"));
+    }
+
+    #[test]
+    fn ansi_footer_adapts_to_non_zfs_zram_hybrid_and_swapless_topologies() {
+        // Non-ZFS, swapless host: omit ARC and swap completely.
+        let non_zfs_swapless = UiSnapshot {
+            total_nodes: 10,
+            realized: 3,
+            pressure_band: PressureBand::Green,
+            mem_avail_bytes: 180 * GIB,
+            zfs_present: false,
+            arc_reclaimable_bytes: 0,
+            disk_swap_used_ratio: None,
+            zram_used_ratio: None,
+            cores_used: 28,
+            core_budget: 28,
+            elapsed_sec: 45.0,
+            ..Default::default()
+        };
+        let lines = render_footer_lines(&non_zfs_swapless, 140);
+        assert!(lines[0].contains("RAM avail 180.0 GiB | Cores 28/28"));
+        assert!(!lines[0].contains("ARC"));
+        assert!(!lines[0].contains("swap"));
+        assert!(!lines[0].contains("zram"));
+
+        // Zram-only host.
+        let zram_only = UiSnapshot {
+            zfs_present: false,
+            mem_avail_bytes: 12 * GIB,
+            zram_used_ratio: Some(0.35),
+            ..non_zfs_swapless.clone()
+        };
+        let zram_lines = render_footer_lines(&zram_only, 140);
+        assert!(zram_lines[0].contains("RAM avail 12.0 GiB | zram 35% | Cores"));
+        assert!(!zram_lines[0].contains("swap "));
+        assert!(!zram_lines[0].contains("ARC"));
+
+        // Hybrid disk + zram host with ROCm active build badge.
+        let hybrid = UiSnapshot {
+            zfs_present: false,
+            mem_avail_bytes: 16 * GIB,
+            disk_swap_used_ratio: Some(0.12),
+            zram_used_ratio: Some(0.48),
+            active_builds: vec![ActiveBuildSummary {
+                drv_path: DrvPath::from(
+                    "/nix/store/0123456789abcdef0123456789abcdef-llama-cpp-1.0.drv",
+                ),
+                pkg_key: PkgKey::from("llama-cpp+rocm"),
+                mode: ScheduleMode::Parallel,
+                accelerator: Accelerator::Rocm,
+                is_mem_heavy: true,
+                cores: 8,
+                phase: Some("buildPhase".into()),
+                elapsed_sec: 65.0,
+                live_commit_bytes: 10 * GIB,
+                predicted_peak_bytes: 16 * GIB,
+                attempt: 1,
+            }],
+            ..non_zfs_swapless
+        };
+        let hybrid_lines = render_footer_lines(&hybrid, 140);
+        assert!(hybrid_lines[0].contains("RAM avail 16.0 GiB | swap 12% zram 48% | Cores"));
+        assert!(hybrid_lines[1].contains("llama-cpp+rocm [parallel, heavy, rocm] 8c"));
+    }
+
+    #[test]
+    fn ansi_width_truncation_prevents_wrapping() {
+        let lines = render_footer_lines(&sample_snapshot(), 50);
+        assert_eq!(lines.len(), 3);
+        // Plain active build line has no escapes and must fit in 50 chars.
+        assert!(lines[2].chars().count() <= 50);
+    }
+
+    #[test]
+    fn ansi_build_phase_updates_footer_in_place_and_finish_is_idempotent() {
+        let buf = SharedBuf::default();
+        {
+            let mut ui = AnsiUi::with_writer(buf.clone(), 140);
+            let snap = sample_snapshot();
+            let torch = snap.active_builds[0].drv_path.clone();
+            ui.on_snapshot(&snap);
+            ui.on_event(&UiEvent::BuildPhase {
+                drv_path: torch,
+                pkg_key: PkgKey::from("python3-torch+cuda"),
+                phase: "installPhase".into(),
+            });
+            ui.finish();
+            // Second finish (plus Drop) must be a no-op.
+            ui.finish();
+        }
+        let out = buf.contents();
+        assert!(out.contains("installPhase"));
+        assert!(!out.contains("PHASE"));
+        assert_eq!(out.matches("\x1b[0m\x1b[?25h").count(), 1);
+    }
+
+    #[test]
+    fn ansi_stderr_enables_dynamic_width_while_writer_uses_fixed_width() {
+        let stderr_ui = AnsiUi::stderr();
+        assert!(stderr_ui.dynamic_width);
+        let fixed_ui = AnsiUi::with_writer(SharedBuf::default(), 80);
+        assert!(!fixed_ui.dynamic_width);
+        assert_eq!(fixed_ui.width, 80);
+    }
+}

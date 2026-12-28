@@ -1,0 +1,378 @@
+pub mod ansi;
+pub mod json;
+pub mod plain;
+
+use std::fmt;
+use std::io::IsTerminal;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use crate::types::{
+    Accelerator, DeferReason, DrainTarget, EnumParseError, GIB, MIB, PressureBand, UiSink,
+    UiSnapshot,
+};
+
+pub use ansi::AnsiUi;
+pub use json::JsonUi;
+pub use plain::PlainUi;
+
+const KIB: u64 = 1024;
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiMode {
+    #[default]
+    Auto,
+    Ansi,
+    Plain,
+    Json,
+}
+
+impl UiMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ansi => "ansi",
+            Self::Plain => "plain",
+            Self::Json => "json",
+        }
+    }
+}
+
+impl fmt::Display for UiMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for UiMode {
+    type Err = EnumParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "ansi" => Ok(Self::Ansi),
+            "plain" => Ok(Self::Plain),
+            "json" => Ok(Self::Json),
+            other => Err(EnumParseError {
+                kind: "UiMode",
+                value: other.to_owned(),
+            }),
+        }
+    }
+}
+
+/// Constructs the appropriate `UiSink` for the requested mode.
+/// `UiMode::Auto` selects `AnsiUi` when `stderr` is an interactive terminal (and `TERM != "dumb"`),
+/// falling back cleanly to `PlainUi` for pipes, CI logs, and redirected streams.
+pub fn create_ui(mode: UiMode) -> Box<dyn UiSink> {
+    match mode {
+        UiMode::Auto => {
+            let is_tty =
+                std::io::stderr().is_terminal() && std::env::var("TERM").as_deref() != Ok("dumb");
+            if is_tty {
+                Box::new(AnsiUi::stderr())
+            } else {
+                Box::new(PlainUi::stderr())
+            }
+        }
+        UiMode::Ansi => Box::new(AnsiUi::stderr()),
+        UiMode::Plain => Box::new(PlainUi::stderr()),
+        UiMode::Json => Box::new(JsonUi::stdout()),
+    }
+}
+
+pub fn pressure_badge(band: PressureBand) -> &'static str {
+    match band {
+        PressureBand::Green => "GREEN",
+        PressureBand::Yellow => "YELLOW",
+        PressureBand::Red => "RED",
+        PressureBand::Critical => "CRIT",
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.0} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.0} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_duration(secs: f64) -> String {
+    if !secs.is_finite() || secs <= 0.0 {
+        return "0.0s".to_owned();
+    }
+    if secs < 60.0 {
+        let tenths = (secs * 10.0).round() as u64;
+        if tenths < 600 {
+            return format!("{}.{}s", tenths / 10, tenths % 10);
+        }
+    }
+    let total = secs.round().min(u64::MAX as f64) as u64;
+    if total >= 3600 {
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        let s = total % 60;
+        format!("{h}h{m:02}m{s:02}s")
+    } else {
+        let m = total / 60;
+        let s = total % 60;
+        format!("{m}m{s:02}s")
+    }
+}
+
+pub fn format_drain_target(target: &DrainTarget) -> Option<String> {
+    match target {
+        DrainTarget::None => None,
+        DrainTarget::Exclusive(drv) => Some(format!("Exclusive {}", drv.drv_name())),
+        DrainTarget::ReservedGiant(drv) => Some(format!("Giant {}", drv.drv_name())),
+    }
+}
+
+/// Formats host-available memory, omitting ZFS ARC completely on non-ZFS hosts.
+pub fn format_ram_status(snapshot: &UiSnapshot) -> String {
+    let avail = format_bytes(snapshot.mem_avail_bytes);
+    if snapshot.zfs_present {
+        format!(
+            "avail {avail} (+{} ARC)",
+            format_bytes(snapshot.arc_reclaimable_bytes)
+        )
+    } else {
+        format!("avail {avail}")
+    }
+}
+
+/// Formats live swap utilization according to host swap topology (`disk`, `zram`, hybrid, or `None`).
+pub fn format_swap_status(snapshot: &UiSnapshot) -> Option<String> {
+    let disk = snapshot
+        .disk_swap_used_ratio
+        .filter(|r| r.is_finite())
+        .map(|r| format!("swap {:.0}%", (r * 100.0).clamp(0.0, 100.0)));
+    let zram = snapshot
+        .zram_used_ratio
+        .filter(|r| r.is_finite())
+        .map(|r| format!("zram {:.0}%", (r * 100.0).clamp(0.0, 100.0)));
+
+    match (disk, zram) {
+        (Some(d), Some(z)) => Some(format!("{d} {z}")),
+        (Some(d), None) => Some(d),
+        (None, Some(z)) => Some(z),
+        (None, None) => None,
+    }
+}
+
+/// Renders all `DeferReason` variants cleanly for status/diagnostic UI output.
+pub const fn format_defer_reason(reason: DeferReason) -> &'static str {
+    match reason {
+        DeferReason::PressureRed => "memory/IO pressure RED",
+        DeferReason::PressureCritical => "memory pressure CRITICAL",
+        DeferReason::MemHeadroomInsufficient => "insufficient RAM headroom",
+        DeferReason::ArcRampPacing => "ZFS ARC reclaim pacing",
+        DeferReason::YellowPacing => "YELLOW launch pacing",
+        DeferReason::CoreBudgetFull => "core budget full",
+        DeferReason::MaxJobsReached => "max concurrent jobs reached",
+        DeferReason::FetchCapReached => "fetch concurrency cap reached",
+        DeferReason::UidPoolExhausted => "nixbld UID pool exhausted",
+        DeferReason::HeavyCoScheduleBlocked => "heavy memory co-schedule blocked",
+        DeferReason::ExclusiveDraining => "draining siblings for exclusive build",
+        DeferReason::QuietHostBusy => "waiting for quiet host CPU",
+        DeferReason::ReservedGiantDraining => "draining siblings for reserved giant build",
+        DeferReason::MemoryExhaustedHalt => "memory and swap near exhaustion",
+    }
+}
+
+/// Collects concise attribute badges (`heavy`, `cuda`, `rocm`, `quiet`) in deterministic order.
+pub fn collect_build_badges(
+    accelerator: Accelerator,
+    quiet_host: bool,
+    is_mem_heavy: bool,
+) -> Vec<&'static str> {
+    let mut badges = Vec::with_capacity(3);
+    if is_mem_heavy {
+        badges.push("heavy");
+    }
+    match accelerator {
+        Accelerator::Cuda => badges.push("cuda"),
+        Accelerator::Rocm => badges.push("rocm"),
+        Accelerator::None => {}
+    }
+    if quiet_host {
+        badges.push("quiet");
+    }
+    badges
+}
+
+pub(crate) fn first_non_empty_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+}
+
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::DrvPath;
+
+    #[test]
+    fn ui_mode_roundtrips_and_factory_constructs() {
+        for mode in [UiMode::Auto, UiMode::Ansi, UiMode::Plain, UiMode::Json] {
+            assert_eq!(UiMode::from_str(mode.as_str()).unwrap(), mode);
+        }
+        assert!(UiMode::from_str("bogus").is_err());
+
+        // Factory must construct cleanly in non-TTY test environments without panicking.
+        let mut sink = create_ui(UiMode::Plain);
+        sink.finish();
+        let mut json_sink = create_ui(UiMode::Json);
+        json_sink.finish();
+    }
+
+    #[test]
+    fn formatting_helpers_handle_units_drain_targets_ram_swap_defer_and_badges() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512 * MIB), "512 MiB");
+        assert_eq!(format_bytes(24 * GIB), "24.0 GiB");
+
+        assert_eq!(format_duration(0.0), "0.0s");
+        assert_eq!(format_duration(9.4), "9.4s");
+        assert_eq!(format_duration(59.94), "59.9s");
+        assert_eq!(format_duration(59.95), "1m00s");
+        assert_eq!(format_duration(119.4), "1m59s");
+        assert_eq!(format_duration(119.6), "2m00s");
+        assert_eq!(format_duration(125.0), "2m05s");
+        assert_eq!(format_duration(3599.6), "1h00m00s");
+        assert_eq!(format_duration(3665.0), "1h01m05s");
+        assert_eq!(format_duration(f64::NAN), "0.0s");
+        assert_eq!(format_duration(-5.0), "0.0s");
+
+        assert_eq!(truncate_chars("abcdef", 0), "");
+        assert_eq!(truncate_chars("abcdef", 1), "a");
+        assert_eq!(truncate_chars("abcdef", 2), "ab");
+        assert_eq!(truncate_chars("abcdef", 3), "abc");
+        assert_eq!(truncate_chars("abcdef", 4), "a...");
+        assert_eq!(truncate_chars("ééééé", 2), "éé");
+        assert_eq!(truncate_chars("ééééé", 4), "é...");
+
+        let drv = DrvPath::from(
+            "/nix/store/0123456789abcdef0123456789abcdef-firefox-unwrapped-135.0.drv",
+        );
+        assert_eq!(format_drain_target(&DrainTarget::None), None);
+        assert_eq!(
+            format_drain_target(&DrainTarget::Exclusive(drv.clone())).as_deref(),
+            Some("Exclusive firefox-unwrapped-135.0")
+        );
+        assert_eq!(
+            format_drain_target(&DrainTarget::ReservedGiant(drv)).as_deref(),
+            Some("Giant firefox-unwrapped-135.0")
+        );
+
+        // ZFS vs non-ZFS RAM formatting.
+        let zfs_snap = UiSnapshot {
+            mem_avail_bytes: 95 * GIB,
+            zfs_present: true,
+            arc_reclaimable_bytes: 32 * GIB,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_ram_status(&zfs_snap),
+            "avail 95.0 GiB (+32.0 GiB ARC)"
+        );
+
+        let non_zfs_snap = UiSnapshot {
+            mem_avail_bytes: 180 * GIB,
+            zfs_present: false,
+            arc_reclaimable_bytes: 0,
+            ..Default::default()
+        };
+        assert_eq!(format_ram_status(&non_zfs_snap), "avail 180.0 GiB");
+        assert!(!format_ram_status(&non_zfs_snap).contains("ARC"));
+
+        // Swap topology formatting: none, disk-only, zram-only, hybrid.
+        assert_eq!(format_swap_status(&UiSnapshot::default()), None);
+        assert_eq!(
+            format_swap_status(&UiSnapshot {
+                disk_swap_used_ratio: Some(0.12),
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("swap 12%")
+        );
+        assert_eq!(
+            format_swap_status(&UiSnapshot {
+                zram_used_ratio: Some(0.45),
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("zram 45%")
+        );
+        assert_eq!(
+            format_swap_status(&UiSnapshot {
+                disk_swap_used_ratio: Some(0.15),
+                zram_used_ratio: Some(0.60),
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("swap 15% zram 60%")
+        );
+
+        // All DeferReason variants render non-empty descriptions.
+        for reason in [
+            DeferReason::PressureRed,
+            DeferReason::PressureCritical,
+            DeferReason::MemHeadroomInsufficient,
+            DeferReason::ArcRampPacing,
+            DeferReason::YellowPacing,
+            DeferReason::CoreBudgetFull,
+            DeferReason::MaxJobsReached,
+            DeferReason::FetchCapReached,
+            DeferReason::UidPoolExhausted,
+            DeferReason::HeavyCoScheduleBlocked,
+            DeferReason::ExclusiveDraining,
+            DeferReason::QuietHostBusy,
+            DeferReason::ReservedGiantDraining,
+            DeferReason::MemoryExhaustedHalt,
+        ] {
+            assert!(!format_defer_reason(reason).is_empty());
+        }
+        assert!(format_defer_reason(DeferReason::ExclusiveDraining).contains("exclusive"));
+        assert!(format_defer_reason(DeferReason::QuietHostBusy).contains("quiet"));
+        assert!(format_defer_reason(DeferReason::FetchCapReached).contains("fetch"));
+        assert!(format_defer_reason(DeferReason::UidPoolExhausted).contains("UID"));
+
+        assert_eq!(
+            collect_build_badges(Accelerator::None, false, false),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            collect_build_badges(Accelerator::Cuda, false, true),
+            vec!["heavy", "cuda"]
+        );
+        assert_eq!(
+            collect_build_badges(Accelerator::Rocm, true, true),
+            vec!["heavy", "rocm", "quiet"]
+        );
+    }
+}
