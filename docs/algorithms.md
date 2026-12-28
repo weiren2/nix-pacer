@@ -47,13 +47,13 @@ When overrides in `/etc/pacer/policy.json` are `null`, default budgets are deriv
 B_{\text{solo}}(T) &= T \\[4pt]
 B_{\text{green}}(T) &= \begin{cases}
   T & \text{if } T \le 4, \\
-  \max\!\Big(1,\; T - \operatorname{clamp}\!\big(\lfloor T / 8 \rfloor,\; 1,\; 4\big)\Big) & \text{if } T > 4,
+  \max\!\Big(1,\; T - \mathrm{clamp}\big(\lfloor T / 8 \rfloor,\; 1,\; 4\big)\Big) & \text{if } T > 4,
 \end{cases} \\[4pt]
 B_{\text{yellow}}(T) &= \max\!\left(1,\; \left\lfloor \frac{4\,B_{\text{green}}(T)}{7} \right\rfloor\right) \\[4pt]
 J_{\max}(T, M, J_{\text{uid}}) &= \max\!\Bigg(1,\; \min\!\Bigg(T,\; \max\!\big(4, \lfloor T/4 \rfloor\big),\; \max\!\left(2, \left\lfloor \frac{M + 2\text{ GiB}}{4\text{ GiB}} \right\rfloor\right),\; 32,\; J_{\text{uid}}\Bigg)\Bigg) \\[4pt]
 \text{fetch\_cap} &= \max\!\big(1,\; \min(4,\; J_{\max},\; J_{\text{uid}})\big) \\[4pt]
-R_{\text{reserve}}(M) &= \operatorname{clamp}\!\Big(\lfloor 0.05\,M \rfloor,\; \min\!\big(1.5\text{ GiB},\; \lfloor 0.10\,M \rfloor\big),\; 8\text{ GiB}\Big) \\[4pt]
-\text{safe\_retry\_cap}(T) &= \min\!\Big(T,\; \operatorname{clamp}\!\big(\lfloor T/4 \rfloor,\; 2,\; 8\big)\Big)
+R_{\text{reserve}}(M) &= \mathrm{clamp}\Big(\lfloor 0.05\,M \rfloor,\; \min\!\big(1.5\text{ GiB},\; \lfloor 0.10\,M \rfloor\big),\; 8\text{ GiB}\Big) \\[4pt]
+\text{safe\_retry\_cap}(T) &= \min\!\Big(T,\; \mathrm{clamp}\big(\lfloor T/4 \rfloor,\; 2,\; 8\big)\Big)
 \end{aligned}
 ```
 
@@ -84,7 +84,7 @@ A derivation with safety-margined predicted memory $\hat{P}$ is classified as me
 \text{Hardware Auto} \;<\; \texttt{/etc/pacer/policy.json} \;<\; \text{CLI flags } (\texttt{--cores},\; \texttt{--solo-cores},\; \texttt{-j})
 ```
 
-Percentage `CoreSpec` values (`"<pct>%"` in $(0, 100]$) resolve as $\operatorname{clamp}(\operatorname{round}(T \cdot \text{pct}/100),\, 1,\, T)$. If `budgets.cores` or `--cores` is set explicitly while `soloCores`/`--solo-cores` is omitted, $`B_{\text{solo}}`$ is also capped to the explicit concurrent budget so interactive CPU throttling is never bypassed by a lone build.
+Percentage `CoreSpec` values (`"<pct>%"` in $(0, 100]$) resolve as $\mathrm{clamp}(\mathrm{round}(T \cdot \text{pct}/100),\, 1,\, T)$. If `budgets.cores` or `--cores` is set explicitly while `soloCores`/`--solo-cores` is omitted, $`B_{\text{solo}}`$ is also capped to the explicit concurrent budget so interactive CPU throttling is never bypassed by a lone build.
 
 ---
 
@@ -108,7 +108,7 @@ Because Nix fixes `--cores` at process launch, `pacer` chooses core counts dynam
 2. **Queue-Aware Bilateral Water-Filling**: When multiple compute builds are ready, `allocate_ready_queue` forms a feasible lookahead batch $`Q_k`$ bounded by remaining compute job slots (accounting for static build UIDs already occupied by active fetches), live admission budget $`B_{\text{admit}}`$, and a minimum parallel grain:
 
 ```math
-g_{\min} = \operatorname{clamp}\!\left(\left\lfloor \frac{B_{\text{pool}}}{J_{\max}} \right\rfloor,\; 1,\; 4\right), \qquad
+g_{\min} = \mathrm{clamp}\left(\left\lfloor \frac{B_{\text{pool}}}{J_{\max}} \right\rfloor,\; 1,\; 4\right), \qquad
 k_{\text{grain}} = \max\!\left(1,\; \left\lfloor \frac{C_{\text{avail}}}{g_{\min}} \right\rfloor\right)
 ```
 
@@ -119,14 +119,14 @@ For each job $`i \in Q_k`$, `pacer` resolves bounds $`[l_i, u_i]`$ (respecting m
 Given critical-path weights:
 
 ```math
-w_i = \operatorname{clamp}\!\left(\sqrt{\frac{CP_i}{\overline{CP}}},\; 0.75,\; 2.0\right), \qquad
+w_i = \mathrm{clamp}\left(\sqrt{\frac{CP_i}{\overline{CP}}},\; 0.75,\; 2.0\right), \qquad
 \overline{CP} = \frac{1}{|Q_k|} \sum_{j \in Q_k} CP_j
 ```
 
 `water_fill` solves iteratively for the unique monotone water level $\lambda > 0$ satisfying:
 
 ```math
-\sum_{i \in Q_k} \operatorname{clamp}(\lambda\,w_i,\; l_i,\; u_i) = C_{\text{avail}}
+\sum_{i \in Q_k} \mathrm{clamp}(\lambda\,w_i,\; l_i,\; u_i) = C_{\text{avail}}
 ```
 
 Because the sum is monotonically non-decreasing in $\lambda$, each iteration pins strictly the provably binding side (floors when the clamped sum exceeds remaining cores, ceilings when it falls short), guaranteeing exact convergence without oscillation even under simultaneous floor and ceiling constraints. Interior fractional values are rounded to integers via largest-remainder allocation so allocated cores sum exactly to $`C_{\text{avail}}`$.
@@ -192,8 +192,8 @@ For each cgroup v2 build sample, `pacer` distinguishes canonical working set (fo
 \begin{aligned}
 \text{anon\_commit} &= \text{anon} + \text{shmem} + \text{kernel\_stack} + \text{pagetables} + \text{slab\_unreclaimable} \\[4pt]
 \text{live\_commit} &= \text{anon\_commit} + \text{swap\_current} \qquad\text{(canonical working set; excludes file cache \& zswap)} \\[4pt]
-f_{\text{zram}} &= \operatorname{clamp}\!\left(\frac{\text{zram\_mem\_used}}{\text{zram\_used} + \text{disk\_used}},\; 0,\; 1\right) \\[4pt]
-\text{ram\_commit} &= \text{anon\_commit} + \text{zswap} + \operatorname{round}\!\big(\text{swap\_current} \cdot f_{\text{zram}}\big)
+f_{\text{zram}} &= \mathrm{clamp}\left(\frac{\text{zram\_mem\_used}}{\text{zram\_used} + \text{disk\_used}},\; 0,\; 1\right) \\[4pt]
+\text{ram\_commit} &= \text{anon\_commit} + \text{zswap} + \mathrm{round}\big(\text{swap\_current} \cdot f_{\text{zram}}\big)
 \end{aligned}
 ```
 
@@ -244,12 +244,14 @@ Consecutive ARC-reclaim launches are paced by $9\text{s}$ (`ArcRampPacing`). Exe
 ### Solo Progress, Disk-Only Swap Headroom & Anti-Starvation
 
 - **Disk-only solo swap headroom**: Off-RAM spill capacity strictly excludes in-RAM `zram`:
-  ```math
-  S_{\text{solo}} = \begin{cases}
-    \left\lfloor \dfrac{\max\!\big(0,\; \text{disk\_free} - \lfloor 0.15\,\text{disk\_total}\rfloor\big)}{2} \right\rfloor & \text{if } \text{disk\_total} > 0, \\
-    0 & \text{otherwise.}
-  \end{cases}
-  ```
+
+```math
+S_{\text{solo}} = \begin{cases}
+  \left\lfloor \dfrac{\max\!\big(0,\; \text{disk\_free} - \lfloor 0.15\,\text{disk\_total}\rfloor\big)}{2} \right\rfloor & \text{if } \text{disk\_total} > 0, \\
+  0 & \text{otherwise.}
+\end{cases}
+```
+
 - **Solo swap admission**: When zero compute builds are active and no other ready job fits directly in RAM, a large build may spill into $`B_{\text{admit}} + S_{\text{solo}}`$ at up to $`\max(2, \lfloor c_{\text{target}}/2 \rfloor)`$ cores (waiting up to $60\text{s}$ if pressure is `Red`/`Critical`).
 - **Per-derivation starvation guard**: If the same lone candidate still cannot fit for $120\text{s}$ while swap is below its safety limit ($< 85\%$ disk swap, $< 90\%$ zram, or not memory-exhausted on swapless hosts), `pacer` admits it solo with forced progress capped at $2$ cores (swapless/`ZramOnly`) or $4$ cores (`DiskOnly`/`Hybrid`).
 - **Reserved-giant / `force_solo` drain**: If the highest-priority ready compute job is blocked by running siblings for $60\text{s}$ (either `force_solo`, or $`E_{\text{ram}} \ge \hat{P}_{\min} > B_{\text{admit}}`$), `DrainController` transitions to `ReservedGiant` and pauses competing launches until siblings drain (`Fetch` stays fast-laned unless the reservation is `force_solo`).
@@ -345,17 +347,18 @@ When a package has no recorded memory samples (`sample_count == 0` or `peak_comm
 
 Over the latest $W = 12$ non-preempted samples for a `pkg_key`:
 
-1. **OOM right-censoring**: An OOM-killed sample was terminated before finishing allocation; its effective memory observation is inflated by $1.25\times$:
-   ```math
-   m_i^{\text{eff}} = \operatorname{round}\!\Big(1.25 \cdot \max(\text{peak\_total\_mem}_i,\; \text{cgroup\_memory\_peak}_i)\Big)
-   ```
-   Non-OOM samples contribute `peak_total_mem_bytes` only when `telemetry_completeness == Full`.
+1. **OOM right-censoring**: An OOM-killed sample was terminated before finishing allocation; its effective memory observation is inflated by $1.25\times$ (non-OOM samples contribute `peak_total_mem_bytes` only when `telemetry_completeness == Full`):
+
+```math
+m_i^{\text{eff}} = \mathrm{round}\Big(1.25 \cdot \max(\text{peak\_total\_mem}_i,\; \text{cgroup\_memory\_peak}_i)\Big)
+```
+
 2. **Peak watermark**: $`P_{\text{peak}} = \max\big(Q_q(\{m_i^{\text{eff}}\}),\, \max_{i \in \text{OOM}} m_i^{\text{eff}}\big)`$ using linear-interpolated quantile $q = 0.90$ for $`n_{\text{mem}} < 5`$ and $q = 0.95$ for $`n_{\text{mem}} \ge 5`$.
 3. **Calibrated upper-envelope Theil-Sen regression**: Once samples span distinct core counts with $`c_{\max} / c_{\min} \ge 1.5`$, `fit_theil_sen_envelope` computes the non-negative median pairwise slope and shifts the intercept up to the upper residual quantile (and strictly above every inflated OOM observation):
 
 ```math
 \begin{aligned}
-s &= \max\!\left(0,\; \operatorname{median}_{i < j,\; c_i \ne c_j} \frac{m_j^{\text{eff}} - m_i^{\text{eff}}}{c_j - c_i}\right), \\[4pt]
+s &= \max\!\left(0,\; \mathrm{median}_{i < j,\; c_i \ne c_j}\, \frac{m_j^{\text{eff}} - m_i^{\text{eff}}}{c_j - c_i}\right), \\[4pt]
 r_i &= m_i^{\text{eff}} - s \cdot c_i, \qquad
 q = \begin{cases} 0.90 & n_{\text{mem}} < 5, \\ 0.95 & n_{\text{mem}} \ge 5, \end{cases} \\[4pt]
 b &= \max\!\Bigg(0,\; Q_q(\{r_i\}),\; \max_{k \in \text{OOM}} \big(m_k^{\text{eff}} - s \cdot c_k\big)\Bigg).
@@ -368,36 +371,41 @@ b &= \max\!\Bigg(0,\; Q_q(\{r_i\}),\; \max_{k \in \text{OOM}} \big(m_k^{\text{ef
 \hat{P}_{\text{raw}}(c) = \begin{cases}
   P_{\text{peak}} & \text{if } \text{is\_oversubscriber} \quad (\text{inelastic}), \\
   b + s \cdot c & \text{if } \text{is\_calibrated}, \\
-  \operatorname{round}\!\Big(P_{\text{peak}} \cdot \operatorname{clamp}\!\big(0.35 + 0.65\,(c / c_{\text{ref}}),\; 0.45,\; 1.50\big)\Big) & \text{otherwise (single-point anchor } c_{\text{ref}}\text{)}.
+  \mathrm{round}\Big(P_{\text{peak}} \cdot \mathrm{clamp}\big(0.35 + 0.65\,(c / c_{\text{ref}}),\; 0.45,\; 1.50\big)\Big) & \text{otherwise (single-point anchor } c_{\text{ref}}\text{)}.
 \end{cases}
 ```
 
-5. **Admission safety margin with OOM clean-streak decay**: $`\hat{P}(c) = \operatorname{round}(\hat{P}_{\text{raw}}(c) \cdot \mu)`$ where:
+5. **Admission safety margin with OOM clean-streak decay**: $`\hat{P}(c) = \mathrm{round}(\hat{P}_{\text{raw}}(c) \cdot \mu)`$ where:
    - Base margin: $`\mu_0 = 1.00`$ (cold prior), $1.25$ ($n < 3$), $1.15$ ($n \ge 3$), or $1.35$ (`is_oversubscriber`).
    - Active OOM floor: if `last_oom_cores` is recorded, $`\mu = \max(\mu_0, 1.35)`$ **unless** decayed by $`\text{clean\_streak} \ge 5 \land \text{oom\_rate} < 0.15`$.
 
 ### EWMA Wall Time, Parallelism & Oversubscription
 
 - **Contention-damped EWMA wall time**: Over succeeded samples with finite positive $`t_i = \text{wall\_sec}_i`$:
-  ```math
-  \hat{d}_i = \alpha_i\,t_i + (1 - \alpha_i)\,\hat{d}_{i-1}, \qquad
-  \alpha_i = \begin{cases}
-    0.175 & \text{if } \text{concurrent\_jobs\_max}_i > 2 \;\lor\; \text{band}_i \ne \text{Green}, \\
-    0.35  & \text{otherwise.}
-  \end{cases}
-  ```
+
+```math
+\hat{d}_i = \alpha_i\,t_i + (1 - \alpha_i)\,\hat{d}_{i-1}, \qquad
+\alpha_i = \begin{cases}
+  0.175 & \text{if } \text{concurrent\_jobs\_max}_i > 2 \;\lor\; \text{band}_i \ne \text{Green}, \\
+  0.35  & \text{otherwise.}
+\end{cases}
+```
+
 - **Build parallelism & core efficiency**: Recognized build phases are `buildPhase`, `build`, `compilePhase`, and any `*BuildPhase`/`*CompilePhase` not starting with `pre` or `post`. For each full sample with $`t_i \ge 5\text{s}`$:
-  ```math
-  \text{par}_i = \max\!\left(\frac{\text{cpu}_{\text{build},i}}{t_{\text{build},i}},\; \frac{\text{cpu}_{\text{user},i} + \text{cpu}_{\text{sys},i}}{t_i}\right), \qquad
-  \text{eff}_i = \frac{\text{cpu}_{\text{user},i} + \text{cpu}_{\text{sys},i}}{t_i \cdot c_i}
-  ```
-  Taking the maximum over build-phase parallelism and overall CPU/wall parallelism prevents packages whose heavy parallel work runs in another phase (such as `installPhase`) from being under-measured and wrongly core-capped. `build_parallelism_p50` is the contention-weighted median (`1.0` uncontended, `0.5` contended), preferring samples with $`c_i \ge 4`$.
+
+```math
+\text{par}_i = \max\!\left(\frac{\text{cpu}_{\text{build},i}}{t_{\text{build},i}},\; \frac{\text{cpu}_{\text{user},i} + \text{cpu}_{\text{sys},i}}{t_i}\right), \qquad
+\text{eff}_i = \frac{\text{cpu}_{\text{user},i} + \text{cpu}_{\text{sys},i}}{t_i \cdot c_i}
+```
+
+Taking the maximum over build-phase parallelism and overall CPU/wall parallelism prevents packages whose heavy parallel work runs in another phase (such as `installPhase`) from being under-measured and wrongly core-capped. `build_parallelism_p50` is the contention-weighted median (`1.0` uncontended, `0.5` contended), preferring samples with $`c_i \ge 4`$.
+
 - **Oversubscriber detection**: A package is flagged `is_oversubscriber = true` if any full sample has `peak_pids > max(24, 4c)` **and** either `par_i > 1.35 c` or (`peak_pids >= 0.85 T` while `c <= T/2`). Oversubscribers use inelastic peak memory and reserve their empirical core footprint during admission.
 
 ### Confidence Curve & Asymmetric Mode Hysteresis
 
 ```math
-\text{confidence}(n_{\text{mem}}) = \operatorname{round}_2\!\big(1 - e^{-n_{\text{mem}} / 2.5}\big)
+\text{confidence}(n_{\text{mem}}) = \mathrm{round}_2\big(1 - e^{-n_{\text{mem}} / 2.5}\big)
 ```
 
 At $`n_{\text{mem}} = 3`$, $\text{confidence} = 0.70$, aligning with the optimization gate:
