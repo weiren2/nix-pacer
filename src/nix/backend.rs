@@ -19,10 +19,15 @@ use crate::supervisor::child::{DEFAULT_GRACE_PERIOD, TerminationKind, run_piped_
 use crate::types::{
     AttributionSource, BuildCancel, BuildOutcome, BuildRequest, DaemonConfig, DetectedFlags,
     DrvMeta, DrvPath, DryRunPlan, NixBackend, NixPassthroughArgs, OomAttributionSource, StorePath,
-    TelemetryCompleteness, TrustStatus, WorkerEvent,
+    TelemetryCompleteness, TrustStatus, WorkerEvent, unix_now_ms,
 };
 
 pub const DEFAULT_PREFETCH_BATCH_SIZE: usize = 200;
+
+const DEFAULT_BUILD_USERS_GROUP: &str = "nixbld";
+const DEFAULT_NIX_CONF_PATH: &str = "/etc/nix/nix.conf";
+const DEFAULT_DAEMON_SOCKET_PATH: &str = "/nix/var/nix/daemon-socket/socket";
+const MAX_NIX_CONF_INCLUDE_DEPTH: usize = 8;
 
 const FLAKE_OUTPUT_PREFIXES: [&str; 10] = [
     "packages.",
@@ -277,7 +282,10 @@ impl NixBackend for RealNixBackend {
             );
         }
 
-        parse_daemon_config_json(&res.stdout)
+        let mut cfg = parse_daemon_config_json(&res.stdout)?;
+        let store_setting = parse_store_setting_from_json(&res.stdout);
+        apply_host_multi_user_build_users_fallback(&mut cfg, store_setting.as_deref());
+        Ok(cfg)
     }
 
     async fn eval_toplevel(
@@ -340,9 +348,6 @@ impl NixBackend for RealNixBackend {
                 "1",
                 "--option",
                 "builders",
-                "",
-                "--option",
-                "extra-builders",
                 "",
                 "--log-format",
                 "raw",
@@ -407,9 +412,6 @@ impl NixBackend for RealNixBackend {
                 "0",
                 "--option",
                 "builders",
-                "",
-                "--option",
-                "extra-builders",
                 "",
             ]);
             for path in chunk {
@@ -477,6 +479,7 @@ impl NixBackend for RealNixBackend {
                 cancelled: true,
                 wall_sec: 0.0,
                 phase_durations: BTreeMap::new(),
+                phase_timeline: Vec::new(),
                 last_phase: None,
                 detected_flags: DetectedFlags::default(),
                 log_tail: Vec::new(),
@@ -530,14 +533,13 @@ impl NixBackend for RealNixBackend {
             "--option",
             "builders",
             "",
-            "--option",
-            "extra-builders",
-            "",
             &target,
         ]);
 
         let started = Instant::now();
-        let mut parser = LogStreamParser::new(req.drv_path.clone(), started);
+        let started_unix_ms = unix_now_ms();
+        let mut parser =
+            LogStreamParser::new(req.drv_path.clone(), started).with_start_unix_ms(started_unix_ms);
 
         let result = run_piped_command(&mut cmd, cancel, self.grace_period, |line| {
             let maybe_ev = parser.process_line(&line);
@@ -572,6 +574,7 @@ impl NixBackend for RealNixBackend {
             cancelled,
             wall_sec,
             phase_durations: summary.phase_durations,
+            phase_timeline: summary.phase_timeline,
             last_phase: summary.last_phase,
             detected_flags: summary.detected_flags,
             log_tail: summary.log_tail,
@@ -620,9 +623,6 @@ impl NixBackend for RealNixBackend {
                 "0",
                 "--option",
                 "builders",
-                "",
-                "--option",
-                "extra-builders",
                 "",
                 "--option",
                 "substitute",
@@ -718,6 +718,304 @@ pub fn parse_daemon_config_json(raw_json: &str) -> Result<DaemonConfig> {
         cfg.static_build_users = count_unix_group_members(group);
     }
     Ok(cfg)
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum StoreConnectionMode {
+    Daemon,
+    Local,
+    Auto,
+}
+
+fn classify_store_uri(uri: &str) -> StoreConnectionMode {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return StoreConnectionMode::Auto;
+    }
+    if trimmed.eq_ignore_ascii_case("daemon") || trimmed.starts_with("unix://") {
+        return StoreConnectionMode::Daemon;
+    }
+    StoreConnectionMode::Local
+}
+
+fn resolve_store_connection_mode(
+    store_setting: Option<&str>,
+    nix_remote_env: Option<&str>,
+) -> StoreConnectionMode {
+    if let Some(store) = store_setting {
+        let mode = classify_store_uri(store);
+        if mode != StoreConnectionMode::Auto {
+            return mode;
+        }
+    }
+    if let Some(remote) = nix_remote_env {
+        let mode = classify_store_uri(remote);
+        if mode != StoreConnectionMode::Auto {
+            return mode;
+        }
+    }
+    StoreConnectionMode::Auto
+}
+
+/// Determines whether Nix is operating against a multi-user `nix-daemon` rather than a local
+/// single-user store.
+pub fn is_nix_daemon_active(
+    store_setting: Option<&str>,
+    nix_remote_env: Option<&str>,
+    daemon_socket_exists: bool,
+) -> bool {
+    match resolve_store_connection_mode(store_setting, nix_remote_env) {
+        StoreConnectionMode::Daemon => true,
+        StoreConnectionMode::Local => false,
+        StoreConnectionMode::Auto => daemon_socket_exists,
+    }
+}
+
+/// Extracts the last `build-users-group` setting from raw `nix.conf` contents.
+///
+/// Returns `None` when omitted, `Some("")` when explicitly cleared (`build-users-group =`),
+/// or `Some("<group>")` when set to a group name.
+pub fn parse_nix_conf_build_users_group(contents: &str) -> Option<String> {
+    let mut resolved = None;
+    for line in logical_nix_conf_lines(contents) {
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim() == "build-users-group"
+        {
+            resolved = Some(value.trim().to_owned());
+        }
+    }
+    resolved
+}
+
+fn read_nix_conf_build_users_group(path: &Path) -> Option<String> {
+    let mut visited = HashSet::new();
+    let mut resolved = None;
+    collect_nix_conf_build_users_group(path, 0, &mut visited, &mut resolved);
+    resolved
+}
+
+fn collect_nix_conf_build_users_group(
+    path: &Path,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+    resolved: &mut Option<String>,
+) {
+    if depth > MAX_NIX_CONF_INCLUDE_DEPTH {
+        return;
+    }
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(canonical) {
+        return;
+    }
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return;
+    };
+
+    for line in logical_nix_conf_lines(&contents) {
+        if let Some(include_target) = parse_nix_conf_include_path(&line) {
+            let include_path = if Path::new(include_target).is_absolute() {
+                PathBuf::from(include_target)
+            } else {
+                path.parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(include_target)
+            };
+            collect_nix_conf_build_users_group(&include_path, depth + 1, visited, resolved);
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim() == "build-users-group"
+        {
+            *resolved = Some(value.trim().to_owned());
+        }
+    }
+}
+
+fn parse_nix_conf_include_path(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix("include")
+        .or_else(|| line.strip_prefix("!include"))?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let target = rest.trim();
+    if target.is_empty() {
+        None
+    } else {
+        Some(target)
+    }
+}
+
+fn logical_nix_conf_lines(contents: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut continuing = false;
+
+    for raw_line in contents.lines() {
+        let without_comment = match raw_line.split_once('#') {
+            Some((before, _)) => before,
+            None => raw_line,
+        };
+        let trimmed_end = without_comment.trim_end();
+
+        if !continuing && trimmed_end.trim().is_empty() {
+            continue;
+        }
+
+        let has_continuation = trimmed_end.ends_with('\\');
+        let piece = if has_continuation {
+            trimmed_end.strip_suffix('\\').unwrap_or(trimmed_end).trim()
+        } else {
+            trimmed_end.trim()
+        };
+
+        if !piece.is_empty() {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(piece);
+        }
+
+        if has_continuation {
+            continuing = true;
+        } else {
+            continuing = false;
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+            }
+        }
+    }
+
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Resolves static build users on multi-user `nix-daemon` hosts when unprivileged
+/// `nix config show --json` reports an empty `build-users-group` (Nix defaults
+/// `build-users-group` to `"nixbld"` only when running as root, and `""` otherwise).
+pub fn resolve_multi_user_build_users_fallback(
+    cfg: &mut DaemonConfig,
+    daemon_active: bool,
+    nix_conf_build_users_group: Option<&str>,
+    etc_group: Option<&str>,
+    etc_passwd: Option<&str>,
+) {
+    if cfg.auto_allocate_uids || !daemon_active {
+        return;
+    }
+
+    let already_has_group = cfg
+        .build_users_group
+        .as_deref()
+        .is_some_and(|group| !group.trim().is_empty());
+    if already_has_group {
+        return;
+    }
+
+    let candidate_group = match nix_conf_build_users_group {
+        // Explicit `build-users-group =` in nix.conf intentionally disables build users.
+        Some(explicit) if explicit.trim().is_empty() => return,
+        Some(explicit) => explicit.trim(),
+        // Omitted in nix.conf -> root nix-daemon uses its built-in default `"nixbld"`.
+        None => DEFAULT_BUILD_USERS_GROUP,
+    };
+
+    cfg.build_users_group = Some(candidate_group.to_owned());
+
+    if let Some(group_contents) = etc_group
+        && let Some(count) =
+            count_group_members_from_contents(candidate_group, group_contents, etc_passwd)
+    {
+        cfg.static_build_users = Some(count);
+    }
+}
+
+fn parse_store_setting_from_json(raw_json: &str) -> Option<String> {
+    let root: Value = serde_json::from_str(raw_json).ok()?;
+    extract_setting(&root, "store")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_owned())
+}
+
+fn apply_host_multi_user_build_users_fallback(cfg: &mut DaemonConfig, store_setting: Option<&str>) {
+    if cfg.auto_allocate_uids
+        || cfg
+            .build_users_group
+            .as_deref()
+            .is_some_and(|group| !group.trim().is_empty())
+    {
+        return;
+    }
+
+    let nix_remote = std::env::var("NIX_REMOTE").ok();
+    let daemon_active = match resolve_store_connection_mode(store_setting, nix_remote.as_deref()) {
+        StoreConnectionMode::Daemon => true,
+        StoreConnectionMode::Local => false,
+        StoreConnectionMode::Auto => default_daemon_socket_exists(),
+    };
+    if !daemon_active {
+        return;
+    }
+
+    let nix_conf_group = read_nix_conf_build_users_group(&system_nix_conf_path());
+    let (etc_group, etc_passwd) = read_unix_group_and_passwd();
+    resolve_multi_user_build_users_fallback(
+        cfg,
+        daemon_active,
+        nix_conf_group.as_deref(),
+        etc_group.as_deref(),
+        etc_passwd.as_deref(),
+    );
+}
+
+fn system_nix_conf_path() -> PathBuf {
+    if let Some(conf_dir) = std::env::var_os("NIX_CONF_DIR")
+        && !conf_dir.is_empty()
+    {
+        return PathBuf::from(conf_dir).join("nix.conf");
+    }
+    PathBuf::from(DEFAULT_NIX_CONF_PATH)
+}
+
+#[cfg(unix)]
+fn default_daemon_socket_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("NIX_DAEMON_SOCKET_PATH")
+        && !path.is_empty()
+    {
+        return PathBuf::from(path);
+    }
+    if let Some(state_dir) = std::env::var_os("NIX_STATE_DIR")
+        && !state_dir.is_empty()
+    {
+        return PathBuf::from(state_dir).join("daemon-socket/socket");
+    }
+    PathBuf::from(DEFAULT_DAEMON_SOCKET_PATH)
+}
+
+#[cfg(unix)]
+fn default_daemon_socket_exists() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(default_daemon_socket_path()).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
+#[cfg(not(unix))]
+fn default_daemon_socket_exists() -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn read_unix_group_and_passwd() -> (Option<String>, Option<String>) {
+    (
+        std::fs::read_to_string("/etc/group").ok(),
+        std::fs::read_to_string("/etc/passwd").ok(),
+    )
+}
+
+#[cfg(not(unix))]
+fn read_unix_group_and_passwd() -> (Option<String>, Option<String>) {
+    (None, None)
 }
 
 fn parse_daemon_config_json_only(raw_json: &str) -> Result<DaemonConfig> {
@@ -1422,5 +1720,232 @@ this path will be fetched (1.23 MiB download, 4.56 MiB unpacked):
             format_build_target(&drv, &["out".into(), "dev".into()]),
             "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo.drv^out,dev"
         );
+    }
+
+    #[test]
+    fn parses_nix_conf_build_users_group_with_comments_continuations_and_overrides() {
+        assert_eq!(
+            parse_nix_conf_build_users_group("experimental-features = nix-command flakes\n"),
+            None
+        );
+        assert_eq!(
+            parse_nix_conf_build_users_group("# build-users-group = nixbld\ncores = 0\n"),
+            None
+        );
+        assert_eq!(
+            parse_nix_conf_build_users_group("build-users-group = nixbld # default\n"),
+            Some("nixbld".to_owned())
+        );
+        assert_eq!(
+            parse_nix_conf_build_users_group("build-users-group =   # explicitly empty\n"),
+            Some(String::new())
+        );
+        assert_eq!(
+            parse_nix_conf_build_users_group(
+                "build-users-group = nixbld\nbuild-users-group = custombld\n"
+            ),
+            Some("custombld".to_owned())
+        );
+        assert_eq!(
+            parse_nix_conf_build_users_group("build-users-group = nixbld\nbuild-users-group =\n"),
+            Some(String::new())
+        );
+        assert_eq!(
+            parse_nix_conf_build_users_group(
+                "builders = \\\n  build-users-group = ignored\nbuild-users-group = \\\n  continued-grp\n"
+            ),
+            Some("continued-grp".to_owned())
+        );
+    }
+
+    #[test]
+    fn reads_nix_conf_includes_and_guards_against_cycles() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let main_conf = dir.path().join("nix.conf");
+        let custom_conf = dir.path().join("nix.custom.conf");
+        let cycle_conf = dir.path().join("cycle.conf");
+
+        std::fs::write(
+            &main_conf,
+            "build-users-group = nixbld\n!include nix.custom.conf\ninclude cycle.conf\n",
+        )
+        .unwrap();
+        std::fs::write(&custom_conf, "build-users-group = custombld\n").unwrap();
+        std::fs::write(&cycle_conf, "include nix.conf\n").unwrap();
+
+        assert_eq!(
+            read_nix_conf_build_users_group(&main_conf).as_deref(),
+            Some("custombld")
+        );
+    }
+
+    #[test]
+    fn classifies_nix_daemon_active_state() {
+        assert!(is_nix_daemon_active(Some("daemon"), None, false));
+        assert!(is_nix_daemon_active(
+            Some("unix:///nix/var/nix/daemon-socket/socket"),
+            None,
+            false
+        ));
+        assert!(!is_nix_daemon_active(Some("local"), None, true));
+        assert!(!is_nix_daemon_active(
+            Some("local?root=/tmp/store"),
+            None,
+            true
+        ));
+        assert!(!is_nix_daemon_active(Some("/tmp/store"), None, true));
+        assert!(!is_nix_daemon_active(
+            Some("ssh-ng://remote-host"),
+            None,
+            true
+        ));
+        assert!(is_nix_daemon_active(Some("auto"), Some("daemon"), false));
+        assert!(!is_nix_daemon_active(Some("auto"), Some("local"), true));
+        assert!(is_nix_daemon_active(Some("auto"), None, true));
+        assert!(!is_nix_daemon_active(Some("auto"), None, false));
+        assert!(is_nix_daemon_active(None, None, true));
+        assert!(!is_nix_daemon_active(None, None, false));
+    }
+
+    #[test]
+    fn multi_user_fallback_recovers_nixbld_and_preserves_single_user_and_explicit_empty() {
+        use crate::types::HostCapabilities;
+
+        let etc_group = "nixbld:x:30000:nixbld1,nixbld2\ncustombld:x:30001:cb1,cb2,cb3\n";
+        let etc_passwd = "\
+nixbld1:x:30001:30000:Nix build user 1:/var/empty:/sbin/nologin
+nixbld3:x:30003:30000:Nix build user 3:/var/empty:/sbin/nologin
+nixbld4:x:30004:30000:Nix build user 4:/var/empty:/sbin/nologin
+";
+
+        // 1. Multi-user daemon active, client reported empty build-users-group, nix.conf omitted
+        //    the key (relying on root daemon's default `nixbld`).
+        let mut cfg = DaemonConfig {
+            auto_allocate_uids: false,
+            build_users_group: Some(String::new()),
+            static_build_users: None,
+            ..Default::default()
+        };
+        resolve_multi_user_build_users_fallback(
+            &mut cfg,
+            true,
+            None,
+            Some(etc_group),
+            Some(etc_passwd),
+        );
+        assert_eq!(cfg.build_users_group.as_deref(), Some("nixbld"));
+        assert_eq!(cfg.static_build_users, Some(4));
+        let caps = HostCapabilities::default().with_daemon(cfg);
+        assert_eq!(caps.effective_uid_cap(), Some(4));
+
+        // 2. Multi-user daemon active, nix.conf specifies a custom build-users-group.
+        let mut custom_cfg = DaemonConfig {
+            auto_allocate_uids: false,
+            build_users_group: Some(String::new()),
+            static_build_users: None,
+            ..Default::default()
+        };
+        resolve_multi_user_build_users_fallback(
+            &mut custom_cfg,
+            true,
+            Some("custombld"),
+            Some(etc_group),
+            Some(etc_passwd),
+        );
+        assert_eq!(custom_cfg.build_users_group.as_deref(), Some("custombld"));
+        assert_eq!(custom_cfg.static_build_users, Some(3));
+
+        // 3. Multi-user daemon active, but nix.conf explicitly sets `build-users-group =` (empty).
+        let mut explicit_empty_cfg = DaemonConfig {
+            auto_allocate_uids: false,
+            build_users_group: Some(String::new()),
+            static_build_users: None,
+            ..Default::default()
+        };
+        resolve_multi_user_build_users_fallback(
+            &mut explicit_empty_cfg,
+            true,
+            Some(""),
+            Some(etc_group),
+            Some(etc_passwd),
+        );
+        assert_eq!(explicit_empty_cfg.build_users_group.as_deref(), Some(""));
+        assert_eq!(explicit_empty_cfg.static_build_users, None);
+        assert_eq!(
+            HostCapabilities::default()
+                .with_daemon(explicit_empty_cfg)
+                .effective_uid_cap(),
+            None
+        );
+
+        // 4. Single-user store (`daemon_active = false`) must NOT fall back even if /etc/group has nixbld.
+        let mut single_user_cfg = DaemonConfig {
+            auto_allocate_uids: false,
+            build_users_group: Some(String::new()),
+            static_build_users: None,
+            ..Default::default()
+        };
+        resolve_multi_user_build_users_fallback(
+            &mut single_user_cfg,
+            false,
+            None,
+            Some(etc_group),
+            Some(etc_passwd),
+        );
+        assert_eq!(single_user_cfg.build_users_group.as_deref(), Some(""));
+        assert_eq!(single_user_cfg.static_build_users, None);
+
+        // 5. `auto-allocate-uids = true` must never populate a static UID cap.
+        let mut auto_uid_cfg = DaemonConfig {
+            auto_allocate_uids: true,
+            build_users_group: Some(String::new()),
+            static_build_users: None,
+            ..Default::default()
+        };
+        resolve_multi_user_build_users_fallback(
+            &mut auto_uid_cfg,
+            true,
+            None,
+            Some(etc_group),
+            Some(etc_passwd),
+        );
+        assert_eq!(auto_uid_cfg.build_users_group.as_deref(), Some(""));
+        assert_eq!(auto_uid_cfg.static_build_users, None);
+
+        // 6. Missing `build-users-group` (`None`) on active daemon also falls back to `nixbld`.
+        let mut missing_key_cfg = DaemonConfig {
+            auto_allocate_uids: false,
+            build_users_group: None,
+            static_build_users: None,
+            ..Default::default()
+        };
+        resolve_multi_user_build_users_fallback(
+            &mut missing_key_cfg,
+            true,
+            None,
+            Some(etc_group),
+            Some(etc_passwd),
+        );
+        assert_eq!(missing_key_cfg.build_users_group.as_deref(), Some("nixbld"));
+        assert_eq!(missing_key_cfg.static_build_users, Some(4));
+
+        // 7. Active daemon with NSS/SSSD users not present in `/etc/group` still records
+        //    `build_users_group = Some("nixbld")` with `static_build_users = None` so `doctor`
+        //    warns instead of falsely reporting a single-user store.
+        let mut nss_cfg = DaemonConfig {
+            auto_allocate_uids: false,
+            build_users_group: Some(String::new()),
+            static_build_users: None,
+            ..Default::default()
+        };
+        resolve_multi_user_build_users_fallback(
+            &mut nss_cfg,
+            true,
+            None,
+            Some("root:x:0:\n"),
+            None,
+        );
+        assert_eq!(nss_cfg.build_users_group.as_deref(), Some("nixbld"));
+        assert_eq!(nss_cfg.static_build_users, None);
     }
 }

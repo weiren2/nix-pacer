@@ -94,6 +94,15 @@ impl<W: Write + Send> UiSink for AnsiUi<W> {
         }
 
         self.clear_footer();
+        if let Some(finished_drv) = match event {
+            UiEvent::BuildSucceeded { drv_path, .. }
+            | UiEvent::BuildFailed { drv_path, .. }
+            | UiEvent::BuildPreempted { drv_path, .. } => Some(drv_path),
+            _ => None,
+        } && let Some(snap) = &mut self.last_snapshot
+        {
+            snap.active_builds.retain(|b| &b.drv_path != finished_drv);
+        }
         if let Some(line) = format_event_line(event) {
             let _ = writeln!(self.writer, "{line}");
         }
@@ -288,8 +297,13 @@ fn format_event_line(event: &UiEvent) -> Option<String> {
             } else {
                 format!(": {excerpt}")
             };
+            let log_line = report
+                .log_path
+                .as_ref()
+                .map(|p| format!("\n       log: {}", p.display()))
+                .unwrap_or_default();
             format!(
-                "{color}FAIL\x1b[0m   {pkg_key} [{}] exit={} ({action}){detail}",
+                "{color}FAIL\x1b[0m   {pkg_key} [{}] exit={} ({action}){detail}{log_line}",
                 report.class, report.exit_code
             )
         }
@@ -469,6 +483,7 @@ mod tests {
                     tail_hash: None,
                     excerpt: "undefined reference to foo".into(),
                     oom_source: OomAttributionSource::None,
+                    log_path: Some(std::path::PathBuf::from("/tmp/run-1-broken-a1.log")),
                 },
                 will_retry: false,
                 next_cores: None,
@@ -495,8 +510,33 @@ mod tests {
         assert!(out.contains("firefox-unwrapped [exclusive/heuristic, heavy, quiet] 32c"));
         assert!(out.contains("racy-lib: parallel -> observed flaky (conf 72%)"));
         assert!(out.contains("undefined reference to foo"));
+        assert!(out.contains("log: /tmp/run-1-broken-a1.log"));
         // Must leave cursor visible and colors reset on finish/Drop.
         assert!(out.ends_with("\x1b[0m\x1b[?25h"));
+    }
+
+    #[test]
+    fn ansi_strips_finished_build_from_footer_immediately_on_completion() {
+        let buf = SharedBuf::default();
+        let snap = sample_snapshot();
+        let torch = snap.active_builds[0].drv_path.clone();
+        let mut ui = AnsiUi::with_writer(buf.clone(), 160);
+        ui.on_snapshot(&snap);
+        ui.on_event(&UiEvent::BuildSucceeded {
+            drv_path: torch.clone(),
+            pkg_key: PkgKey::from("python3-torch+cuda"),
+            wall_sec: 142.0,
+            peak_mem_bytes: Some(18 * GIB),
+        });
+        assert!(
+            ui.last_snapshot
+                .as_ref()
+                .unwrap()
+                .active_builds
+                .iter()
+                .all(|b| b.drv_path != torch)
+        );
+        ui.finish();
     }
 
     #[test]

@@ -77,7 +77,7 @@ pub struct DagNode {
     pub is_mem_heavy: bool,
     pub required_outputs: Vec<String>,
     pub est_wall_sec: f64,
-    pub cp_sec: f64,
+    pub critical_path_sec: f64,
     /// Number of non-preempted attempts consumed so far.
     pub attempts: u8,
     /// Persisted normalized failure tail hash from a previous run (for cross-run `Unknown` dedup).
@@ -105,8 +105,8 @@ impl DagNode {
         matches!(self.mode, ScheduleMode::Fetch)
     }
 
-    pub const fn cp_score(&self) -> f64 {
-        self.cp_sec
+    pub const fn critical_path_sec(&self) -> f64 {
+        self.critical_path_sec
     }
 
     pub fn force_solo(&self) -> bool {
@@ -271,7 +271,7 @@ impl BuildDag {
                     is_mem_heavy: spec.is_mem_heavy,
                     required_outputs,
                     est_wall_sec,
-                    cp_sec: est_wall_sec,
+                    critical_path_sec: est_wall_sec,
                     attempts: 0,
                     prior_tail_hash: None,
                     retry_constraint: None,
@@ -280,14 +280,15 @@ impl BuildDag {
             );
         }
 
-        // Bottom-up DP in reverse topological order: cp[u] = dur[u] + max_{v in dependents[u]} cp[v].
+        // Bottom-up DP in reverse topological order:
+        // critical_path[u] = dur[u] + max_{v in dependents[u]} critical_path[v].
         for drv in topo_order.iter().rev() {
             let max_dep_cp = dependents[drv]
                 .iter()
-                .map(|dep| nodes[dep].cp_sec)
+                .map(|dep| nodes[dep].critical_path_sec)
                 .fold(0.0_f64, f64::max);
             let node = nodes.get_mut(drv).expect("drv exists in nodes");
-            node.cp_sec = node.est_wall_sec + max_dep_cp;
+            node.critical_path_sec = node.est_wall_sec + max_dep_cp;
         }
 
         Ok(Self {
@@ -337,26 +338,27 @@ impl BuildDag {
         &self.topo_order
     }
 
-    /// Returns all nodes ordered by highest `(cp_sec, est_wall_sec)` with `drv_path` tie-breaker,
-    /// suitable for `pacer plan`.
+    /// Returns all nodes ordered by highest `(critical_path_sec, est_wall_sec)` with `drv_path`
+    /// tie-breaker, suitable for `pacer plan`.
     pub fn critical_path_order(&self) -> Vec<&DagNode> {
         let mut ordered: Vec<&DagNode> = self.nodes.values().collect();
-        ordered.sort_by(|a, b| cmp_cp_lpt(a, b));
+        ordered.sort_by(|a, b| compare_by_critical_path(a, b));
         ordered
     }
 
-    /// Returns ready nodes sorted deterministically by highest `(cp_sec, est_wall_sec, drv_path)`.
+    /// Returns ready nodes sorted deterministically by highest
+    /// `(critical_path_sec, est_wall_sec, drv_path)`.
     pub fn ready_candidates(&self) -> Vec<&DagNode> {
         let mut ready: Vec<&DagNode> = self
             .nodes
             .values()
             .filter(|n| matches!(n.state, NodeState::Ready))
             .collect();
-        ready.sort_by(|a, b| cmp_cp_lpt(a, b));
+        ready.sort_by(|a, b| compare_by_critical_path(a, b));
         ready
     }
 
-    /// Returns ready nodes with `ScheduleMode::Fetch` fast-laned first, then CP-LPT order.
+    /// Returns ready nodes with `ScheduleMode::Fetch` fast-laned first, then critical-path order.
     pub fn ready_candidates_fetch_first(&self) -> Vec<&DagNode> {
         let mut ready: Vec<&DagNode> = self
             .nodes
@@ -366,36 +368,38 @@ impl BuildDag {
         ready.sort_by(|a, b| {
             let a_non_fetch = a.mode != ScheduleMode::Fetch;
             let b_non_fetch = b.mode != ScheduleMode::Fetch;
-            a_non_fetch.cmp(&b_non_fetch).then_with(|| cmp_cp_lpt(a, b))
+            a_non_fetch
+                .cmp(&b_non_fetch)
+                .then_with(|| compare_by_critical_path(a, b))
         });
         ready
     }
 
-    /// Returns ready `ScheduleMode::Fetch` nodes sorted by CP-LPT.
+    /// Returns ready `ScheduleMode::Fetch` nodes sorted by critical path.
     pub fn ready_fetch_candidates(&self) -> Vec<&DagNode> {
         let mut ready: Vec<&DagNode> = self
             .nodes
             .values()
             .filter(|n| matches!(n.state, NodeState::Ready) && n.mode == ScheduleMode::Fetch)
             .collect();
-        ready.sort_by(|a, b| cmp_cp_lpt(a, b));
+        ready.sort_by(|a, b| compare_by_critical_path(a, b));
         ready
     }
 
-    /// Returns ready non-fetch compute nodes sorted by CP-LPT.
+    /// Returns ready non-fetch compute nodes sorted by critical path.
     pub fn ready_compute_candidates(&self) -> Vec<&DagNode> {
         let mut ready: Vec<&DagNode> = self
             .nodes
             .values()
             .filter(|n| matches!(n.state, NodeState::Ready) && n.mode != ScheduleMode::Fetch)
             .collect();
-        ready.sort_by(|a, b| cmp_cp_lpt(a, b));
+        ready.sort_by(|a, b| compare_by_critical_path(a, b));
         ready
     }
 
     /// Returns ready co-schedulable compute candidates (`Parallel`/`Flaky`/`Serial`, not forced
-    /// solo) sorted by CP-LPT for lookahead water-filling queue `Q_k` sizing so ready `Serial`
-    /// builds reserve 1 core instead of starving behind a single `Parallel` peer.
+    /// solo) sorted by critical path for lookahead water-filling so ready `Serial` builds reserve
+    /// 1 core instead of starving behind a single `Parallel` peer.
     pub fn ready_parallel_queue(&self) -> Vec<&DagNode> {
         let mut ready: Vec<&DagNode> = self
             .nodes
@@ -409,18 +413,18 @@ impl BuildDag {
                     && !n.force_solo()
             })
             .collect();
-        ready.sort_by(|a, b| cmp_cp_lpt(a, b));
+        ready.sort_by(|a, b| compare_by_critical_path(a, b));
         ready
     }
 
-    /// Returns ready `ScheduleMode::Exclusive` nodes sorted by CP-LPT.
+    /// Returns ready `ScheduleMode::Exclusive` nodes sorted by critical path.
     pub fn ready_exclusive_candidates(&self) -> Vec<&DagNode> {
         let mut ready: Vec<&DagNode> = self
             .nodes
             .values()
             .filter(|n| matches!(n.state, NodeState::Ready) && n.mode.is_exclusive())
             .collect();
-        ready.sort_by(|a, b| cmp_cp_lpt(a, b));
+        ready.sort_by(|a, b| compare_by_critical_path(a, b));
         ready
     }
 
@@ -691,6 +695,7 @@ impl BuildDag {
                         .clone()
                         .unwrap_or_else(|| "previously marked failed_permanent".to_owned()),
                     oom_source: OomAttributionSource::None,
+                    log_path: None,
                 };
                 let attempts = rec.attempts.min(u32::from(u8::MAX)) as u8;
                 let pruned = self.seed_failed_permanent(drv, report, attempts)?;
@@ -752,9 +757,9 @@ fn resolve_duration(est_wall_sec: Option<f64>, cold_prior: ColdPrior) -> f64 {
     }
 }
 
-fn cmp_cp_lpt(a: &DagNode, b: &DagNode) -> std::cmp::Ordering {
-    b.cp_sec
-        .total_cmp(&a.cp_sec)
+fn compare_by_critical_path(a: &DagNode, b: &DagNode) -> std::cmp::Ordering {
+    b.critical_path_sec
+        .total_cmp(&a.critical_path_sec)
         .then_with(|| b.est_wall_sec.total_cmp(&a.est_wall_sec))
         .then_with(|| a.drv_path.cmp(&b.drv_path))
 }
@@ -912,6 +917,7 @@ mod tests {
             tail_hash: Some("0123456789abcdef".into()),
             excerpt: "undefined reference to `broken_sym`".into(),
             oom_source: OomAttributionSource::None,
+            log_path: None,
         }
     }
 
@@ -984,11 +990,11 @@ mod tests {
         assert_eq!(dag.required_outputs(&c), &["bin"]);
         assert_eq!(dag.required_outputs(&d), &["*"]);
 
-        // CP scores: D=10, B=110, C=60, A=20+max(110,60)=130.
-        assert_eq!(dag.node(&d).unwrap().cp_score(), 10.0);
-        assert_eq!(dag.node(&b).unwrap().cp_score(), 110.0);
-        assert_eq!(dag.node(&c).unwrap().cp_score(), 60.0);
-        assert_eq!(dag.node(&a).unwrap().cp_score(), 130.0);
+        // Critical path scores: D=10, B=110, C=60, A=20+max(110,60)=130.
+        assert_eq!(dag.node(&d).unwrap().critical_path_sec(), 10.0);
+        assert_eq!(dag.node(&b).unwrap().critical_path_sec(), 110.0);
+        assert_eq!(dag.node(&c).unwrap().critical_path_sec(), 60.0);
+        assert_eq!(dag.node(&a).unwrap().critical_path_sec(), 130.0);
 
         // Initially only A is Ready.
         let ready: Vec<&DrvPath> = dag.ready_candidates().iter().map(|n| &n.drv_path).collect();
@@ -1199,8 +1205,8 @@ mod tests {
             .collect();
         assert_eq!(plan_order[0], &llvm);
         assert_eq!(plan_order[1], &rustc);
-        // `firefox-unwrapped` and `pgo-leaf` tie on `cp_sec = 1810s` / `est_wall_sec = 1800s`,
-        // so `cmp_cp_lpt` breaks the tie lexicographically by `drv_path`.
+        // `firefox-unwrapped` and `pgo-leaf` tie on `critical_path_sec = 1810s` / `est_wall_sec = 1800s`,
+        // so `compare_by_critical_path` breaks the tie lexicographically by `drv_path`.
         assert_eq!(plan_order[2], &firefox);
         assert_eq!(plan_order[3], &pgo_leaf);
         assert_eq!(plan_order[4], &cuda);
@@ -1653,9 +1659,9 @@ mod tests {
             Some(f64::NAN),
         )]);
         let mut dag = BuildDag::new(std::slice::from_ref(&pkg), &metas, specs, Some(&pkg)).unwrap();
-        // NaN estimate falls back to Standard cold prior (45.0s), yielding a clean positive cp_score.
+        // NaN estimate falls back to Standard cold prior (45.0s), yielding a clean positive critical_path_sec.
         assert_eq!(dag.node(&pkg).unwrap().est_wall_sec, 45.0);
-        assert_eq!(dag.node(&pkg).unwrap().cp_score(), 45.0);
+        assert_eq!(dag.node(&pkg).unwrap().critical_path_sec(), 45.0);
 
         dag.mark_started(&pkg, active_for(dag.node(&pkg).unwrap()))
             .unwrap();

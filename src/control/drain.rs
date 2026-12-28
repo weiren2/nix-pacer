@@ -3,6 +3,14 @@ use crate::types::{DeferReason, DrainTarget, DrvPath, ScheduleMode, SystemSnapsh
 
 pub const DEFAULT_GIANT_WAIT_SEC: f64 = 60.0;
 
+/// Highest-priority ready compute job evaluated for anti-starvation drain reservation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TopReadyJob<'a> {
+    pub drv_path: &'a DrvPath,
+    pub min_mem_bytes: u64,
+    pub force_solo: bool,
+}
+
 /// Coordinates exclusive drain barriers (`DrainTarget::Exclusive`) and anti-starvation
 /// reservations (`DrainTarget::ReservedGiant`, RAM-blocked giants and critical-path `force_solo`
 /// retries) under one unified `DrainTarget` state machine with a fast host-normalized `quietGate`.
@@ -105,8 +113,11 @@ impl DrainController {
     /// Evaluates the fast host-normalized `quietGate`:
     /// - Optional `/proc/pressure/cpu` `some.avg10 < maxCpuPsiSome10` (default `5.0`)
     /// - Explicit `maxLoadAvg1m` (`loadavg_1m < max_load_avg_1m`) when configured, otherwise
-    ///   5s rolling `/proc/stat` `host_cpu_busy_ratio < maxCpuBusyRatio` (default `0.15`),
-    ///   falling back to `loadavg_1m / T < maxCpuBusyRatio` while `host_cpu_busy_ratio` is `None`.
+    ///   5s rolling `/proc/stat` `host_cpu_busy_ratio < maxCpuBusyRatio` (default `0.15`).
+    /// - When `host_cpu_busy_ratio` is `None` on tick-0 startup while Linux CPU PSI is present and
+    ///   calm, avoids falling back to `loadavg_1m / T` (which conflates D-state I/O-wait tasks
+    ///   with CPU busyness). Only falls back to `loadavg_1m / T` when both `/proc/stat` and CPU
+    ///   PSI are unavailable (e.g. non-Linux platforms).
     pub fn is_host_quiet(&self, snapshot: &SystemSnapshot) -> bool {
         if let Some(psi_cpu) = &snapshot.psi_cpu
             && psi_cpu.some_avg10 >= self.quiet_gate.resolved_max_cpu_psi_some10()
@@ -121,6 +132,8 @@ impl DrainController {
         let max_busy = self.quiet_gate.resolved_max_cpu_busy_ratio();
         if let Some(busy_ratio) = snapshot.host_cpu_busy_ratio {
             busy_ratio < max_busy
+        } else if snapshot.psi_cpu.is_some() {
+            true
         } else {
             let threads = f64::from(snapshot.host_threads.max(1));
             (snapshot.loadavg_1m / threads) < max_busy
@@ -171,9 +184,9 @@ impl DrainController {
     /// `force_solo` retries. Returns `true` if `DrainTarget` changed.
     pub fn update_reservation(
         &mut self,
-        top_ready: Option<(&DrvPath, u64, bool)>,
-        e_ram: u64,
-        b_admit: u64,
+        top_ready: Option<TopReadyJob<'_>>,
+        effective_ram_bytes: u64,
+        admit_budget_bytes: u64,
         active_count: usize,
         now_sec: f64,
     ) -> bool {
@@ -182,8 +195,9 @@ impl DrainController {
         }
 
         if let DrainTarget::ReservedGiant(ref reserved) = self.target {
-            let keep = top_ready.is_some_and(|(drv, p_top, force_solo)| {
-                drv == reserved && (force_solo || e_ram >= p_top)
+            let keep = top_ready.is_some_and(|job| {
+                job.drv_path == reserved
+                    && (job.force_solo || effective_ram_bytes >= job.min_mem_bytes)
             });
             if !keep {
                 self.target = DrainTarget::None;
@@ -191,36 +205,38 @@ impl DrainController {
                 self.giant_blocked_since = None;
                 return true;
             }
-            if let Some((_, _, force_solo)) = top_ready {
-                self.reserved_is_force_solo = force_solo;
+            if let Some(job) = top_ready {
+                self.reserved_is_force_solo = job.force_solo;
             }
             return false;
         }
 
-        let Some((drv, p_top, force_solo)) = top_ready else {
+        let Some(job) = top_ready else {
             self.giant_blocked_since = None;
             return false;
         };
 
-        let blocked_by_siblings =
-            active_count > 0 && (force_solo || (e_ram >= p_top && b_admit < p_top));
+        let blocked_by_siblings = active_count > 0
+            && (job.force_solo
+                || (effective_ram_bytes >= job.min_mem_bytes
+                    && admit_budget_bytes < job.min_mem_bytes));
         if !blocked_by_siblings {
             self.giant_blocked_since = None;
             return false;
         }
 
         match &self.giant_blocked_since {
-            Some((tracked, since)) if tracked == drv => {
+            Some((tracked, since)) if tracked == job.drv_path => {
                 if now_sec - *since >= self.giant_wait_sec {
-                    self.target = DrainTarget::ReservedGiant(drv.clone());
-                    self.reserved_is_force_solo = force_solo;
+                    self.target = DrainTarget::ReservedGiant(job.drv_path.clone());
+                    self.reserved_is_force_solo = job.force_solo;
                     true
                 } else {
                     false
                 }
             }
             _ => {
-                self.giant_blocked_since = Some((drv.clone(), now_sec));
+                self.giant_blocked_since = Some((job.drv_path.clone(), now_sec));
                 false
             }
         }
@@ -307,7 +323,22 @@ mod tests {
             Ok(())
         );
 
-        // Startup fallback when host_cpu_busy_ratio is None: checks loadavg_1m / T < 0.15.
+        // Tick-0 startup on Linux with calm CPU PSI and no `/proc/stat` window yet:
+        // must NOT fall back to `loadavg_1m / T` (D-state I/O-wait tasks falsely block quietGate).
+        let tick0_iowait_ok = snap_quiet(None, Some(0.06), 5.51, 32); // 5.51/32 = 17.2% >= 15%
+        assert_eq!(
+            drain.check_exclusive_ready(&tick0_iowait_ok, 0, 0, true, 15.0),
+            Ok(())
+        );
+        // High CPU PSI still blocks on tick 0 even when host_cpu_busy_ratio is None.
+        let tick0_cpu_busy = snap_quiet(None, Some(8.5), 1.0, 32);
+        assert_eq!(
+            drain.check_exclusive_ready(&tick0_cpu_busy, 0, 0, true, 16.0),
+            Err(DeferReason::QuietHostBusy)
+        );
+
+        // Non-Linux / no-PSI fallback when both host_cpu_busy_ratio and psi_cpu are None:
+        // checks loadavg_1m / T < 0.15.
         let fallback_busy = snap_quiet(None, None, 6.4, 32); // 0.20 >= 0.15
         assert_eq!(
             drain.check_exclusive_ready(&fallback_busy, 0, 0, true, 20.0),
@@ -377,20 +408,13 @@ mod tests {
         let excl = DrvPath::from("/nix/store/44444444444444444444444444444444-firefox.drv");
         let mut drain = DrainController::new(QuietGateConfig::default());
 
-        assert!(!drain.update_reservation(
-            Some((&giant, 40 * GIB, false)),
-            60 * GIB,
-            20 * GIB,
-            2,
-            0.0
-        ));
-        assert!(drain.update_reservation(
-            Some((&giant, 40 * GIB, false)),
-            60 * GIB,
-            20 * GIB,
-            2,
-            60.0
-        ));
+        let giant_job = TopReadyJob {
+            drv_path: &giant,
+            min_mem_bytes: 40 * GIB,
+            force_solo: false,
+        };
+        assert!(!drain.update_reservation(Some(giant_job), 60 * GIB, 20 * GIB, 2, 0.0));
+        assert!(drain.update_reservation(Some(giant_job), 60 * GIB, 20 * GIB, 2, 60.0));
         assert_eq!(drain.target(), &DrainTarget::ReservedGiant(giant.clone()));
         assert_eq!(
             drain.allows_launch(&sibling, ScheduleMode::Parallel),
@@ -402,13 +426,7 @@ mod tests {
         // Exclusive takes precedence over ReservedGiant and is not cleared by external RAM drop.
         assert!(drain.request_exclusive(excl.clone()));
         assert_eq!(drain.target(), &DrainTarget::Exclusive(excl));
-        assert!(!drain.update_reservation(
-            Some((&giant, 40 * GIB, false)),
-            30 * GIB,
-            10 * GIB,
-            2,
-            65.0
-        ));
+        assert!(!drain.update_reservation(Some(giant_job), 30 * GIB, 10 * GIB, 2, 65.0));
         assert!(matches!(drain.target(), DrainTarget::Exclusive(_)));
     }
 
@@ -418,20 +436,13 @@ mod tests {
         let fetch = DrvPath::from("/nix/store/33333333333333333333333333333333-src.drv");
         let mut drain = DrainController::new(QuietGateConfig::default());
 
-        assert!(!drain.update_reservation(
-            Some((&retry_drv, 8 * GIB, true)),
-            80 * GIB,
-            60 * GIB,
-            1,
-            0.0
-        ));
-        assert!(drain.update_reservation(
-            Some((&retry_drv, 8 * GIB, true)),
-            80 * GIB,
-            60 * GIB,
-            1,
-            60.0
-        ));
+        let retry_job = TopReadyJob {
+            drv_path: &retry_drv,
+            min_mem_bytes: 8 * GIB,
+            force_solo: true,
+        };
+        assert!(!drain.update_reservation(Some(retry_job), 80 * GIB, 60 * GIB, 1, 0.0));
+        assert!(drain.update_reservation(Some(retry_job), 80 * GIB, 60 * GIB, 1, 60.0));
         assert_eq!(
             drain.allows_launch(&fetch, ScheduleMode::Fetch),
             Err(DeferReason::ReservedGiantDraining)

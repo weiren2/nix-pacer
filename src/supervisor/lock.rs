@@ -2,9 +2,10 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+use crate::types::unix_now_secs;
 
 pub const LOCK_FILE_NAME: &str = "run.lock";
 
@@ -127,7 +128,7 @@ impl RunLock {
         let info = LockInfo {
             pid: std::process::id(),
             flake_ref: flake_ref.into(),
-            started_at: unix_now(),
+            started_at: unix_now_secs(),
         };
 
         let payload = serde_json::to_string(&info).unwrap_or_else(|_| {
@@ -247,12 +248,6 @@ fn write_lock_metadata(file: &mut File, payload: &str) -> Result<(), std::io::Er
     file.write_all(payload.as_bytes())?;
     file.write_all(b"\n")?;
     file.sync_data()
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
 }
 
 #[cfg(test)]

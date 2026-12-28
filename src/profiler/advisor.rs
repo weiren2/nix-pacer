@@ -561,11 +561,8 @@ pub fn compute_suggestions(
             _ => None,
         };
 
-        let mut max_cores = if mode_suggestion != Some(ScheduleMode::Serial)
-            && prof.oom_rate > 0.0
-            && let Some(oom_c) = prof.last_oom_cores
-        {
-            Some(CoreSpec::Absolute((oom_c / 2).max(1)))
+        let mut max_cores = if mode_suggestion != Some(ScheduleMode::Serial) {
+            suggested_portable_oom_max_cores(prof)
         } else {
             None
         };
@@ -731,6 +728,26 @@ fn escape_nix_str(raw: &str) -> String {
         .replace('\t', "\\t")
 }
 
+fn suggested_portable_oom_max_cores(prof: &PkgProfile) -> Option<CoreSpec> {
+    const SUGGEST_MIN_OOM_RATE: f64 = 0.15;
+    if prof.oom_rate < SUGGEST_MIN_OOM_RATE {
+        return None;
+    }
+    let last_oom_cores = prof.last_oom_cores?;
+    // Emit a host-portable percentage cap (`"25%"..="50%"`) rather than a machine-specific
+    // absolute thread count so suggested declarative rules remain valid across hosts.
+    let pct = match prof.max_tested_cores {
+        Some(max_tested) if max_tested > last_oom_cores && max_tested > 0 => {
+            let safe_cores = f64::from((last_oom_cores / 2).max(1));
+            let raw_pct = (safe_cores / f64::from(max_tested)) * 100.0;
+            let stepped = (raw_pct / 5.0).floor() * 5.0;
+            stepped.clamp(25.0, 50.0)
+        }
+        _ => 50.0,
+    };
+    Some(CoreSpec::Percent(pct))
+}
+
 fn build_empirical_comment(p: &PkgProfile) -> String {
     let mut parts = Vec::new();
     if let Some(peak) = p.peak_commit_bytes {
@@ -751,7 +768,14 @@ fn build_empirical_comment(p: &PkgProfile) -> String {
         parts.push(format!("flaky {:.0}%", p.flaky_rate * 100.0));
     }
     if p.oom_rate > 0.0 {
-        parts.push(format!("oom {:.0}%", p.oom_rate * 100.0));
+        match (p.last_oom_cores, p.last_oom_host_mem_bytes) {
+            (Some(cores), Some(ram)) if ram > 0 => parts.push(format!(
+                "oom {:.0}% ({cores}c on {} host)",
+                p.oom_rate * 100.0,
+                format_bytes(ram)
+            )),
+            _ => parts.push(format!("oom {:.0}%", p.oom_rate * 100.0)),
+        }
     }
     parts.push(format!("n={}", p.sample_count));
     parts.push(format!("conf={:.2}", p.confidence));
@@ -1015,7 +1039,7 @@ mod tests {
         assert!(nix.contains(
             r#"{ match.pkgKey = "firefox-unwrapped"; mode = "exclusive"; quietHost = true; }"#
         ));
-        assert!(nix.contains(r#"{ match.pkgKey = "python3-torch+cuda"; maxCores = 8; }"#));
+        assert!(nix.contains(r#"{ match.pkgKey = "python3-torch+cuda"; maxCores = "50%"; }"#));
         assert!(nix.contains(r#"{ match.pkgKey = "serial-\${weird}"; mode = "serial"; }"#));
         assert!(nix.contains(r#"{ match.pkgKey = "flaky-app"; mode = "flaky"; maxRetries = 3; }"#));
         assert!(nix.contains("WARNING rule #0"));
@@ -1115,5 +1139,35 @@ mod tests {
         assert!(text.contains("24.0 GiB"));
         assert!(text.contains("calibrated (4.0 GiB base + 3.0 GiB/core)"));
         assert!(text.contains("Detected Flags: rocm"));
+    }
+
+    #[test]
+    fn suggest_gates_max_cores_on_oom_rate_and_emits_portable_percentages() {
+        let policy = PolicyConfig::default();
+
+        // Low OOM rate (10% < 15%): must NOT emit a maxCores suggestion.
+        let mut rare_oom = sample_profile("rare-oom", ScheduleMode::Parallel, 12, 10, 0.98);
+        rare_oom.oom_rate = 0.10;
+        rare_oom.last_oom_cores = Some(16);
+        let rare_res = compute_suggestions(&[rare_oom], &policy, 0.50);
+        assert!(rare_res.suggestions.is_empty());
+
+        // Chronic OOM at 16c on a 32c-tested package -> portable percentage cap (25%), not absolute.
+        let mut chronic_oom = sample_profile("chronic-oom", ScheduleMode::Parallel, 24, 6, 0.91);
+        chronic_oom.oom_rate = 0.25;
+        chronic_oom.max_tested_cores = Some(32);
+        chronic_oom.last_oom_cores = Some(16);
+        chronic_oom.last_oom_host_mem_bytes = Some(64 * GIB);
+        let chronic_res = compute_suggestions(&[chronic_oom], &policy, 0.50);
+        assert_eq!(chronic_res.suggestions.len(), 1);
+        assert_eq!(
+            chronic_res.suggestions[0].max_cores,
+            Some(CoreSpec::Percent(25.0))
+        );
+        assert!(
+            chronic_res.suggestions[0]
+                .comment
+                .contains("16c on 64.0 GiB host")
+        );
     }
 }

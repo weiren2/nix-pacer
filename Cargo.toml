@@ -1,10 +1,11 @@
 [package]
 name = "pacer"
-version = "0.1.0"
+version = "0.2.0-dev"
 edition = "2024"
 rust-version = "1.88"
 description = "Adaptive, profiling local NixOS build orchestrator"
 license = "MIT"
+repository = "https://github.com/weiren2/nix-pacer"
 
 [dependencies]
 anyhow = "1"

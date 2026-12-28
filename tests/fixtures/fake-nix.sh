@@ -44,7 +44,6 @@ if [ "$is_nix_store" -eq 1 ]; then
     target=""
     saw_max_jobs_zero=0
     saw_builders_empty=0
-    saw_extra_builders_empty=0
     saw_substitute_false=0
     saw_indirect=0
     saw_realise=0
@@ -64,8 +63,6 @@ if [ "$is_nix_store" -eq 1 ]; then
             --option)
                 if [ "${2:-}" = "builders" ] && [ "${3:-}" = "" ]; then
                     saw_builders_empty=1
-                elif [ "${2:-}" = "extra-builders" ] && [ "${3:-}" = "" ]; then
-                    saw_extra_builders_empty=1
                 elif [ "${2:-}" = "substitute" ] && [ "${3:-}" = "false" ]; then
                     saw_substitute_false=1
                 fi
@@ -86,7 +83,7 @@ if [ "$is_nix_store" -eq 1 ]; then
         esac
     done
 
-    if [ "$saw_max_jobs_zero" -ne 1 ] || [ "$saw_builders_empty" -ne 1 ] || [ "$saw_extra_builders_empty" -ne 1 ] || [ "$saw_substitute_false" -ne 1 ] || [ "$saw_indirect" -ne 1 ] || [ "$saw_realise" -ne 1 ]; then
+    if [ "$saw_max_jobs_zero" -ne 1 ] || [ "$saw_builders_empty" -ne 1 ] || [ "$saw_substitute_false" -ne 1 ] || [ "$saw_indirect" -ne 1 ] || [ "$saw_realise" -ne 1 ]; then
         printf 'error: pin_store_path missing required hardening flags\n' >&2
         exit 2
     fi
@@ -242,7 +239,6 @@ case "$subcmd" in
         max_jobs=""
         is_print_out_paths=0
         saw_builders_empty=0
-        saw_extra_builders_empty=0
         saw_substitute_false=0
         out_link=""
         target=""
@@ -273,8 +269,6 @@ case "$subcmd" in
                 --option)
                     if [ "${2:-}" = "builders" ] && [ "${3:-}" = "" ]; then
                         saw_builders_empty=1
-                    elif [ "${2:-}" = "extra-builders" ] && [ "${3:-}" = "" ]; then
-                        saw_extra_builders_empty=1
                     elif [ "${2:-}" = "substitute" ] && [ "${3:-}" = "false" ]; then
                         saw_substitute_false=1
                     fi
@@ -300,8 +294,8 @@ case "$subcmd" in
         done
 
         if [ "$is_dry_run" -eq 1 ]; then
-            if [ "$max_jobs" != "1" ] || [ "$saw_builders_empty" -ne 1 ] || [ "$saw_extra_builders_empty" -ne 1 ]; then
-                printf 'error: dry_run_plan missing local isolation flags (max_jobs=%s, builders=%s, extra_builders=%s)\n' "$max_jobs" "$saw_builders_empty" "$saw_extra_builders_empty" >&2
+            if [ "$max_jobs" != "1" ] || [ "$saw_builders_empty" -ne 1 ]; then
+                printf 'error: dry_run_plan missing local isolation flags (max_jobs=%s, builders=%s)\n' "$max_jobs" "$saw_builders_empty" >&2
                 exit 2
             fi
             cat >&2 <<'EOF'
@@ -318,9 +312,9 @@ EOF
             exit 0
         fi
 
-        # `resolve_out_path`: `--max-jobs 0 --option builders "" --option extra-builders "" --option substitute false --out-link <link> --print-out-paths`
+        # `resolve_out_path`: `--max-jobs 0 --option builders "" --option substitute false --out-link <link> --print-out-paths`
         if [ "$max_jobs" = "0" ] && [ "$is_print_out_paths" -eq 1 ]; then
-            if [ "$saw_builders_empty" -ne 1 ] || [ "$saw_extra_builders_empty" -ne 1 ] || [ "$saw_substitute_false" -ne 1 ] || [ -z "$out_link" ]; then
+            if [ "$saw_builders_empty" -ne 1 ] || [ "$saw_substitute_false" -ne 1 ] || [ -z "$out_link" ]; then
                 printf 'error: resolve_out_path missing required flags\n' >&2
                 exit 2
             fi
@@ -331,7 +325,7 @@ EOF
         fi
 
         if [ "$max_jobs" = "0" ]; then
-            if [ "$saw_builders_empty" -ne 1 ] || [ "$saw_extra_builders_empty" -ne 1 ]; then
+            if [ "$saw_builders_empty" -ne 1 ]; then
                 printf 'error: prefetch_substitutes missing builder isolation flags\n' >&2
                 exit 2
             fi
@@ -344,7 +338,7 @@ EOF
             exit 0
         fi
 
-        if [ "$max_jobs" != "1" ] || [ "$saw_builders_empty" -ne 1 ] || [ "$saw_extra_builders_empty" -ne 1 ]; then
+        if [ "$max_jobs" != "1" ] || [ "$saw_builders_empty" -ne 1 ]; then
             printf 'error: run_build missing worker isolation flags\n' >&2
             exit 2
         fi

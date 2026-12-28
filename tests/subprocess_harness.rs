@@ -169,6 +169,16 @@ async fn end_to_end_streaming_phase_timing_out_link_and_sibling_filtering() {
     assert!(outcome.phase_durations["buildPhase"] >= 0.05);
     assert!(outcome.phase_durations["installPhase"] >= 0.02);
     assert!(!outcome.phase_durations.contains_key("checkPhase"));
+    let timeline_phases: Vec<&str> = outcome
+        .phase_timeline
+        .iter()
+        .map(|span| span.phase.as_str())
+        .collect();
+    assert_eq!(
+        timeline_phases,
+        vec!["unpackPhase", "buildPhase", "installPhase"]
+    );
+    assert!(outcome.phase_timeline.iter().all(|span| span.start_ms > 0));
 
     // Realized multi-output symlinks are populated from `--out-link` and cleaned up via GcRootGuard.
     assert_eq!(
@@ -227,24 +237,17 @@ async fn end_to_end_streaming_phase_timing_out_link_and_sibling_filtering() {
             .any(|w| w == ["--option", "eval-cache", "false"])
     );
 
-    // dry_run_plan passes `--max-jobs 1 --option builders "" --option extra-builders ""` +
+    // dry_run_plan passes `--max-jobs 1 --option builders ""` +
     // build/shared args without eval-only flags.
     let dry_run_args = invocations
         .iter()
         .find(|inv| inv.contains(&"--dry-run".to_owned()))
         .expect("expected dry-run invocation");
-    assert!(dry_run_args.windows(8).any(|w| {
-        w == [
-            "--max-jobs",
-            "1",
-            "--option",
-            "builders",
-            "",
-            "--option",
-            "extra-builders",
-            "",
-        ]
-    }));
+    assert!(
+        dry_run_args
+            .windows(5)
+            .any(|w| { w == ["--max-jobs", "1", "--option", "builders", ""] })
+    );
     assert!(dry_run_args.contains(&"--show-trace".to_owned()));
     assert!(dry_run_args.contains(&"--fallback".to_owned()));
     assert!(!dry_run_args.contains(&"--impure".to_owned()));
@@ -272,7 +275,7 @@ async fn end_to_end_streaming_phase_timing_out_link_and_sibling_filtering() {
             .windows(4)
             .any(|w| w == ["--log-format", "internal-json", "-v", "-L"])
     );
-    assert!(build_args.windows(10).any(|w| {
+    assert!(build_args.windows(7).any(|w| {
         w == [
             "--max-jobs",
             "1",
@@ -280,9 +283,6 @@ async fn end_to_end_streaming_phase_timing_out_link_and_sibling_filtering() {
             "12",
             "--option",
             "builders",
-            "",
-            "--option",
-            "extra-builders",
             "",
         ]
     }));
@@ -527,6 +527,7 @@ extra-trusted-public-keys = cache.example.org-1:ABCDEF=
         &[(
             "FAKE_NIX_CONFIG_SHOW_JSON",
             r#"{
+                "store":{"value":"local"},
                 "use-cgroups":{"value":true},
                 "experimental-features":{"value":["nix-command","flakes"]},
                 "auto-allocate-uids":{"value":false},
@@ -1252,7 +1253,10 @@ async fn sqlite_wal_migrations_and_build_outcome_persistence() {
 
     let run_id = {
         let store = Store::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(
+            store.schema_version().unwrap(),
+            pacer::store::CURRENT_SCHEMA_VERSION
+        );
 
         let run_id = store
             .create_run(
@@ -1319,6 +1323,10 @@ async fn sqlite_wal_migrations_and_build_outcome_persistence() {
                 host_mem_total_bytes: Some(128 * pacer::types::GIB),
                 host_threads: Some(32),
                 finished_at: 1_700_000_010,
+                started_ms: Some(1_700_000_000_000),
+                finished_ms: Some(1_700_000_010_000),
+                phase_timeline_json: None,
+                log_path: None,
             })
             .unwrap();
         run_id
@@ -1439,4 +1447,317 @@ async fn untrusted_user_compile_failure_and_force_cancellable_eval_and_prefetch(
         .await
         .unwrap_err();
     assert!(err.to_string().contains("cancelled"));
+}
+
+#[tokio::test]
+async fn engine_failure_logs_telemetry_phase_timeline_and_cli_trace_profile_roundtrip() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use pacer::config::PolicyConfig;
+    use pacer::probe::default_probe;
+    use pacer::scheduler::{SchedulerConfig, SchedulerEngine};
+    use pacer::types::{Accelerator, DaemonConfig, DrvMeta, DryRunPlan, HostCapabilities};
+    use pacer::ui::PlainUi;
+
+    let tmp = TempDir::new().unwrap();
+    let arg_lines_log = tmp.path().join("arg_lines.log");
+    let fake_bin = write_fake_nix_wrapper(
+        tmp.path(),
+        "fake-nix",
+        &[(
+            "FAKE_NIX_ARG_LINES_LOG",
+            arg_lines_log.to_string_lossy().into_owned(),
+        )],
+    );
+
+    let state_dir = tmp.path().join("state");
+    let db_path = state_dir.join("state.db");
+    let logs_dir = state_dir.join("logs");
+
+    let ok_drv = DrvPath::from("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ok-phases-1.0.drv");
+    let fail_drv =
+        DrvPath::from("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-fail-compile-1.0.drv");
+
+    let make_meta = |drv: &DrvPath, pname: &str| DrvMeta {
+        drv_path: drv.clone(),
+        name: format!("{pname}-1.0"),
+        pname: pname.to_owned(),
+        version: "1.0".to_owned(),
+        system: "x86_64-linux".to_owned(),
+        outputs: BTreeMap::from([(
+            "out".to_owned(),
+            StorePath::from(format!(
+                "/nix/store/11111111111111111111111111111111-{pname}"
+            )),
+        )]),
+        input_drvs: BTreeMap::new(),
+        input_srcs: Vec::new(),
+        env: BTreeMap::new(),
+        is_fod: false,
+        required_system_features: Vec::new(),
+        accelerator: Accelerator::None,
+        has_pgo_markers: false,
+    };
+
+    let metas = BTreeMap::from([
+        (ok_drv.clone(), make_meta(&ok_drv, "ok-phases")),
+        (fail_drv.clone(), make_meta(&fail_drv, "fail-compile")),
+    ]);
+    let plan = DryRunPlan {
+        to_build: vec![ok_drv.clone(), fail_drv.clone()],
+        to_fetch: Vec::new(),
+        required_outputs: BTreeMap::new(),
+    };
+
+    let backend = Arc::new(RealNixBackend::new().with_nix_bin(&fake_bin));
+    let probe = default_probe();
+    let store = Store::open(&db_path).unwrap();
+
+    let mut cfg = SchedulerConfig::new(
+        PolicyConfig::default(),
+        ".#workstation",
+        ActivateAction::Build,
+    );
+    cfg.logs_dir = Some(logs_dir.clone());
+    // Pre-probing capabilities avoids a duplicate `nix config show --json` inside engine.run().
+    cfg.preprobed_capabilities = Some(HostCapabilities {
+        host_threads: 8,
+        mem_total_bytes: 32 * pacer::types::GIB,
+        daemon: DaemonConfig::default(),
+        ..Default::default()
+    });
+
+    let ui = Box::new(PlainUi::with_writer(Vec::new()));
+    let mut engine = SchedulerEngine::new(cfg, backend, probe, store, ui);
+    let result = engine
+        .run(&ok_drv, &plan, metas, BuildCancel::new())
+        .await
+        .unwrap();
+
+    assert_eq!(result.outcome, RunOutcome::PartialFailed);
+    assert_eq!(result.realized.len(), 1);
+    assert_eq!(result.permanent_failures.len(), 1);
+    assert_eq!(result.completed_builds.len(), 1);
+
+    // Pre-probed capabilities prevented `nix config show --json` from being spawned.
+    let invocations = parse_logged_arg_invocations(&arg_lines_log);
+    assert!(
+        !invocations
+            .iter()
+            .any(|inv| inv.contains(&"config".to_owned()) && inv.contains(&"show".to_owned())),
+        "engine spawned redundant `nix config show` despite preprobed_capabilities"
+    );
+
+    // Failure log exists ONLY for the failed build (never for the succeeded build).
+    let (_, _, ref fail_report) = result.permanent_failures[0];
+    let log_path = fail_report
+        .log_path
+        .as_ref()
+        .expect("expected saved failure log path");
+    assert!(log_path.is_file());
+    let log_files: Vec<_> = std::fs::read_dir(&logs_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(log_files, vec![log_path.clone()]);
+    let log_contents = std::fs::read_to_string(log_path).unwrap();
+    assert!(log_contents.contains("# pkg_key: fail-compile"));
+    assert!(log_contents.contains("undefined reference to foo"));
+
+    // SQLite store has v2 timestamps, ordered phase timeline, log_path, and run_telemetry.
+    let store = engine.into_store();
+    let samples = store.list_samples_for_run(result.run_id).unwrap();
+    assert_eq!(samples.len(), 2);
+    let ok_sample = samples
+        .iter()
+        .find(|s| s.pkg_key.as_str() == "ok-phases")
+        .unwrap();
+    assert!(ok_sample.started_ms.is_some());
+    assert!(ok_sample.finished_ms.is_some());
+    assert!(ok_sample.log_path.is_none());
+    let timeline_json = ok_sample
+        .phase_timeline_json
+        .as_deref()
+        .expect("expected phase_timeline_json");
+    let spans: Vec<pacer::types::PhaseSpan> = serde_json::from_str(timeline_json).unwrap();
+    assert!(!spans.is_empty());
+    assert_eq!(spans[0].phase, "unpackPhase");
+
+    let fail_sample = samples
+        .iter()
+        .find(|s| s.pkg_key.as_str() == "fail-compile")
+        .unwrap();
+    assert_eq!(
+        fail_sample.log_path.as_deref(),
+        Some(log_path.to_string_lossy().as_ref())
+    );
+
+    let telemetry = store.list_telemetry_for_run(result.run_id).unwrap();
+    assert!(telemetry.len() >= 2);
+    drop(store);
+
+    // Exercise the compiled `pacer` binary CLI end-to-end.
+    let pacer_bin = env!("CARGO_BIN_EXE_pacer");
+
+    // 1. `--version`
+    let ver_out = StdCommand::new(pacer_bin)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(ver_out.status.success());
+    let ver_stdout = String::from_utf8(ver_out.stdout).unwrap();
+    assert!(ver_stdout.starts_with("pacer "));
+
+    // 2. `status --json` includes `"version"`
+    let status_out = StdCommand::new(pacer_bin)
+        .args(["status", "--json", "--state-db"])
+        .arg(&db_path)
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert!(
+        status_json["version"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+    );
+    assert_eq!(status_json["profiled_packages"], 2);
+
+    // 3. `trace --latest -o <path>` emits valid Chrome Trace / Perfetto JSON
+    let trace_path = tmp.path().join("trace.json");
+    let trace_out = StdCommand::new(pacer_bin)
+        .args(["trace", "--latest", "--state-db"])
+        .arg(&db_path)
+        .arg("-o")
+        .arg(&trace_path)
+        .output()
+        .unwrap();
+    assert!(
+        trace_out.status.success(),
+        "trace CLI failed: {}",
+        String::from_utf8_lossy(&trace_out.stderr)
+    );
+    let trace_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&trace_path).unwrap()).unwrap();
+    assert_eq!(trace_json["metadata"]["run_id"], result.run_id);
+    assert_eq!(trace_json["metadata"]["legacy_v1_fallback"], false);
+    assert!(
+        trace_json["traceEvents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["ph"] == "X" && e["cat"] == "phase" && e["name"] == "buildPhase")
+    );
+
+    // 4. `profile export` -> scrubbed JSON -> `profile import --dry-run` -> `profile import`
+    let bundle_path = tmp.path().join("fleet-bundle.json");
+    let export_out = StdCommand::new(pacer_bin)
+        .args(["profile", "export", "--state-db"])
+        .arg(&db_path)
+        .arg("-o")
+        .arg(&bundle_path)
+        .output()
+        .unwrap();
+    assert!(export_out.status.success());
+    let bundle_raw = std::fs::read_to_string(&bundle_path).unwrap();
+    assert!(bundle_raw.contains("pacer-profile-bundle/v1"));
+    assert!(
+        !bundle_raw.contains(log_path.to_str().unwrap()),
+        "exported profile bundle must scrub local failure log paths"
+    );
+
+    let target_db = tmp.path().join("target-state").join("state.db");
+    let dry_out = StdCommand::new(pacer_bin)
+        .args(["profile", "import"])
+        .arg(&bundle_path)
+        .args(["--dry-run", "--state-db"])
+        .arg(&target_db)
+        .output()
+        .unwrap();
+    assert!(dry_out.status.success());
+    assert!(
+        !target_db.exists(),
+        "--dry-run must not create target state DB"
+    );
+
+    let import_out = StdCommand::new(pacer_bin)
+        .args(["profile", "import"])
+        .arg(&bundle_path)
+        .args(["--strategy", "merge", "--state-db"])
+        .arg(&target_db)
+        .output()
+        .unwrap();
+    assert!(import_out.status.success());
+    let import_stdout = String::from_utf8(import_out.stdout).unwrap();
+    assert!(import_stdout.contains("imported=2"));
+
+    let target_store = Store::open_read_only(&target_db).unwrap().unwrap();
+    assert_eq!(target_store.list_all_pkg_profiles().unwrap().len(), 2);
+    let imported_samples = target_store
+        .list_non_preempted_samples_for_pkg(&PkgKey::from("ok-phases"), 12)
+        .unwrap();
+    assert_eq!(imported_samples.len(), 1);
+    assert_eq!(imported_samples[0].run_id, None);
+}
+
+#[test]
+fn cli_trace_reads_legacy_v1_db_read_only_without_mutating_schema() {
+    let tmp = TempDir::new().unwrap();
+    let v1_db = tmp.path().join("legacy-v1.db");
+    {
+        let conn = rusqlite::Connection::open(&v1_db).unwrap();
+        conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 1u32).unwrap();
+        conn.execute(
+            "INSERT INTO runs (flake_ref, target_host, action, top_drv, started_at, finished_at, outcome)
+             VALUES ('.#legacy', NULL, 'build', '/nix/store/00000000000000000000000000000000-top.drv', 1000, 1060, 'succeeded')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO build_samples (
+                 run_id, drv_path, pkg_key, pname, version,
+                 assigned_mode, mode_source, assigned_cores,
+                 concurrent_jobs_start, concurrent_jobs_max,
+                 wall_sec, phase_durations_json, detected_flags_json,
+                 attribution_source, telemetry_completeness,
+                 oom_killed, oom_attribution_source, preempted,
+                 exit_code, succeeded, retry_count, flaky_pass,
+                 pressure_band_at_start, finished_at
+             ) VALUES (
+                 1, '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-legacy-1.0.drv', 'legacy-pkg', 'legacy-pkg', '1.0',
+                 'parallel', 'default', 4,
+                 1, 1,
+                 25.0, '{\"buildPhase\":20.0}', '{}',
+                 'cgroup_v2', 'full',
+                 0, 'none', 0,
+                 0, 1, 0, 0,
+                 'green', 1040
+             )",
+            [],
+        )
+        .unwrap();
+    }
+
+    let pacer_bin = env!("CARGO_BIN_EXE_pacer");
+    let trace_out = StdCommand::new(pacer_bin)
+        .args(["trace", "--latest", "--state-db"])
+        .arg(&v1_db)
+        .output()
+        .unwrap();
+    assert!(
+        trace_out.status.success(),
+        "v1 trace CLI failed: {}",
+        String::from_utf8_lossy(&trace_out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&trace_out.stdout).unwrap();
+    assert_eq!(parsed["metadata"]["legacy_v1_fallback"], true);
+    assert_eq!(parsed["metadata"]["build_count"], 1);
+    assert_eq!(parsed["metadata"]["telemetry_sample_count"], 0);
+
+    // Must remain schema v1 (strictly read-only).
+    let ro = Store::open_read_only(&v1_db).unwrap().unwrap();
+    assert_eq!(ro.schema_version().unwrap(), 1);
 }

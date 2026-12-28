@@ -481,6 +481,7 @@ impl NixBackend for FakeNixBackend {
                 cancelled: true,
                 wall_sec,
                 phase_durations: BTreeMap::new(),
+                phase_timeline: Vec::new(),
                 last_phase: behavior.last_phase,
                 detected_flags: behavior.detected_flags,
                 log_tail: Vec::new(),
@@ -540,6 +541,7 @@ impl NixBackend for FakeNixBackend {
             cancelled: false,
             wall_sec,
             phase_durations,
+            phase_timeline: Vec::new(),
             last_phase: behavior.last_phase,
             detected_flags: behavior.detected_flags,
             log_tail: behavior.log_tail,
@@ -663,6 +665,7 @@ fn healthy_snapshot(avail_gib: u64) -> SystemSnapshot {
         },
         psi_memory: PsiMetric::default(),
         psi_io: PsiMetric::default(),
+        build_io_psi: None,
         psi_cpu: None,
         host_cpu_busy_ratio: Some(0.05),
         zfs_arc: None,
@@ -2098,6 +2101,7 @@ async fn sim_17_small_laptop_4t_8gib_disk_only_non_zfs_zero_deadlock() {
         },
         psi_memory: PsiMetric::default(),
         psi_io: PsiMetric::default(),
+        build_io_psi: None,
         psi_cpu: Some(PsiMetric::default()),
         host_cpu_busy_ratio: Some(0.05),
         zfs_arc: None,
@@ -2186,6 +2190,7 @@ async fn sim_18_zram_host_16t_16gib_zram_only_non_zfs_unmat_and_zero_disk_swap()
         },
         psi_memory: PsiMetric::default(),
         psi_io: PsiMetric::default(),
+        build_io_psi: None,
         psi_cpu: Some(PsiMetric::default()),
         host_cpu_busy_ratio: Some(0.05),
         zfs_arc: None,
@@ -2277,6 +2282,7 @@ async fn sim_19_swapless_8t_16gib_non_zfs_tightened_headroom_and_clean_admission
         },
         psi_memory: PsiMetric::default(),
         psi_io: PsiMetric::default(),
+        build_io_psi: None,
         psi_cpu: None,
         host_cpu_busy_ratio: Some(0.04),
         zfs_arc: None,
@@ -2379,6 +2385,7 @@ async fn sim_20_workstation_32t_256gib_solo_100pct_waterfill_fast_quiet_gate_and
         },
         psi_memory: PsiMetric::default(),
         psi_io: PsiMetric::default(),
+        build_io_psi: None,
         psi_cpu: Some(PsiMetric {
             some_avg10: 0.2,
             ..Default::default()
@@ -2539,6 +2546,7 @@ async fn sim_21_big_server_128t_512gib_static_16_uid_pool_clamps_jobs_and_bounds
         },
         psi_memory: PsiMetric::default(),
         psi_io: PsiMetric::default(),
+        build_io_psi: None,
         psi_cpu: Some(PsiMetric::default()),
         host_cpu_busy_ratio: Some(0.02),
         zfs_arc: None,
@@ -2739,4 +2747,368 @@ async fn sim_22_ready_serial_builds_co_launch_alongside_higher_cp_parallel_job()
             launch.launched_at_sec
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sim_23_poisoned_global_io_psi_stays_green_with_clean_build_cgroup_io_psi() {
+    // Unrelated io_uring workload keeps global `/proc/pressure/io` at 82.8% full while the Nix
+    // build cgroup `io.pressure` is 0.0%. Scheduler must stay Green with zero 10s Yellow stalls,
+    // and only escalate when `build_io_psi` itself rises.
+    let mut snap = healthy_snapshot(96);
+    snap.psi_io.full_avg10 = 82.8;
+    snap.psi_io.full_avg60 = 73.1;
+    snap.build_io_psi = Some(PsiMetric::default());
+
+    let probe = Arc::new(FakeSystemProbe::new(snap));
+    probe.schedule_snapshot_change(8.0, |s| {
+        s.build_io_psi = Some(PsiMetric {
+            some_avg10: 55.0,
+            full_avg10: 48.0,
+            ..Default::default()
+        });
+    });
+    let backend = Arc::new(FakeNixBackend::new(Arc::clone(&probe)));
+
+    let a = make_drv('1', "py-a");
+    let b = make_drv('2', "py-b");
+    let c = make_drv('3', "py-c");
+    let d = make_drv('4', "py-d");
+    let top = make_drv('5', "top");
+
+    let mut metas = BTreeMap::new();
+    for (drv, name) in [(&a, "py-a"), (&b, "py-b"), (&c, "py-c"), (&d, "py-d")] {
+        metas.insert(drv.clone(), make_meta(drv, name, &[]));
+        backend.set_attempts(drv, vec![SimAttemptBehavior::ok(3).with_mem_mib(256)]);
+    }
+    metas.insert(top.clone(), make_meta(&top, "top", &[&a, &b, &c, &d]));
+    backend.set_attempts(&top, vec![SimAttemptBehavior::ok(8).with_mem_mib(256)]);
+
+    let (_dir, store) = temp_store();
+    let (ui, events) = RecordingUi::new();
+    let mut engine = SchedulerEngine::new(
+        SchedulerConfig::new(
+            PolicyConfig::default(),
+            ".#workstation",
+            ActivateAction::Build,
+        ),
+        backend.clone(),
+        probe,
+        store,
+        Box::new(ui),
+    );
+
+    let plan = DryRunPlan {
+        to_build: vec![a.clone(), b.clone(), c.clone(), d.clone(), top.clone()],
+        to_fetch: Vec::new(),
+        required_outputs: BTreeMap::new(),
+    };
+    let res = engine
+        .run(&top, &plan, metas, BuildCancel::new())
+        .await
+        .unwrap();
+
+    assert_eq!(res.outcome, RunOutcome::Succeeded);
+    let launches = backend.launches();
+    // All 4 parallel leaves launch immediately at t=0 without false Red/Yellow gating.
+    for leaf in [&a, &b, &c, &d] {
+        let l = launches.iter().find(|r| &r.drv_path == leaf).unwrap();
+        assert!(
+            l.launched_at_sec < 0.5,
+            "poisoned global IO PSI falsely stalled leaf {leaf} until {:.2}s",
+            l.launched_at_sec
+        );
+    }
+    // Later genuine build cgroup IO PSI spike at t=8s properly escalates to Yellow.
+    let saw_build_io_yellow = events.lock().unwrap().iter().any(|e| {
+        matches!(
+            e,
+            UiEvent::PressureChanged {
+                from: PressureBand::Green,
+                to: PressureBand::Yellow,
+            }
+        )
+    });
+    assert!(
+        saw_build_io_yellow,
+        "expected genuine build_io_psi spike to escalate Green -> Yellow"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sim_24_warm_arc_exempts_fetches_and_trivial_builds_while_pacing_heavy_builds() {
+    // Warm ZFS ARC leaves MemAvailable (6 GiB) <= reserve (6.4 GiB) -> direct_ram_bytes == 0,
+    // with 60 GiB reclaimable ARC. Fetch and Trivial builds must launch immediately with zero
+    // 9s ARC-ramp stalls, while heavy Standard builds still pace 9s apart.
+    let mut snap = healthy_snapshot(6);
+    snap.zfs_arc = Some(ZfsArc {
+        size_bytes: 64 * GIB,
+        c_min_bytes: 4 * GIB,
+        c_max_bytes: 124 * GIB,
+        dnode_size_bytes: 4 * GIB,
+    });
+    let probe = Arc::new(FakeSystemProbe::new(snap));
+    let backend = Arc::new(FakeNixBackend::new(Arc::clone(&probe)));
+
+    let fetch1 = make_drv('1', "src-1");
+    let fetch2 = make_drv('2', "src-2");
+    let triv1 = make_drv('3', "unit-a.service");
+    let triv2 = make_drv('4', "etc-registry");
+    let heavy1 = make_drv('5', "heavy-1");
+    let heavy2 = make_drv('6', "heavy-2");
+    let top = make_drv('7', "top");
+
+    let mut metas = BTreeMap::new();
+    for (drv, name) in [(&fetch1, "src-1"), (&fetch2, "src-2")] {
+        let mut m = make_meta(drv, name, &[]);
+        m.is_fod = true;
+        metas.insert(drv.clone(), m);
+        backend.set_attempts(drv, vec![SimAttemptBehavior::ok(3).with_mem_mib(64)]);
+    }
+    for (drv, name) in [(&triv1, "unit-a.service"), (&triv2, "etc-registry")] {
+        let mut m = make_meta(drv, name, &[]);
+        m.env.insert("preferLocalBuild".into(), "1".into());
+        m.env.insert("allowSubstitutes".into(), String::new());
+        metas.insert(drv.clone(), m);
+        backend.set_attempts(drv, vec![SimAttemptBehavior::ok(1).with_mem_mib(32)]);
+    }
+    for (drv, name) in [(&heavy1, "heavy-1"), (&heavy2, "heavy-2")] {
+        metas.insert(drv.clone(), make_meta(drv, name, &[]));
+        backend.set_attempts(drv, vec![SimAttemptBehavior::ok(15).with_mem(4)]);
+    }
+    metas.insert(
+        top.clone(),
+        make_meta(
+            &top,
+            "top",
+            &[&fetch1, &fetch2, &triv1, &triv2, &heavy1, &heavy2],
+        ),
+    );
+    backend.set_attempts(&top, vec![SimAttemptBehavior::ok(1).with_mem_mib(64)]);
+
+    let (_dir, store) = temp_store();
+    let (ui, _events) = RecordingUi::new();
+    let mut engine = SchedulerEngine::new(
+        SchedulerConfig::new(
+            PolicyConfig::default(),
+            ".#workstation",
+            ActivateAction::Build,
+        ),
+        backend.clone(),
+        probe,
+        store,
+        Box::new(ui),
+    );
+
+    let plan = DryRunPlan {
+        to_build: vec![
+            fetch1.clone(),
+            fetch2.clone(),
+            triv1.clone(),
+            triv2.clone(),
+            heavy1.clone(),
+            heavy2.clone(),
+            top.clone(),
+        ],
+        to_fetch: Vec::new(),
+        required_outputs: BTreeMap::new(),
+    };
+    let res = engine
+        .run(&top, &plan, metas, BuildCancel::new())
+        .await
+        .unwrap();
+
+    assert_eq!(res.outcome, RunOutcome::Succeeded);
+    let launches = backend.launches();
+    for exempt in [&fetch1, &fetch2, &triv1, &triv2] {
+        let l = launches.iter().find(|r| &r.drv_path == exempt).unwrap();
+        assert!(
+            l.launched_at_sec < 1.0,
+            "exempt job {exempt} should not stall on warm ARC (launched at {:.2}s)",
+            l.launched_at_sec
+        );
+    }
+    for triv in [&triv1, &triv2] {
+        let l = launches.iter().find(|r| &r.drv_path == triv).unwrap();
+        assert_eq!(l.cores, 1, "trivial build {triv} must run with 1 core");
+    }
+
+    let h1 = launches.iter().find(|r| r.drv_path == heavy1).unwrap();
+    let h2 = launches.iter().find(|r| r.drv_path == heavy2).unwrap();
+    let heavy_gap = (h2.launched_at_sec - h1.launched_at_sec).abs();
+    assert!(
+        heavy_gap >= 8.9,
+        "heavy ARC-backed builds must still respect 9s ARC ramp gap (got {heavy_gap:.2}s)"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sim_25_tail_phase_fixup_releases_unmaterialized_reserve_but_install_phase_holds_it() {
+    // 128 GiB host with 34 GiB available -> E_ram = 27.6 GiB.
+    // Job A & Job B each predict ~23 GiB (oversubscribers, inelastic peak 20 GiB * 1.15 margin?
+    // Seed calibrated flat 20 GiB base + 0/core -> admit pred = 20 * 1.15 = 23 GiB).
+    // Job A uses 2 GiB live RAM (21 GiB unmaterialized reserve):
+    //   - During `buildPhase` (6s) and `installPhase` (10s): Job B MUST stay deferred!
+    //   - When Job A enters `fixupPhase` at t=16s: unmaterialized reserve drops to 0 ->
+    //     admit_budget jumps from 6.6 GiB to 27.6 GiB >= 23 GiB -> Job B launches immediately
+    //     while Job A is STILL running its 10s `fixupPhase`!
+    let probe = Arc::new(FakeSystemProbe::new(healthy_snapshot(34)));
+    let backend = Arc::new(FakeNixBackend::new(Arc::clone(&probe)));
+
+    let job_a = make_drv('1', "heavy-a");
+    let job_b = make_drv('2', "heavy-b");
+    let top = make_drv('3', "top");
+
+    let mut metas = BTreeMap::new();
+    metas.insert(job_a.clone(), make_meta(&job_a, "heavy-a", &[]));
+    metas.insert(job_b.clone(), make_meta(&job_b, "heavy-b", &[]));
+    metas.insert(top.clone(), make_meta(&top, "top", &[&job_a, &job_b]));
+
+    let mut beh_a = SimAttemptBehavior::ok(26).with_mem(2);
+    beh_a.phase_steps = vec![
+        (Duration::from_secs(6), "buildPhase".to_owned(), 20.0),
+        (Duration::from_secs(10), "installPhase".to_owned(), 60.0),
+        (Duration::from_secs(10), "fixupPhase".to_owned(), 62.0),
+    ];
+    backend.set_attempts(&job_a, vec![beh_a]);
+    backend.set_attempts(&job_b, vec![SimAttemptBehavior::ok(5).with_mem(2)]);
+    backend.set_attempts(&top, vec![SimAttemptBehavior::ok(1).with_mem_mib(64)]);
+
+    let (_dir, store) = temp_store();
+    // Seed heavy-a with longer wall so it launches first, both with 20 GiB flat base -> 23 GiB admit.
+    seed_calibrated_profile(&store, "heavy-a", 600.0, 20, 0, 20);
+    seed_calibrated_profile(&store, "heavy-b", 300.0, 20, 0, 20);
+
+    // Cap heavy-a to 16 cores so 12 compute cores remain free; job B is blocked strictly by
+    // unmaterialized RAM headroom during buildPhase/installPhase and unblocks on fixupPhase.
+    let policy = PolicyConfig {
+        rules: vec![PolicyRule {
+            match_spec: RuleMatch {
+                pkg_key: Some("heavy-a".into()),
+                ..Default::default()
+            },
+            max_cores: Some(CoreSpec::Absolute(16)),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let (ui, _events) = RecordingUi::new();
+    let mut engine = SchedulerEngine::new(
+        SchedulerConfig::new(policy, ".#workstation", ActivateAction::Build),
+        backend.clone(),
+        probe,
+        store,
+        Box::new(ui),
+    );
+
+    let plan = DryRunPlan {
+        to_build: vec![job_a.clone(), job_b.clone(), top.clone()],
+        to_fetch: Vec::new(),
+        required_outputs: BTreeMap::new(),
+    };
+    let res = engine
+        .run(&top, &plan, metas, BuildCancel::new())
+        .await
+        .unwrap();
+
+    assert_eq!(res.outcome, RunOutcome::Succeeded);
+    let launches = backend.launches();
+    let launch_a = launches.iter().find(|l| l.drv_path == job_a).unwrap();
+    let launch_b = launches.iter().find(|l| l.drv_path == job_b).unwrap();
+    assert!(launch_a.launched_at_sec < 0.5);
+    // Must stay blocked through buildPhase (0..6s) AND installPhase (6..16s), then unblock
+    // during fixupPhase (16..26s) BEFORE job A exits at t=26s!
+    assert!(
+        launch_b.launched_at_sec >= 15.8 && launch_b.launched_at_sec < 20.0,
+        "expected job B to stay blocked during installPhase and launch on fixupPhase (~16s), got {:.2}s",
+        launch_b.launched_at_sec
+    );
+    assert_eq!(
+        launch_b.active_at_launch, 1,
+        "job B should overlap with job A's fixupPhase"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sim_26_cuda_compiler_vs_runtime_wrapper_and_calibrated_cuda_solo_cores() {
+    // 128 GiB host with 90 GiB avail -> E_ram = 83.6 GiB:
+    // - Calibrated `ColdPrior::Cuda` (4 GiB + 2.2 GiB/c -> 74.4 GiB at 32c <= 83.6 GiB) lets a
+    //   solo CUDA compiler build saturate all 32 cores (previously capped at 25c under 3.2 GiB/c!).
+    // - CUDA runtime-only wrapper (`cuda_cudart` without `cuda_nvcc`) gets `ColdPrior::Standard`
+    //   instead of `ColdPrior::Cuda` while preserving `+cuda` pkg_key identity in SQLite.
+    let probe = Arc::new(FakeSystemProbe::new(healthy_snapshot(90)));
+    let backend = Arc::new(FakeNixBackend::new(Arc::clone(&probe)));
+
+    let cuda_core = make_drv('1', "onnxruntime");
+    let cuda_py = make_drv('2', "python3.13-onnxruntime");
+
+    let mut metas = BTreeMap::new();
+    let mut core_meta = make_meta(&cuda_core, "onnxruntime", &[]);
+    core_meta.input_drvs.insert(
+        DrvPath::from("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cuda_nvcc-12.8.drv"),
+        vec!["out".into()],
+    );
+    core_meta.accelerator = Accelerator::Cuda;
+    metas.insert(cuda_core.clone(), core_meta);
+
+    let mut py_meta = make_meta(&cuda_py, "onnxruntime", &[&cuda_core]);
+    py_meta.name = "python3.13-onnxruntime-1.0".into();
+    py_meta.input_drvs.insert(
+        DrvPath::from("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-cuda_cudart-12.8.drv"),
+        vec!["out".into()],
+    );
+    py_meta.accelerator = Accelerator::Cuda;
+    metas.insert(cuda_py.clone(), py_meta);
+
+    backend.set_attempts(&cuda_core, vec![SimAttemptBehavior::ok(5).with_mem(20)]);
+    backend.set_attempts(&cuda_py, vec![SimAttemptBehavior::ok(3).with_mem(1)]);
+
+    let (_dir, store) = temp_store();
+    let (ui, _events) = RecordingUi::new();
+    let mut engine = SchedulerEngine::new(
+        SchedulerConfig::new(
+            PolicyConfig::default(),
+            ".#workstation",
+            ActivateAction::Build,
+        ),
+        backend.clone(),
+        probe,
+        store,
+        Box::new(ui),
+    );
+
+    let plan = DryRunPlan {
+        to_build: vec![cuda_core.clone(), cuda_py.clone()],
+        to_fetch: Vec::new(),
+        required_outputs: BTreeMap::new(),
+    };
+    let res = engine
+        .run(&cuda_py, &plan, metas, BuildCancel::new())
+        .await
+        .unwrap();
+
+    assert_eq!(res.outcome, RunOutcome::Succeeded);
+    let launches = backend.launches();
+    let core_launch = launches.iter().find(|l| l.drv_path == cuda_core).unwrap();
+    assert_eq!(
+        core_launch.cores, 32,
+        "tightened ColdPrior::Cuda (4G + 2.2G/c) should allow solo 32c on 83.6 GiB E_ram"
+    );
+    let py_launch = launches.iter().find(|l| l.drv_path == cuda_py).unwrap();
+    assert_eq!(py_launch.cores, 32);
+
+    // Verify both packages recorded distinct `+cuda` pkg_keys in SQLite.
+    let store = engine.into_store();
+    assert!(
+        store
+            .get_pkg_profile(&PkgKey::from("onnxruntime+cuda"))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_pkg_profile(&PkgKey::from("python3-onnxruntime+cuda"))
+            .unwrap()
+            .is_some()
+    );
 }

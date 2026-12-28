@@ -122,15 +122,20 @@ impl<W: Write + Send> UiSink for PlainUi<W> {
                 } else {
                     "permanent".to_owned()
                 };
+                let log_part = report
+                    .log_path
+                    .as_ref()
+                    .map(|p| format!(" log={}", p.display()))
+                    .unwrap_or_default();
                 let excerpt = first_non_empty_line(&report.excerpt);
                 if excerpt.is_empty() {
                     format!(
-                        "FAIL {pkg_key} class={} exit={} {action}",
+                        "FAIL {pkg_key} class={} exit={} {action}{log_part}",
                         report.class, report.exit_code
                     )
                 } else {
                     format!(
-                        "FAIL {pkg_key} class={} exit={} {action} | {excerpt}",
+                        "FAIL {pkg_key} class={} exit={} {action}{log_part} | {excerpt}",
                         report.class, report.exit_code
                     )
                 }
@@ -309,5 +314,25 @@ mod tests {
                 .contains("STATUS [GREEN] RAM avail 95.0 GiB (+32.0 GiB ARC) | swap 18% zram 42%")
         );
         assert!(lines[4].contains("DONE outcome=succeeded realized=10"));
+
+        let mut fail_ui = PlainUi::with_fixed_timestamp(Vec::new(), "12:34:57");
+        fail_ui.on_event(&UiEvent::BuildFailed {
+            drv_path: DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-broken-1.0.drv"),
+            pkg_key: PkgKey::from("broken"),
+            report: crate::types::FailureReport {
+                class: crate::types::FailureClass::DeterministicCompile,
+                exit_code: 2,
+                failed_phase: Some("buildPhase".into()),
+                tail_hash: None,
+                excerpt: "missing symbol".into(),
+                oom_source: crate::types::OomAttributionSource::None,
+                log_path: Some(std::path::PathBuf::from("/tmp/run-3-broken-a1.log")),
+            },
+            will_retry: false,
+            next_cores: None,
+        });
+        let fail_text = String::from_utf8(fail_ui.into_inner()).unwrap();
+        assert!(fail_text.contains("log=/tmp/run-3-broken-a1.log"));
+        assert!(fail_text.contains("| missing symbol"));
     }
 }

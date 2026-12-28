@@ -131,7 +131,7 @@ pub fn format_drain_target(target: &DrainTarget) -> Option<String> {
     match target {
         DrainTarget::None => None,
         DrainTarget::Exclusive(drv) => Some(format!("Exclusive {}", drv.drv_name())),
-        DrainTarget::ReservedGiant(drv) => Some(format!("Giant {}", drv.drv_name())),
+        DrainTarget::ReservedGiant(drv) => Some(format!("Reserved {}", drv.drv_name())),
     }
 }
 
@@ -286,7 +286,7 @@ mod tests {
         );
         assert_eq!(
             format_drain_target(&DrainTarget::ReservedGiant(drv)).as_deref(),
-            Some("Giant firefox-unwrapped-135.0")
+            Some("Reserved firefox-unwrapped-135.0")
         );
 
         // ZFS vs non-ZFS RAM formatting.

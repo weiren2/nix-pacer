@@ -1,7 +1,8 @@
+use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -13,11 +14,18 @@ use crate::config::policy::{DEFAULT_POLICY_PATH, PolicyConfig, PolicyOverrides};
 use crate::nix::activate::{ActivationError, ActivationPlan, activate_with_gcroot_cancellable};
 use crate::nix::backend::RealNixBackend;
 use crate::nix::cli::parse_nix_passthrough_args;
-use crate::nix::gcroot::{GcRootGuard, allocate_link_path, default_runtime_dir};
-use crate::probe::{ProbeDiagnostics, default_probe, probe_diagnostics};
+use crate::nix::gcroot::{
+    GcRootGuard, allocate_link_path, default_runtime_dir, sweep_stale_gcroots,
+};
+use crate::probe::{ProbeDiagnostics, default_probe, host_thread_count, probe_diagnostics};
 use crate::profiler::advisor::{
     ReportSort, SuggestFormat, compute_suggestions, format_inspect, format_report, format_suggest,
 };
+use crate::profiler::bundle::{
+    ImportOptions, ImportStrategy, ProfileBundle, export_profile_bundle, format_import_summary,
+    import_profile_bundle, preview_profile_import,
+};
+use crate::profiler::trace::format_trace_json;
 use crate::scheduler::engine::{SchedulerConfig, SchedulerEngine, build_planned_dag};
 use crate::store::db::{Store, default_db_path, default_state_dir};
 use crate::supervisor::lock::{LockInfo, LockProbe, RunLock};
@@ -25,18 +33,25 @@ use crate::supervisor::signal::{SignalHandle, spawn_signal_listener};
 use crate::types::{
     ActivateAction, BuildCancel, CoreSpec, DaemonConfig, DrvStateStatus, HostCapabilities, MemInfo,
     NixBackend, NodeState, PkgKey, RunOutcome, SwapInfo, SwapKind, SystemProbe, TrustStatus,
+    unix_now_secs,
 };
 use crate::ui::{
     UiMode, collect_build_badges, create_ui, format_bytes, format_duration, truncate_chars,
 };
 
+pub const PACER_VERSION: &str = match option_env!("PACER_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 const MIN_NIX_MAJOR: u32 = 2;
 const MIN_NIX_MINOR: u32 = 36;
+const RUN_SUMMARY_TOP_N: usize = 5;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "pacer",
-    version,
+    version = PACER_VERSION,
     about = "Adaptive, profiling local NixOS build orchestrator"
 )]
 pub struct Cli {
@@ -46,7 +61,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Evaluate a flake target and show the unbuilt DAG, orthogonal modes, and CP-LPT order.
+    /// Evaluate a flake target and show the unbuilt DAG, orthogonal modes, and critical-path order.
     Plan(PlanArgs),
     /// Build a flake target with adaptive memory/PSI pacing and empirical profiling.
     Build(BuildArgs),
@@ -56,11 +71,13 @@ pub enum Commands {
     Test(ActivateArgs),
     /// Build and register a NixOS configuration for next boot (`boot`).
     Boot(ActivateArgs),
-    /// Inspect, report, suggest, or reset empirical package build profiles.
+    /// Inspect, report, suggest, export, import, or reset empirical package build profiles.
     Profile {
         #[command(subcommand)]
         command: ProfileCommands,
     },
+    /// Export a Perfetto / Chrome Trace JSON timeline for a recorded build run.
+    Trace(TraceArgs),
     /// Show active run lock, recent runs, permanent failures, and profiled package counts.
     Status(StatusArgs),
     /// Verify Nix, trust, cgroup v2 delegation, PSI, build UIDs, swap/ZFS capabilities, policy, and DB.
@@ -85,6 +102,22 @@ pub struct PlanArgs {
 
     #[command(flatten)]
     pub paths: CommonPaths,
+
+    /// Override concurrent green core budget (integer or percentage like `75%`).
+    #[arg(long)]
+    pub cores: Option<CoreSpec>,
+
+    /// Override solo/exclusive core budget (integer or percentage like `100%`).
+    #[arg(long)]
+    pub solo_cores: Option<CoreSpec>,
+
+    /// Override maximum concurrent nix build jobs.
+    #[arg(short = 'j', long)]
+    pub max_jobs: Option<u16>,
+
+    /// Disable automatic application of empirical package profiles for this plan.
+    #[arg(long)]
+    pub no_auto_profile: bool,
 
     /// Ignore cached permanent failure markers from prior runs.
     #[arg(long)]
@@ -200,6 +233,59 @@ pub enum ProfileCommands {
         #[arg(long)]
         state_db: Option<PathBuf>,
     },
+    /// Export scrubbed empirical profiles and rolling-window samples as a shareable JSON bundle.
+    Export {
+        /// Write bundle JSON to this file instead of stdout.
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+
+        /// Glob filter(s) on `pkg_key` (e.g. `python3-*`, `*+cuda`). May be repeated.
+        #[arg(long = "pkg")]
+        pkg: Vec<String>,
+
+        /// Path to SQLite state database.
+        #[arg(long)]
+        state_db: Option<PathBuf>,
+    },
+    /// Import a shared `pacer-profile-bundle/v1` JSON file (or `-` for stdin).
+    Import {
+        /// Path to profile bundle JSON file (or `-` for stdin).
+        path: PathBuf,
+
+        /// Conflict strategy: `merge` (default), `prefer-local`, or `replace`.
+        #[arg(long, default_value = "merge")]
+        strategy: ImportStrategy,
+
+        /// Allow importing a bundle produced on a different CPU architecture or OS.
+        #[arg(long)]
+        allow_cross_arch: bool,
+
+        /// Validate and preview import counts without modifying SQLite.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Path to SQLite state database.
+        #[arg(long)]
+        state_db: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct TraceArgs {
+    /// Run ID to export (defaults to the most recent run when omitted).
+    pub run_id: Option<i64>,
+
+    /// Explicitly select the most recent run.
+    #[arg(long, conflicts_with = "run_id")]
+    pub latest: bool,
+
+    /// Write Chrome Trace / Perfetto JSON to this file instead of stdout.
+    #[arg(short = 'o', long = "output")]
+    pub output: Option<PathBuf>,
+
+    /// Path to SQLite state database.
+    #[arg(long)]
+    pub state_db: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -243,6 +329,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
             cmd_execute(args.build, ActivateAction::Boot, args.target_host).await
         }
         Commands::Profile { command } => cmd_profile(command),
+        Commands::Trace(args) => cmd_trace(args),
         Commands::Status(args) => cmd_status(args),
         Commands::Doctor(args) => cmd_doctor(args).await,
     }
@@ -289,6 +376,10 @@ async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
     let extra_args = parse_nix_passthrough_args(&args.nix_args)?;
     let policy = PolicyConfig::load(&PolicyOverrides {
         config_path: args.paths.policy.clone(),
+        cores: args.cores,
+        solo_cores: args.solo_cores,
+        max_jobs: args.max_jobs,
+        auto_apply_profiles: args.no_auto_profile.then_some(false),
         ..Default::default()
     })?;
     let (db_path, _) = resolve_db_and_state_dir(args.paths.state_db.as_deref());
@@ -392,7 +483,7 @@ async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
                 min_cores: n.min_cores,
                 max_cores: n.max_cores,
                 est_wall_sec: n.est_wall_sec,
-                cp_sec: n.cp_sec,
+                cp_sec: n.critical_path_sec,
                 state: plan_state_label(&n.state).to_owned(),
             })
             .collect();
@@ -464,7 +555,7 @@ async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
             truncate_chars(&mode_col, 26),
             cores_col,
             format_duration(node.est_wall_sec),
-            format_duration(node.cp_sec),
+            format_duration(node.critical_path_sec),
             plan_state_label(&node.state),
             node.drv_path.drv_name(),
         );
@@ -511,8 +602,18 @@ async fn cmd_execute(
     policy.validate_for_host(startup_caps.host_threads.max(1))?;
 
     let _run_lock = RunLock::acquire(&state_dir, &args.flake_ref)?;
+    let runtime_dir = default_runtime_dir();
+    let mut swept_gcroots = sweep_stale_gcroots(&runtime_dir);
+    let fallback_gcroot_dir = state_dir.join("gcroots");
+    if fallback_gcroot_dir != runtime_dir {
+        swept_gcroots += sweep_stale_gcroots(&fallback_gcroot_dir);
+    }
+    if swept_gcroots > 0 {
+        eprintln!("pacer: removed {swept_gcroots} stale GC root symlink(s)");
+    }
+
     let mut store = Store::open(&db_path)?;
-    let maint = store.run_startup_maintenance(unix_now())?;
+    let maint = store.run_startup_maintenance(unix_now_secs())?;
     if maint.crashed_runs > 0 {
         eprintln!(
             "pacer: marked {} stale running session(s) as crashed",
@@ -571,12 +672,13 @@ async fn cmd_execute(
     }
 
     let metas = backend.load_derivations(&dry_run.to_build).await?;
-    let runtime_dir = default_runtime_dir();
 
     let mut sched_cfg = SchedulerConfig::new(policy, &args.flake_ref, action);
     sched_cfg.retry_failed = args.retry_failed;
     sched_cfg.target_host = target_host.clone();
     sched_cfg.gcroot_dir = Some(runtime_dir.clone());
+    sched_cfg.logs_dir = Some(state_dir.join("logs"));
+    sched_cfg.preprobed_capabilities = Some(startup_caps);
     sched_cfg.extra_args = extra_args.clone();
 
     let ui = create_ui(args.ui);
@@ -591,6 +693,15 @@ async fn cmd_execute(
         );
     }
 
+    if args.ui != UiMode::Json {
+        eprint!("{}", format_run_summary(&result, dry_run.to_fetch.len()));
+    } else if matches!(
+        result.outcome,
+        RunOutcome::PartialFailed | RunOutcome::AbortedDiskFull
+    ) {
+        print_failure_summary(&result);
+    }
+
     // Never run activation if a signal arrived (even if the final build raced to completion).
     if let Some(code) = interrupted_exit_code(&signal_handle, &cancel) {
         return Ok(code);
@@ -599,7 +710,6 @@ async fn cmd_execute(
     match result.outcome {
         RunOutcome::Interrupted => return Ok(ExitCode::from(130)),
         RunOutcome::PartialFailed | RunOutcome::AbortedDiskFull => {
-            print_failure_summary(&result);
             return Ok(ExitCode::FAILURE);
         }
         RunOutcome::Succeeded => {}
@@ -738,7 +848,7 @@ fn cmd_profile(command: ProfileCommands) -> Result<ExitCode> {
                     "Reset all profiles ({removed} profile(s) and all build samples cleared)."
                 );
             } else if let Some(days) = stale_days {
-                let (profiles, samples) = store.reset_stale_profiles(days, unix_now())?;
+                let (profiles, samples) = store.reset_stale_profiles(days, unix_now_secs())?;
                 println!(
                     "Deleted {profiles} profile(s) and {samples} sample(s) older than {days} day(s)."
                 );
@@ -756,7 +866,138 @@ fn cmd_profile(command: ProfileCommands) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        ProfileCommands::Export {
+            output,
+            pkg,
+            state_db,
+        } => {
+            let (db_path, _) = resolve_db_and_state_dir(state_db.as_deref());
+            let now = unix_now_secs();
+            let bundle = match Store::open_read_only(&db_path)? {
+                Some(store) => export_profile_bundle(&store, &pkg, PACER_VERSION, now)?,
+                None => {
+                    let empty = Store::open_in_memory()?;
+                    export_profile_bundle(&empty, &pkg, PACER_VERSION, now)?
+                }
+            };
+            let rendered = serde_json::to_string_pretty(&bundle)?;
+            if let Some(out_path) = output {
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).with_context(|| {
+                        format!(
+                            "failed to create parent directory for {}",
+                            out_path.display()
+                        )
+                    })?;
+                }
+                std::fs::write(&out_path, format!("{rendered}\n")).with_context(|| {
+                    format!("failed to write profile bundle to {}", out_path.display())
+                })?;
+                eprintln!(
+                    "Exported {} profile(s) and {} sample(s) to {}",
+                    bundle.profiles.len(),
+                    bundle.samples.len(),
+                    out_path.display()
+                );
+            } else {
+                println!("{rendered}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        ProfileCommands::Import {
+            path,
+            strategy,
+            allow_cross_arch,
+            dry_run,
+            state_db,
+        } => {
+            let raw = if path == Path::new("-") {
+                let mut buf = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buf)
+                    .context("failed to read profile bundle from stdin")?;
+                buf
+            } else {
+                std::fs::read_to_string(&path).with_context(|| {
+                    format!("failed to read profile bundle from {}", path.display())
+                })?
+            };
+            let bundle: ProfileBundle = serde_json::from_str(&raw).with_context(|| {
+                format!(
+                    "failed to parse profile bundle JSON from {}",
+                    path.display()
+                )
+            })?;
+            let (db_path, _) = resolve_db_and_state_dir(state_db.as_deref());
+            let opts = ImportOptions::for_current_host(
+                strategy,
+                allow_cross_arch,
+                dry_run,
+                host_thread_count(),
+                unix_now_secs(),
+            );
+            let summary = if dry_run {
+                let store = Store::open_read_only(&db_path)?;
+                preview_profile_import(store.as_ref(), &bundle, &opts)?
+            } else {
+                let mut store = Store::open(&db_path)?;
+                import_profile_bundle(&mut store, &bundle, &opts)?
+            };
+            print!("{}", format_import_summary(&summary, strategy));
+            Ok(ExitCode::SUCCESS)
+        }
     }
+}
+
+fn cmd_trace(args: TraceArgs) -> Result<ExitCode> {
+    let (db_path, _) = resolve_db_and_state_dir(args.state_db.as_deref());
+    let Some(store) = Store::open_read_only(&db_path)? else {
+        bail!(
+            "state database {} does not exist yet; run a build first",
+            db_path.display()
+        );
+    };
+
+    let run = match args.run_id {
+        Some(id) => store
+            .get_run(id)?
+            .with_context(|| format!("run #{id} not found in {}", db_path.display()))?,
+        None => store
+            .get_latest_run()?
+            .with_context(|| format!("no runs recorded in {}", db_path.display()))?,
+    };
+
+    let samples = store.list_samples_for_run(run.run_id)?;
+    let telemetry = store.list_telemetry_for_run(run.run_id)?;
+    let trace_json = format_trace_json(&run, &samples, &telemetry)?;
+
+    if let Some(out_path) = args.output {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create parent directory for {}",
+                    out_path.display()
+                )
+            })?;
+        }
+        std::fs::write(&out_path, format!("{trace_json}\n"))
+            .with_context(|| format!("failed to write trace JSON to {}", out_path.display()))?;
+        eprintln!(
+            "Wrote Perfetto/Chrome trace for run #{} ({} build(s), {} telemetry sample(s)) to {}",
+            run.run_id,
+            samples.len(),
+            telemetry.len(),
+            out_path.display()
+        );
+    } else {
+        println!("{trace_json}");
+    }
+
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_status(args: StatusArgs) -> Result<ExitCode> {
@@ -776,6 +1017,7 @@ fn cmd_status(args: StatusArgs) -> Result<ExitCode> {
     if args.json {
         #[derive(Serialize)]
         struct StatusJson {
+            version: &'static str,
             db_path: String,
             active: bool,
             active_lock: Option<LockInfo>,
@@ -788,6 +1030,7 @@ fn cmd_status(args: StatusArgs) -> Result<ExitCode> {
             LockProbe::Active(info) => (true, info),
         };
         let payload = StatusJson {
+            version: PACER_VERSION,
             db_path: db_path.display().to_string(),
             active,
             active_lock,
@@ -926,6 +1169,7 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode> {
     if args.json {
         #[derive(Serialize)]
         struct DoctorJson {
+            version: &'static str,
             ok: bool,
             strict: bool,
             checks: Vec<DoctorCheck>,
@@ -934,6 +1178,7 @@ async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode> {
         println!(
             "{}",
             serde_json::to_string_pretty(&DoctorJson {
+                version: PACER_VERSION,
                 ok: doctor_ok,
                 strict: args.strict,
                 checks,
@@ -1257,7 +1502,7 @@ fn collect_recommended_doctor_checks(
             tier: "recommended",
             name: "remote_builders",
             status: "info",
-            detail: "nix-daemon configures remote builders; pacer forces `--option builders \"\" --option extra-builders \"\"` on workers for local pacing".to_owned(),
+            detail: "nix-daemon configures remote builders; pacer forces `--option builders \"\"` on workers for local pacing".to_owned(),
             fix_hint: None,
         });
     }
@@ -1564,32 +1809,118 @@ fn format_swap_topology(swap: &SwapInfo) -> String {
     }
 }
 
-fn print_failure_summary(result: &crate::scheduler::engine::SchedulerResult) {
-    eprintln!();
-    eprintln!(
-        "pacer: build ended with {} (realized={}, failed={}, pruned={})",
-        result.outcome, result.stats.realized, result.stats.failed, result.stats.pruned
+pub fn format_run_summary(
+    result: &crate::scheduler::engine::SchedulerResult,
+    cached_count: usize,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "pacer: run #{} finished [{}] in {}",
+        result.run_id,
+        result.outcome,
+        format_duration(result.elapsed_sec)
     );
+    let _ = writeln!(
+        out,
+        "  builds  : realized={} cached={} failed={} pruned={} retried={} preempted={}",
+        result.stats.realized,
+        cached_count,
+        result.stats.failed,
+        result.stats.pruned,
+        result.retry_attempts,
+        result.preemptions,
+    );
+
+    if !result.completed_builds.is_empty() {
+        let mut by_wall = result.completed_builds.clone();
+        by_wall.sort_by(|a, b| b.wall_sec.total_cmp(&a.wall_sec));
+        let _ = writeln!(out, "  slowest :");
+        for (idx, build) in by_wall.iter().take(RUN_SUMMARY_TOP_N).enumerate() {
+            let mem_part = build
+                .peak_mem_bytes
+                .map(|b| format!(", peak {}", format_bytes(b)))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "    {}. {:<28} {:>9}  ({}c{mem_part})",
+                idx + 1,
+                truncate_chars(build.pkg_key.as_str(), 28),
+                format_duration(build.wall_sec),
+                build.assigned_cores,
+            );
+        }
+
+        let mut by_mem: Vec<_> = result
+            .completed_builds
+            .iter()
+            .filter_map(|b| b.peak_mem_bytes.map(|mem| (mem, b)))
+            .collect();
+        by_mem.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.wall_sec.total_cmp(&a.1.wall_sec))
+        });
+        if !by_mem.is_empty() {
+            let _ = writeln!(out, "  heaviest:");
+            for (idx, (mem, build)) in by_mem.iter().take(RUN_SUMMARY_TOP_N).enumerate() {
+                let _ = writeln!(
+                    out,
+                    "    {}. {:<28} {:>9}  ({}c, {})",
+                    idx + 1,
+                    truncate_chars(build.pkg_key.as_str(), 28),
+                    format_bytes(*mem),
+                    build.assigned_cores,
+                    format_duration(build.wall_sec),
+                );
+            }
+        }
+    }
+
+    append_failure_details(&mut out, result);
+    let _ = writeln!(out, "  trace   : pacer trace {}", result.run_id);
+    out
+}
+
+fn append_failure_details(out: &mut String, result: &crate::scheduler::engine::SchedulerResult) {
     for (drv, pkg_key, report) in &result.permanent_failures {
         let phase = report.failed_phase.as_deref().unwrap_or("-");
-        eprintln!(
+        let _ = writeln!(
+            out,
             "  FAILED {pkg_key} [class={}, phase={}, exit={}]",
             report.class, phase, report.exit_code
         );
-        eprintln!("    drv : {drv}");
+        let _ = writeln!(out, "    drv : {drv}");
         if !report.excerpt.is_empty() {
             for line in report.excerpt.lines().take(3) {
-                eprintln!("    err : {line}");
+                let _ = writeln!(out, "    err : {line}");
             }
         }
-        eprintln!("    log : nix log {drv}");
+        if let Some(log_path) = &report.log_path {
+            let _ = writeln!(out, "    log : {}", log_path.display());
+        } else {
+            let _ = writeln!(out, "    log : nix log {drv}");
+        }
     }
     if !result.pruned.is_empty() {
-        eprintln!(
+        let _ = writeln!(
+            out,
             "  PRUNED {} dependent derivation(s) blocked by failed upstream builds.",
             result.pruned.len()
         );
     }
+}
+
+fn print_failure_summary(result: &crate::scheduler::engine::SchedulerResult) {
+    let mut out = String::new();
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "pacer: build ended with {} (realized={}, failed={}, pruned={})",
+        result.outcome, result.stats.realized, result.stats.failed, result.stats.pruned
+    );
+    append_failure_details(&mut out, result);
+    eprint!("{out}");
 }
 
 fn plan_state_label(state: &NodeState) -> &'static str {
@@ -1633,13 +1964,6 @@ pub fn parse_nix_major_minor(raw: &str) -> Option<(u32, u32)> {
         }
     }
     None
-}
-
-fn unix_now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -1729,6 +2053,197 @@ mod tests {
 
         let cli = Cli::try_parse_from(["pacer", "status"]).unwrap();
         assert!(matches!(cli.command, Commands::Status(_)));
+
+        let cli = Cli::try_parse_from([
+            "pacer",
+            "plan",
+            ".#my-host",
+            "--cores",
+            "50%",
+            "--solo-cores",
+            "100%",
+            "-j",
+            "4",
+            "--no-auto-profile",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Plan(p) => {
+                assert_eq!(p.cores, Some(CoreSpec::Percent(50.0)));
+                assert_eq!(p.solo_cores, Some(CoreSpec::Percent(100.0)));
+                assert_eq!(p.max_jobs, Some(4));
+                assert!(p.no_auto_profile);
+            }
+            _ => panic!("expected plan"),
+        }
+
+        let cli = Cli::try_parse_from(["pacer", "trace"]).unwrap();
+        match cli.command {
+            Commands::Trace(t) => {
+                assert_eq!(t.run_id, None);
+                assert!(!t.latest);
+                assert_eq!(t.output, None);
+            }
+            _ => panic!("expected trace"),
+        }
+
+        let cli = Cli::try_parse_from(["pacer", "trace", "42", "-o", "run42.json"]).unwrap();
+        match cli.command {
+            Commands::Trace(t) => {
+                assert_eq!(t.run_id, Some(42));
+                assert_eq!(t.output, Some(PathBuf::from("run42.json")));
+            }
+            _ => panic!("expected trace"),
+        }
+        assert!(Cli::try_parse_from(["pacer", "trace", "42", "--latest"]).is_err());
+
+        let cli = Cli::try_parse_from([
+            "pacer",
+            "profile",
+            "export",
+            "-o",
+            "fleet.json",
+            "--pkg",
+            "python3-*",
+            "--pkg",
+            "*+cuda",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Profile {
+                command: ProfileCommands::Export { output, pkg, .. },
+            } => {
+                assert_eq!(output, Some(PathBuf::from("fleet.json")));
+                assert_eq!(pkg, vec!["python3-*", "*+cuda"]);
+            }
+            _ => panic!("expected profile export"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "pacer",
+            "profile",
+            "import",
+            "fleet.json",
+            "--strategy",
+            "prefer-local",
+            "--allow-cross-arch",
+            "--dry-run",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Profile {
+                command:
+                    ProfileCommands::Import {
+                        path,
+                        strategy,
+                        allow_cross_arch,
+                        dry_run,
+                        ..
+                    },
+            } => {
+                assert_eq!(path, PathBuf::from("fleet.json"));
+                assert_eq!(strategy, ImportStrategy::PreferLocal);
+                assert!(allow_cross_arch);
+                assert!(dry_run);
+            }
+            _ => panic!("expected profile import"),
+        }
+
+        use clap::CommandFactory as _;
+        assert_eq!(Cli::command().get_version(), Some(PACER_VERSION));
+    }
+
+    #[test]
+    fn format_run_summary_includes_run_id_counts_rankings_trace_hint_and_log_paths() {
+        use crate::dag::graph::DagStats;
+        use crate::scheduler::engine::{CompletedBuildSummary, SchedulerResult};
+        use crate::types::{DrvPath, FailureClass, FailureReport, GIB, OomAttributionSource};
+
+        let result = SchedulerResult {
+            run_id: 19,
+            outcome: RunOutcome::PartialFailed,
+            stats: DagStats {
+                total: 4,
+                realized: 2,
+                failed: 1,
+                pruned: 1,
+                ready: 0,
+                pending: 0,
+                running: 0,
+                retry_wait: 0,
+            },
+            realized: Vec::new(),
+            permanent_failures: vec![
+                (
+                    DrvPath::from("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bad-1.0.drv"),
+                    PkgKey::from("bad-with-log"),
+                    FailureReport {
+                        class: FailureClass::DeterministicCompile,
+                        exit_code: 2,
+                        failed_phase: Some("buildPhase".into()),
+                        tail_hash: None,
+                        excerpt: "undefined reference to foo".into(),
+                        oom_source: OomAttributionSource::None,
+                        log_path: Some(PathBuf::from("/tmp/logs/run-19-bad-a1.log")),
+                    },
+                ),
+                (
+                    DrvPath::from("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nolog-1.0.drv"),
+                    PkgKey::from("bad-no-log"),
+                    FailureReport {
+                        class: FailureClass::Unknown,
+                        exit_code: 1,
+                        failed_phase: None,
+                        tail_hash: None,
+                        excerpt: String::new(),
+                        oom_source: OomAttributionSource::None,
+                        log_path: None,
+                    },
+                ),
+            ],
+            pruned: vec![(
+                DrvPath::from("/nix/store/cccccccccccccccccccccccccccccccc-top.drv"),
+                DrvPath::from("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bad-1.0.drv"),
+            )],
+            profile_notices: Vec::new(),
+            elapsed_sec: 145.0,
+            top_drv_realized: false,
+            top_realized_out_path: None,
+            top_gcroot: None,
+            retry_attempts: 2,
+            preemptions: 1,
+            completed_builds: vec![
+                CompletedBuildSummary {
+                    drv_path: DrvPath::from("/nix/store/11111111111111111111111111111111-fast.drv"),
+                    pkg_key: PkgKey::from("fast-heavy"),
+                    wall_sec: 20.0,
+                    peak_mem_bytes: Some(16 * GIB),
+                    assigned_cores: 8,
+                    attempts: 1,
+                },
+                CompletedBuildSummary {
+                    drv_path: DrvPath::from("/nix/store/22222222222222222222222222222222-slow.drv"),
+                    pkg_key: PkgKey::from("slow-light"),
+                    wall_sec: 120.0,
+                    peak_mem_bytes: Some(2 * GIB),
+                    assigned_cores: 4,
+                    attempts: 2,
+                },
+            ],
+        };
+
+        let summary = format_run_summary(&result, 15);
+        assert!(summary.contains("run #19 finished [partial_failed]"));
+        assert!(summary.contains("realized=2 cached=15 failed=1 pruned=1 retried=2 preempted=1"));
+        assert!(summary.contains("1. slow-light"));
+        assert!(summary.contains("1. fast-heavy"));
+        assert!(summary.contains("log : /tmp/logs/run-19-bad-a1.log"));
+        assert!(
+            summary.contains(
+                "log : nix log /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nolog-1.0.drv"
+            )
+        );
+        assert!(summary.contains("trace   : pacer trace 19"));
     }
 
     #[test]

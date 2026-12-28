@@ -8,6 +8,8 @@ pub use classify::{
     normalized_tail_hash,
 };
 pub use engine::{
-    PlannedDag, SchedulerConfig, SchedulerEngine, SchedulerResult, build_planned_dag,
+    CompletedBuildSummary, DEFAULT_TELEMETRY_SAMPLE_INTERVAL, FailureLogMetadata, PlannedDag,
+    SchedulerConfig, SchedulerEngine, SchedulerResult, build_planned_dag,
+    sanitize_filename_component, write_failure_log,
 };
 pub use retry::{RetryDecision, RetryDecisionInput, decide_retry};

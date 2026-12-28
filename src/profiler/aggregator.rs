@@ -8,16 +8,31 @@ use crate::types::{
 pub const ROLLING_WINDOW: usize = 12;
 pub const EWMA_ALPHA: f64 = 0.35;
 pub const MODE_CHANGE_COOLDOWN: u32 = 3;
-const OOM_RIGHT_CENSOR_FACTOR: f64 = 1.25;
+const OOM_MEM_INFLATION_FACTOR: f64 = 1.25;
+const OOM_MARGIN_CLEAN_STREAK_RELAX: u32 = 5;
+const OOM_RATE_RELAX_THRESHOLD: f64 = 0.15;
 const MIN_CORE_RATIO_FOR_SLOPE: f64 = 1.5;
+
+/// Returns `true` for Nixpkgs compilation/build phases (`buildPhase`, `build`, `compilePhase`,
+/// and custom `<tool>BuildPhase` / `<tool>CompilePhase` phases) while excluding `pre*`/`post*`
+/// hooks so phase-scoped CPU attribution and parallelism stay accurate.
+pub(crate) fn is_build_phase(phase: Option<&str>) -> bool {
+    let Some(name) = phase else {
+        return false;
+    };
+    matches!(name, "buildPhase" | "build" | "compilePhase")
+        || ((name.ends_with("BuildPhase") || name.ends_with("CompilePhase"))
+            && !name.starts_with("pre")
+            && !name.starts_with("post"))
+}
 
 /// Confidence curve `1 - exp(-n / 2.5)` rounded to 2 decimals so `n=3` hits `0.70`,
 /// matching `PolicyMatcher`'s empirical optimization gate (`n >= 3 && confidence >= 0.70`).
-pub fn profile_confidence(n_mem_samples: usize) -> f64 {
-    if n_mem_samples == 0 {
+pub fn profile_confidence(mem_sample_count: usize) -> f64 {
+    if mem_sample_count == 0 {
         return 0.0;
     }
-    let raw = 1.0 - (-(n_mem_samples as f64) / 2.5).exp();
+    let raw = 1.0 - (-(mem_sample_count as f64) / 2.5).exp();
     (raw * 100.0).round() / 100.0
 }
 
@@ -42,13 +57,13 @@ pub fn predict_mem_bytes(profile: Option<&PkgProfile>, cold_prior: ColdPrior, co
         return base.saturating_add(per_core.saturating_mul(c));
     }
 
-    let c_ref = f64::from(
+    let ref_cores = f64::from(
         prof.single_point_ref_cores
             .or(prof.max_tested_cores)
             .unwrap_or(1)
             .max(1),
     );
-    let factor = (0.35 + 0.65 * (f64::from(cores.max(1)) / c_ref)).clamp(0.45, 1.50);
+    let factor = (0.35 + 0.65 * (f64::from(cores.max(1)) / ref_cores)).clamp(0.45, 1.50);
     (peak as f64 * factor).round() as u64
 }
 
@@ -76,7 +91,10 @@ pub fn admission_margin_factor(profile: Option<&PkgProfile>) -> f64 {
     } else {
         1.25
     };
-    if prof.last_oom_cores.is_some() {
+    let active_oom_margin = prof.last_oom_cores.is_some()
+        && !(prof.consecutive_clean_passes >= OOM_MARGIN_CLEAN_STREAK_RELAX
+            && prof.oom_rate < OOM_RATE_RELAX_THRESHOLD);
+    if active_oom_margin {
         margin = margin.max(1.35);
     }
     margin
@@ -117,8 +135,8 @@ fn fit_theil_sen_envelope(points: &[(u16, u64)], oom_points: &[(u16, u64)]) -> O
         .iter()
         .map(|&(c, m)| m as f64 - slope * f64::from(c))
         .collect();
-    let q = if points.len() < 5 { 0.90 } else { 0.95 };
-    let mut base = quantile_f64(&mut residuals, q)?;
+    let quantile = if points.len() < 5 { 0.90 } else { 0.95 };
+    let mut base = quantile_f64(&mut residuals, quantile)?;
     for &(c_oom, m_oom) in oom_points {
         base = base.max(m_oom as f64 - slope * f64::from(c_oom));
     }
@@ -126,7 +144,7 @@ fn fit_theil_sen_envelope(points: &[(u16, u64)], oom_points: &[(u16, u64)]) -> O
 }
 
 /// Aggregates up to the latest `W = 12` completed episodes for `pkg_key` into a host-independent
-/// `PkgProfile` with garbage-in filtering, OOM right-censoring, upper-envelope slope fitting,
+/// `PkgProfile` with garbage-in filtering, OOM memory inflation, upper-envelope slope fitting,
 /// oversubscriber detection, and safe asymmetric `ScheduleMode` hysteresis.
 pub fn aggregate_profile(
     pkg_key: &PkgKey,
@@ -142,24 +160,24 @@ pub fn aggregate_profile(
 
     let sample_count = window.len() as u32;
     let ewma_wall_sec = compute_ewma_wall_sec(window, prev);
-    let mem = aggregate_memory(window);
-    let par = aggregate_parallelism(window, host_threads);
-    let ep = aggregate_episodes(pkg_key, window);
-    let confidence = profile_confidence(mem.n_mem);
+    let memory = aggregate_memory(window);
+    let parallelism = aggregate_parallelism(window, host_threads);
+    let episodes = aggregate_episodes(pkg_key, window);
+    let confidence = profile_confidence(memory.mem_sample_count);
 
     let mode_inputs = ModeInputs {
         pkg_key,
         sample_count,
-        n_mem: mem.n_mem,
+        mem_sample_count: memory.mem_sample_count,
         confidence,
         ewma_wall_sec,
-        build_parallelism_p50: par.build_parallelism_p50,
-        max_tested_cores: par.max_tested_cores,
-        is_oversubscriber: par.is_oversubscriber,
-        observed_pgo: ep.observed_pgo,
-        flaky_rate: ep.flaky_rate,
-        confirmed_flaky_passes: ep.confirmed_flaky_passes,
-        consecutive_clean_passes: ep.consecutive_clean_passes,
+        build_parallelism_p50: parallelism.build_parallelism_p50,
+        max_tested_cores: parallelism.max_tested_cores,
+        is_oversubscriber: parallelism.is_oversubscriber,
+        observed_pgo: episodes.observed_pgo,
+        flaky_rate: episodes.flaky_rate,
+        confirmed_flaky_passes: episodes.confirmed_flaky_passes,
+        consecutive_clean_passes: episodes.consecutive_clean_passes,
     };
 
     let (observed_mode, builds_since_mode_change, last_mode_change_at) =
@@ -169,25 +187,25 @@ pub fn aggregate_profile(
         pkg_key: pkg_key.clone(),
         sample_count,
         ewma_wall_sec,
-        peak_commit_bytes: mem.peak_commit_bytes,
-        p95_peak_swap_bytes: mem.p95_peak_swap_bytes,
-        base_mem_bytes: mem.base_mem_bytes,
-        mem_per_core_bytes: mem.mem_per_core_bytes,
-        single_point_ref_cores: mem.single_point_ref_cores,
-        is_calibrated: mem.is_calibrated,
-        build_parallelism_p50: par.build_parallelism_p50,
-        core_efficiency: par.core_efficiency,
-        max_tested_cores: par.max_tested_cores,
-        oversubscription_max: par.oversubscription_max,
-        is_oversubscriber: par.is_oversubscriber,
+        peak_commit_bytes: memory.peak_commit_bytes,
+        p95_peak_swap_bytes: memory.p95_peak_swap_bytes,
+        base_mem_bytes: memory.base_mem_bytes,
+        mem_per_core_bytes: memory.mem_per_core_bytes,
+        single_point_ref_cores: memory.single_point_ref_cores,
+        is_calibrated: memory.is_calibrated,
+        build_parallelism_p50: parallelism.build_parallelism_p50,
+        core_efficiency: parallelism.core_efficiency,
+        max_tested_cores: parallelism.max_tested_cores,
+        oversubscription_max: parallelism.oversubscription_max,
+        is_oversubscriber: parallelism.is_oversubscriber,
         observed_mode,
-        observed_pgo: ep.observed_pgo,
-        accelerator: ep.accelerator,
-        flaky_rate: ep.flaky_rate,
-        consecutive_clean_passes: ep.consecutive_clean_passes,
-        oom_rate: ep.oom_rate,
-        last_oom_cores: ep.last_oom_cores,
-        last_oom_host_mem_bytes: ep.last_oom_host_mem_bytes,
+        observed_pgo: episodes.observed_pgo,
+        accelerator: episodes.accelerator,
+        flaky_rate: episodes.flaky_rate,
+        consecutive_clean_passes: episodes.consecutive_clean_passes,
+        oom_rate: episodes.oom_rate,
+        last_oom_cores: episodes.last_oom_cores,
+        last_oom_host_mem_bytes: episodes.last_oom_host_mem_bytes,
         confidence,
         builds_since_mode_change,
         last_mode_change_at,
@@ -196,7 +214,7 @@ pub fn aggregate_profile(
 }
 
 struct MemoryAggregate {
-    n_mem: usize,
+    mem_sample_count: usize,
     peak_commit_bytes: Option<u64>,
     p95_peak_swap_bytes: Option<u64>,
     single_point_ref_cores: Option<u16>,
@@ -212,29 +230,29 @@ fn aggregate_memory(window: &[&BuildSample]) -> MemoryAggregate {
     let mut swap_values = Vec::new();
     let mut max_oom_mem: Option<u64> = None;
 
-    for s in window {
-        if let Some(mem) = effective_sample_mem_bytes(s) {
+    for sample in window {
+        if let Some(mem) = effective_sample_mem_bytes(sample) {
             mem_values.push(mem);
-            if s.assigned_cores >= 1 {
-                mem_points.push((s.assigned_cores, mem));
-                if s.oom_killed {
-                    oom_points.push((s.assigned_cores, mem));
+            if sample.assigned_cores >= 1 {
+                mem_points.push((sample.assigned_cores, mem));
+                if sample.oom_killed {
+                    oom_points.push((sample.assigned_cores, mem));
                 }
             }
-            if s.oom_killed {
+            if sample.oom_killed {
                 max_oom_mem = Some(max_oom_mem.map_or(mem, |cur| cur.max(mem)));
             }
         }
-        if s.telemetry_completeness == TelemetryCompleteness::Full
-            && let Some(swap) = s.peak_swap_bytes
+        if sample.telemetry_completeness == TelemetryCompleteness::Full
+            && let Some(swap) = sample.peak_swap_bytes
         {
             swap_values.push(swap);
         }
     }
 
-    let n_mem = mem_values.len();
-    let q = if n_mem < 5 { 0.90 } else { 0.95 };
-    let peak_commit_bytes = quantile_u64(&mut mem_values, q)
+    let mem_sample_count = mem_values.len();
+    let quantile = if mem_sample_count < 5 { 0.90 } else { 0.95 };
+    let peak_commit_bytes = quantile_u64(&mut mem_values, quantile)
         .map(|p| max_oom_mem.map_or(p, |oom_floor| p.max(oom_floor)));
     let p95_peak_swap_bytes = quantile_u64(&mut swap_values, 0.95);
     let ref_cores = single_point_ref_cores(&mem_points);
@@ -248,7 +266,7 @@ fn aggregate_memory(window: &[&BuildSample]) -> MemoryAggregate {
         };
 
     MemoryAggregate {
-        n_mem,
+        mem_sample_count,
         peak_commit_bytes,
         p95_peak_swap_bytes,
         single_point_ref_cores: ref_cores,
@@ -258,7 +276,7 @@ fn aggregate_memory(window: &[&BuildSample]) -> MemoryAggregate {
     }
 }
 
-/// Picks `c_ref` from the window's memory observations: the core count of the peak memory
+/// Picks `ref_cores` from the window's memory observations: the core count of the peak memory
 /// sample (preferring the smaller core count on ties so memory per core is never under-estimated).
 fn single_point_ref_cores(mem_points: &[(u16, u64)]) -> Option<u16> {
     mem_points
@@ -284,45 +302,47 @@ fn aggregate_parallelism(window: &[&BuildSample], host_threads: u16) -> Parallel
     let mut oversubscription_max: Option<f64> = None;
     let mut is_oversubscriber = false;
 
-    for s in window {
-        let is_full = s.telemetry_completeness == TelemetryCompleteness::Full;
-        let build_par = if is_full && s.wall_sec >= 5.0 {
-            sample_build_parallelism(s)
+    for sample in window {
+        let is_full = sample.telemetry_completeness == TelemetryCompleteness::Full;
+        let valid_wall = sample.wall_sec.is_finite() && sample.wall_sec >= 5.0;
+        let build_parallelism = if is_full && valid_wall {
+            sample_build_parallelism(sample)
         } else {
             None
         };
 
-        if is_full && let Some(pids) = s.peak_pids {
-            let c = u32::from(s.assigned_cores.max(1));
-            let sample_host_t = s.host_threads.unwrap_or(host_threads).max(1);
-            let ratio = f64::from(pids) / f64::from(c);
+        if is_full && let Some(pids) = sample.peak_pids {
+            let assigned = u32::from(sample.assigned_cores.max(1));
+            let sample_host_t = sample.host_threads.unwrap_or(host_threads).max(1);
+            let ratio = f64::from(pids) / f64::from(assigned);
             oversubscription_max = Some(oversubscription_max.map_or(ratio, |cur| cur.max(ratio)));
 
-            let pids_high = pids > 24.max(4 * c);
-            let par_exceeds = build_par.is_some_and(|bp| bp > 1.35 * f64::from(c));
+            let pids_high = pids > 24.max(4 * assigned);
+            let par_exceeds = build_parallelism.is_some_and(|bp| bp > 1.35 * f64::from(assigned));
             let thread_storm = f64::from(pids) >= 0.85 * f64::from(sample_host_t)
-                && s.assigned_cores <= sample_host_t / 2;
+                && sample.assigned_cores <= sample_host_t / 2;
             if pids_high && (par_exceeds || thread_storm) {
                 is_oversubscriber = true;
             }
         }
 
-        if !s.succeeded || !is_full || s.wall_sec < 5.0 {
+        if !sample.succeeded || !is_full || !valid_wall {
             continue;
         }
 
-        max_tested_cores =
-            Some(max_tested_cores.map_or(s.assigned_cores, |cur| cur.max(s.assigned_cores)));
+        max_tested_cores = Some(
+            max_tested_cores.map_or(sample.assigned_cores, |cur| cur.max(sample.assigned_cores)),
+        );
 
-        let weight = if is_contended(s) { 0.5 } else { 1.0 };
-        if let Some(bp) = build_par {
+        let weight = if is_contended(sample) { 0.5 } else { 1.0 };
+        if let Some(bp) = build_parallelism {
             par_all.push((bp, weight));
-            if s.assigned_cores >= 4 {
+            if sample.assigned_cores >= 4 {
                 par_high_cores.push((bp, weight));
             }
         }
-        if let Some(eff) = sample_core_efficiency(s) {
-            eff_weighted.push((eff, weight));
+        if let Some(core_efficiency) = sample_core_efficiency(sample) {
+            eff_weighted.push((core_efficiency, weight));
         }
     }
 
@@ -439,7 +459,7 @@ fn aggregate_episodes(pkg_key: &PkgKey, window: &[&BuildSample]) -> EpisodeAggre
 struct ModeInputs<'a> {
     pkg_key: &'a PkgKey,
     sample_count: u32,
-    n_mem: usize,
+    mem_sample_count: usize,
     confidence: f64,
     ewma_wall_sec: f64,
     build_parallelism_p50: Option<f64>,
@@ -452,11 +472,11 @@ struct ModeInputs<'a> {
 }
 
 fn derive_mode_with_hysteresis(
-    inp: &ModeInputs<'_>,
+    mode_inputs: &ModeInputs<'_>,
     prev: Option<&PkgProfile>,
     now_unix: i64,
 ) -> (Option<ScheduleMode>, u32, Option<i64>) {
-    if inp.sample_count == 0 {
+    if mode_inputs.sample_count == 0 {
         return (
             prev.and_then(|p| p.observed_mode),
             prev.map_or(0, |p| p.builds_since_mode_change),
@@ -468,7 +488,7 @@ fn derive_mode_with_hysteresis(
     let prev_builds_since = prev.map_or(0, |p| p.builds_since_mode_change);
     let prev_changed_at = prev.and_then(|p| p.last_mode_change_at);
 
-    let candidate = raw_empirical_mode(inp, prev_mode);
+    let candidate = raw_empirical_mode(mode_inputs, prev_mode);
 
     let Some(old) = prev_mode else {
         // Cold-start `Parallel` default must not lock out `Serial` promotion at n=3 behind a
@@ -497,7 +517,7 @@ fn derive_mode_with_hysteresis(
     let cooldown_met =
         is_initial_parallel || prev_builds_since.saturating_add(1) >= MODE_CHANGE_COOLDOWN;
 
-    if cooldown_met && target_sample_gate_met(old, candidate, inp) {
+    if cooldown_met && target_sample_gate_met(old, candidate, mode_inputs) {
         (Some(candidate), 0, Some(now_unix))
     } else {
         (
@@ -511,14 +531,19 @@ fn derive_mode_with_hysteresis(
 fn target_sample_gate_met(
     old: ScheduleMode,
     candidate: ScheduleMode,
-    inp: &ModeInputs<'_>,
+    mode_inputs: &ModeInputs<'_>,
 ) -> bool {
     match (old, candidate) {
         // Fast <200ms (`WallOnly`/`LogOnly`) packages can exit `Flaky` once clean streak is met
         // without requiring full cgroup memory samples.
-        (ScheduleMode::Flaky, ScheduleMode::Parallel) => inp.consecutive_clean_passes >= 5,
-        (_, ScheduleMode::Serial) => inp.n_mem >= 3 && inp.confidence >= 0.70,
-        _ => inp.sample_count >= 3 && (inp.n_mem >= 3 || inp.consecutive_clean_passes >= 5),
+        (ScheduleMode::Flaky, ScheduleMode::Parallel) => mode_inputs.consecutive_clean_passes >= 5,
+        (_, ScheduleMode::Serial) => {
+            mode_inputs.mem_sample_count >= 3 && mode_inputs.confidence >= 0.70
+        }
+        _ => {
+            mode_inputs.sample_count >= 3
+                && (mode_inputs.mem_sample_count >= 3 || mode_inputs.consecutive_clean_passes >= 5)
+        }
     }
 }
 
@@ -533,29 +558,36 @@ fn safety_rank(mode: ScheduleMode) -> u8 {
 
 /// Host-invariant empirical mode classification. Physical memory heaviness is evaluated live
 /// against `HostCapabilities` at admission time, never frozen into `observed_mode`.
-fn raw_empirical_mode(inp: &ModeInputs<'_>, prev_mode: Option<ScheduleMode>) -> ScheduleMode {
-    if inp.pkg_key.as_str().starts_with("fod:") {
+fn raw_empirical_mode(
+    mode_inputs: &ModeInputs<'_>,
+    prev_mode: Option<ScheduleMode>,
+) -> ScheduleMode {
+    if mode_inputs.pkg_key.as_str().starts_with("fod:") {
         return ScheduleMode::Fetch;
     }
-    if inp.observed_pgo {
+    if mode_inputs.observed_pgo {
         return ScheduleMode::Exclusive;
     }
 
-    let flaky_enter = inp.flaky_rate >= 0.25 && inp.confirmed_flaky_passes >= 1;
+    let flaky_enter = mode_inputs.flaky_rate >= 0.25 && mode_inputs.confirmed_flaky_passes >= 1;
     let flaky_stay = prev_mode == Some(ScheduleMode::Flaky)
-        && !(inp.flaky_rate < 0.10 && inp.consecutive_clean_passes >= 5);
+        && !(mode_inputs.flaky_rate < 0.10 && mode_inputs.consecutive_clean_passes >= 5);
     if flaky_enter || flaky_stay {
         return ScheduleMode::Flaky;
     }
 
-    let serial_enter = inp.n_mem >= 3
-        && inp.ewma_wall_sec >= 15.0
-        && inp.max_tested_cores.is_some_and(|c| c >= 4)
-        && inp.build_parallelism_p50.is_some_and(|bp| bp < 1.35)
-        && !inp.is_oversubscriber;
+    let serial_enter = mode_inputs.mem_sample_count >= 3
+        && mode_inputs.ewma_wall_sec >= 15.0
+        && mode_inputs.max_tested_cores.is_some_and(|c| c >= 4)
+        && mode_inputs
+            .build_parallelism_p50
+            .is_some_and(|bp| bp < 1.35)
+        && !mode_inputs.is_oversubscriber;
     let serial_stay = prev_mode == Some(ScheduleMode::Serial)
-        && inp.build_parallelism_p50.is_none_or(|bp| bp <= 1.85)
-        && !inp.is_oversubscriber;
+        && mode_inputs
+            .build_parallelism_p50
+            .is_none_or(|bp| bp <= 1.85)
+        && !mode_inputs.is_oversubscriber;
     if serial_enter || serial_stay {
         return ScheduleMode::Serial;
     }
@@ -563,120 +595,157 @@ fn raw_empirical_mode(inp: &ModeInputs<'_>, prev_mode: Option<ScheduleMode>) -> 
     ScheduleMode::Parallel
 }
 
-fn is_contended(s: &BuildSample) -> bool {
-    s.concurrent_jobs_max > 2
+fn is_contended(sample: &BuildSample) -> bool {
+    sample.concurrent_jobs_max > 2
         || matches!(
-            s.pressure_band_at_start,
+            sample.pressure_band_at_start,
             PressureBand::Yellow | PressureBand::Red | PressureBand::Critical
         )
 }
 
 fn compute_ewma_wall_sec(window: &[&BuildSample], prev: Option<&PkgProfile>) -> f64 {
     let mut ewma: Option<f64> = None;
-    for s in window.iter().filter(|s| s.succeeded && s.wall_sec > 0.0) {
+    for sample in window
+        .iter()
+        .filter(|s| s.succeeded && s.wall_sec.is_finite() && s.wall_sec > 0.0)
+    {
         ewma = Some(match ewma {
-            None => s.wall_sec,
+            None => sample.wall_sec,
             Some(cur) => {
-                let alpha = if is_contended(s) {
+                let alpha = if is_contended(sample) {
                     EWMA_ALPHA * 0.5
                 } else {
                     EWMA_ALPHA
                 };
-                alpha * s.wall_sec + (1.0 - alpha) * cur
+                alpha * sample.wall_sec + (1.0 - alpha) * cur
             }
         });
     }
     if let Some(val) = ewma {
         return val;
     }
-    if let Some(p) = prev {
+    if let Some(p) = prev
+        && p.ewma_wall_sec.is_finite()
+        && p.ewma_wall_sec > 0.0
+    {
         return p.ewma_wall_sec;
     }
-    if window.is_empty() {
-        0.0
-    } else {
-        window.iter().map(|s| s.wall_sec).sum::<f64>() / window.len() as f64
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for sample in window {
+        if sample.wall_sec.is_finite() && sample.wall_sec > 0.0 {
+            sum += sample.wall_sec;
+            count += 1;
+        }
     }
+    if count == 0 { 0.0 } else { sum / count as f64 }
 }
 
-fn effective_sample_mem_bytes(s: &BuildSample) -> Option<u64> {
-    if s.oom_killed {
-        let observed = s
+fn effective_sample_mem_bytes(sample: &BuildSample) -> Option<u64> {
+    if sample.oom_killed {
+        let observed = sample
             .peak_total_mem_bytes
             .into_iter()
-            .chain(s.cgroup_memory_peak_bytes)
+            .chain(sample.cgroup_memory_peak_bytes)
             .max()?;
-        return Some(((observed as f64) * OOM_RIGHT_CENSOR_FACTOR).round() as u64);
+        return Some(((observed as f64) * OOM_MEM_INFLATION_FACTOR).round() as u64);
     }
-    if s.telemetry_completeness != TelemetryCompleteness::Full {
+    if sample.telemetry_completeness != TelemetryCompleteness::Full {
         return None;
     }
-    s.peak_total_mem_bytes
+    sample.peak_total_mem_bytes
 }
 
-fn sample_cpu_total_sec(s: &BuildSample) -> Option<f64> {
-    match (s.cpu_user_sec, s.cpu_sys_sec) {
-        (Some(u), Some(sys)) => Some(u + sys),
+fn sample_cpu_total_sec(sample: &BuildSample) -> Option<f64> {
+    let user = sample.cpu_user_sec.filter(|v| v.is_finite() && *v >= 0.0);
+    let sys = sample.cpu_sys_sec.filter(|v| v.is_finite() && *v >= 0.0);
+    match (user, sys) {
+        (Some(u), Some(s)) => Some(u + s),
         (Some(u), None) => Some(u),
-        (None, Some(sys)) => Some(sys),
+        (None, Some(s)) => Some(s),
         (None, None) => None,
     }
 }
 
-fn sample_build_parallelism(s: &BuildSample) -> Option<f64> {
-    if let Some(build_cpu) = s.build_phase_cpu_sec
-        && let Ok(phases) = serde_json::from_str::<BTreeMap<String, f64>>(&s.phase_durations_json)
-        && let Some(&build_sec) = phases.get("buildPhase").or_else(|| phases.get("build"))
-        && build_sec >= 1.0
-    {
-        return Some(build_cpu / build_sec);
-    }
-    sample_cpu_total_sec(s).map(|cpu| cpu / s.wall_sec)
-}
-
-fn sample_core_efficiency(s: &BuildSample) -> Option<f64> {
-    let cpu = sample_cpu_total_sec(s)?;
-    let par = cpu / s.wall_sec;
-    Some(par / f64::from(s.assigned_cores.max(1)))
-}
-
-/// Linear-interpolated quantile on `xs` (sorts `xs` in place) so P90 (`n < 5`) and P95 (`n >= 5`)
-/// remain distinct across the 12-sample rolling window.
-fn quantile_u64(xs: &mut [u64], q: f64) -> Option<u64> {
-    if xs.is_empty() {
+/// Computes effective build parallelism as `max(build_phase_parallelism, total_cpu / wall_sec)`
+/// across all recognized build/compile phases so packages whose heavy parallel work happens in
+/// another phase (such as parallel documentation generation in `installPhase`) are not
+/// under-measured and wrongly core-capped.
+fn sample_build_parallelism(sample: &BuildSample) -> Option<f64> {
+    if !sample.wall_sec.is_finite() || sample.wall_sec <= 0.0 {
         return None;
     }
-    xs.sort_unstable();
-    let pos = q.clamp(0.0, 1.0) * (xs.len() - 1) as f64;
+    let overall_par = sample_cpu_total_sec(sample).map(|cpu| cpu / sample.wall_sec);
+    let build_phase_par = sample
+        .build_phase_cpu_sec
+        .filter(|cpu| cpu.is_finite() && *cpu >= 0.0)
+        .and_then(|build_cpu| {
+            let phases =
+                serde_json::from_str::<BTreeMap<String, f64>>(&sample.phase_durations_json).ok()?;
+            let build_sec: f64 = phases
+                .iter()
+                .filter(|(name, dur)| {
+                    is_build_phase(Some(name.as_str())) && dur.is_finite() && **dur > 0.0
+                })
+                .map(|(_, dur)| *dur)
+                .sum();
+            (build_sec >= 1.0).then_some(build_cpu / build_sec)
+        });
+
+    match (build_phase_par, overall_par) {
+        (Some(build_par), Some(total_par)) => Some(build_par.max(total_par)),
+        (Some(build_par), None) => Some(build_par),
+        (None, Some(total_par)) => Some(total_par),
+        (None, None) => None,
+    }
+}
+
+fn sample_core_efficiency(sample: &BuildSample) -> Option<f64> {
+    if !sample.wall_sec.is_finite() || sample.wall_sec <= 0.0 {
+        return None;
+    }
+    let cpu = sample_cpu_total_sec(sample)?;
+    let parallelism = cpu / sample.wall_sec;
+    Some(parallelism / f64::from(sample.assigned_cores.max(1)))
+}
+
+/// Linear-interpolated quantile on `values` (sorts in place) so P90 (`n < 5`) and P95 (`n >= 5`)
+/// remain distinct across the 12-sample rolling window.
+fn quantile_u64(values: &mut [u64], quantile: f64) -> Option<u64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_unstable();
+    let pos = quantile.clamp(0.0, 1.0) * (values.len() - 1) as f64;
     let lo = pos.floor() as usize;
     let hi = pos.ceil() as usize;
     if lo == hi {
-        Some(xs[lo])
+        Some(values[lo])
     } else {
         let frac = pos - lo as f64;
-        let val = xs[lo] as f64 * (1.0 - frac) + xs[hi] as f64 * frac;
+        let val = values[lo] as f64 * (1.0 - frac) + values[hi] as f64 * frac;
         Some(val.round() as u64)
     }
 }
 
-fn quantile_f64(xs: &mut [f64], q: f64) -> Option<f64> {
-    if xs.is_empty() {
+fn quantile_f64(values: &mut [f64], quantile: f64) -> Option<f64> {
+    if values.is_empty() {
         return None;
     }
-    xs.sort_by(|a, b| a.total_cmp(b));
-    let pos = q.clamp(0.0, 1.0) * (xs.len() - 1) as f64;
+    values.sort_by(|a, b| a.total_cmp(b));
+    let pos = quantile.clamp(0.0, 1.0) * (values.len() - 1) as f64;
     let lo = pos.floor() as usize;
     let hi = pos.ceil() as usize;
     if lo == hi {
-        Some(xs[lo])
+        Some(values[lo])
     } else {
         let frac = pos - lo as f64;
-        Some(xs[lo] * (1.0 - frac) + xs[hi] * frac)
+        Some(values[lo] * (1.0 - frac) + values[hi] * frac)
     }
 }
 
-fn median_f64(xs: &mut [f64]) -> Option<f64> {
-    quantile_f64(xs, 0.5)
+fn median_f64(values: &mut [f64]) -> Option<f64> {
+    quantile_f64(values, 0.5)
 }
 
 fn weighted_median(items: &mut [(f64, f64)]) -> Option<f64> {
@@ -743,6 +812,10 @@ mod tests {
             host_mem_total_bytes: Some(128 * GIB),
             host_threads: Some(32),
             finished_at: 1_700_000_000 + idx * 100,
+            started_ms: None,
+            finished_ms: None,
+            phase_timeline_json: None,
+            log_path: None,
         }
     }
 
@@ -990,5 +1063,92 @@ mod tests {
         let p_contended =
             aggregate_profile(&PkgKey::from("c"), &[s_c1, s_c2], None, 32, 1_700_001_300);
         assert!((p_contended.ewma_wall_sec - 117.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn broadened_build_phase_and_install_phase_heavy_parallelism_and_oom_margin_decay() {
+        // Broadened `is_build_phase` matches custom *BuildPhase / compilePhase, excludes pre/post.
+        for valid in [
+            "buildPhase",
+            "build",
+            "compilePhase",
+            "cargoBuildPhase",
+            "pypaBuildPhase",
+            "cmakeBuildPhase",
+            "customCompilePhase",
+        ] {
+            assert!(is_build_phase(Some(valid)), "expected true for {valid}");
+        }
+        for invalid in [
+            "preBuild",
+            "postBuild",
+            "preBuildPhase",
+            "postBuildPhase",
+            "preCompilePhase",
+            "postCompilePhase",
+            "installPhase",
+            "fixupPhase",
+            "checkPhase",
+        ] {
+            assert!(
+                !is_build_phase(Some(invalid)),
+                "expected false for {invalid}"
+            );
+        }
+        assert!(!is_build_phase(None));
+
+        // Heavy parallel installPhase (e.g. Doxygen docs: 65s build @ 6.78x, 103s install @ 14.6x)
+        // must use max(build_par, total_cpu / wall_sec) = 11.12x rather than 6.78x.
+        let mut heavy_install = make_sample(1, 18, 175.1, 12);
+        heavy_install.phase_durations_json =
+            r#"{"buildPhase":65.1,"installPhase":103.1,"fixupPhase":6.9}"#.into();
+        heavy_install.build_phase_cpu_sec = Some(441.0);
+        heavy_install.cpu_user_sec = Some(1900.0);
+        heavy_install.cpu_sys_sec = Some(47.0);
+        let par = sample_build_parallelism(&heavy_install).unwrap();
+        assert!(
+            (par - (1947.0 / 175.1)).abs() < 1e-6,
+            "expected overall parallelism ~11.12x, got {par}"
+        );
+
+        // Custom `*BuildPhase` (e.g. `pypaBuildPhase`) with long serial unpackPhase preserves
+        // higher build-phase parallelism via max(build_par, overall_par).
+        let mut custom_build = make_sample(2, 16, 100.0, 4);
+        custom_build.phase_durations_json = r#"{"unpackPhase":80.0,"pypaBuildPhase":20.0}"#.into();
+        custom_build.build_phase_cpu_sec = Some(240.0); // 12.0x in build phase
+        custom_build.cpu_user_sec = Some(250.0);
+        custom_build.cpu_sys_sec = Some(10.0); // 2.6x overall
+        let custom_par = sample_build_parallelism(&custom_build).unwrap();
+        assert!((custom_par - 12.0).abs() < 1e-6);
+
+        // Non-finite wall_sec / CPU inputs are safely ignored instead of producing NaN/Inf.
+        let mut bad_sample = make_sample(3, 8, f64::NAN, 4);
+        assert_eq!(sample_build_parallelism(&bad_sample), None);
+        assert_eq!(sample_core_efficiency(&bad_sample), None);
+        bad_sample.wall_sec = 0.0;
+        assert_eq!(sample_build_parallelism(&bad_sample), None);
+        assert_eq!(sample_core_efficiency(&bad_sample), None);
+
+        // OOM admission margin decays after >= 5 clean passes with oom_rate < 0.15.
+        let mut oom_prof = aggregate_profile(
+            &PkgKey::from("decay"),
+            &[
+                make_sample(1, 8, 60.0, 4),
+                make_sample(2, 8, 60.0, 4),
+                make_sample(3, 8, 60.0, 4),
+            ],
+            None,
+            32,
+            1_700_000_500,
+        );
+        oom_prof.last_oom_cores = Some(16);
+        oom_prof.oom_rate = 0.10;
+        oom_prof.consecutive_clean_passes = 4;
+        assert!((admission_margin_factor(Some(&oom_prof)) - 1.35).abs() < 1e-9);
+        oom_prof.consecutive_clean_passes = 5;
+        assert!((admission_margin_factor(Some(&oom_prof)) - 1.15).abs() < 1e-9);
+        // Chronic OOMer (oom_rate >= 0.15) retains 1.35x margin even after 5 clean passes.
+        oom_prof.oom_rate = 0.20;
+        assert!((admission_margin_factor(Some(&oom_prof)) - 1.35).abs() < 1e-9);
     }
 }

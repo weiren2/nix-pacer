@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use crate::types::{DetectedFlags, DrvPath, WorkerEvent};
+use crate::types::{DetectedFlags, DrvPath, PhaseSpan, WorkerEvent, unix_now_ms};
 
 pub const ACT_BUILD: u64 = 105;
 pub const RES_BUILD_LOG_LINE: u64 = 101;
@@ -90,10 +90,18 @@ fn truncate_utf8_tail(s: &str, max_bytes: usize) -> &str {
 pub struct LogStreamSummary {
     pub activity_id: Option<u64>,
     pub phase_durations: BTreeMap<String, f64>,
+    pub phase_timeline: Vec<PhaseSpan>,
     pub last_phase: Option<String>,
     pub detected_flags: DetectedFlags,
     pub log_tail: Vec<String>,
     pub truncated_lines: usize,
+}
+
+#[derive(Debug)]
+struct ActivePhase {
+    name: String,
+    started_at: Instant,
+    start_ms: i64,
 }
 
 /// Incremental parser for `nix build --log-format internal-json -v -L` stderr lines.
@@ -104,10 +112,13 @@ pub struct LogStreamSummary {
 pub struct LogStreamParser {
     expected_drv: DrvPath,
     started_at: Instant,
+    started_unix_ms: i64,
     target_activity_id: Option<u64>,
     foreign_activity_ids: HashSet<u64>,
-    current_phase: Option<(String, Instant)>,
+    stopped: bool,
+    current_phase: Option<ActivePhase>,
     phase_durations: BTreeMap<String, f64>,
+    phase_timeline: Vec<PhaseSpan>,
     last_phase: Option<String>,
     detected_flags: DetectedFlags,
     ring: LogRingBuffer,
@@ -126,14 +137,29 @@ impl LogStreamParser {
         Self {
             expected_drv,
             started_at,
+            started_unix_ms: unix_now_ms(),
             target_activity_id: None,
             foreign_activity_ids: HashSet::new(),
+            stopped: false,
             current_phase: None,
             phase_durations: BTreeMap::new(),
+            phase_timeline: Vec::new(),
             last_phase: None,
             detected_flags: DetectedFlags::default(),
             ring: LogRingBuffer::new(max_ring_bytes),
         }
+    }
+
+    /// Overrides the Unix epoch ms anchor corresponding to `started_at` (for deterministic tests
+    /// or caller-synchronized build start timestamps).
+    pub fn with_start_unix_ms(mut self, started_unix_ms: i64) -> Self {
+        self.started_unix_ms = started_unix_ms;
+        self
+    }
+
+    /// Returns the completed ordered phase spans recorded so far.
+    pub fn phase_timeline(&self) -> &[PhaseSpan] {
+        &self.phase_timeline
     }
 
     pub fn process_line(&mut self, line: &str) -> Option<WorkerEvent> {
@@ -161,6 +187,7 @@ impl LogStreamParser {
         LogStreamSummary {
             activity_id: self.target_activity_id,
             phase_durations: self.phase_durations,
+            phase_timeline: self.phase_timeline,
             last_phase: self.last_phase,
             detected_flags: self.detected_flags,
             truncated_lines: self.ring.truncated_lines(),
@@ -191,15 +218,18 @@ impl LogStreamParser {
             "stop" => {
                 if id.is_some() && id == self.target_activity_id {
                     self.close_current_phase(now);
+                    self.stopped = true;
                 }
                 None
             }
             "result" if frame_type == Some(RES_SET_PHASE) => {
-                if !self.is_target_activity(id) {
+                if self.stopped || !self.is_target_activity(id) {
                     return None;
                 }
                 let phase = first_string_field(frame)?;
-                if phase.is_empty() {
+                if phase.is_empty()
+                    || self.current_phase.as_ref().map(|cur| cur.name.as_str()) == Some(phase)
+                {
                     return None;
                 }
                 Some(self.transition_phase(phase, now))
@@ -213,7 +243,15 @@ impl LogStreamParser {
             }
             "msg" => {
                 let msg = frame.get("msg").and_then(Value::as_str)?;
-                self.ingest_plain_log_line(msg, now)
+                if self.target_activity_id.is_some() || self.stopped {
+                    // Once bound to the target build activity (or after stop), Nix's own `msg`
+                    // frames carry daemon/CLI diagnostics rather than builder stdout: preserve
+                    // them in `log_tail` without mutating phase timeline or build flags.
+                    self.ring.push(msg.to_owned());
+                    None
+                } else {
+                    self.ingest_plain_log_line(msg, now)
+                }
             }
             _ => None,
         }
@@ -246,11 +284,19 @@ impl LogStreamParser {
     }
 
     fn ingest_plain_log_line(&mut self, line: &str, now: Instant) -> Option<WorkerEvent> {
-        let phase_event = extract_running_phase(line)
-            .filter(|phase| self.current_phase.as_ref().map(|(cur, _)| cur.as_str()) != Some(phase))
-            .map(|phase| self.transition_phase(phase, now));
+        let phase_event = if self.stopped {
+            None
+        } else {
+            extract_running_phase(line)
+                .filter(|phase| {
+                    self.current_phase.as_ref().map(|cur| cur.name.as_str()) != Some(phase)
+                })
+                .map(|phase| self.transition_phase(phase, now))
+        };
 
-        scan_detected_flags(line, &mut self.detected_flags);
+        if !self.stopped {
+            scan_detected_flags(line, &mut self.detected_flags);
+        }
         self.ring.push(line.to_owned());
         phase_event
     }
@@ -261,9 +307,16 @@ impl LogStreamParser {
         if phase == "profilingPhase" {
             self.detected_flags.pgo = true;
         }
-        self.current_phase = Some((phase_owned.clone(), now));
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let start_offset_ms = elapsed.as_millis().min(i64::MAX as u128) as i64;
+        let start_ms = self.started_unix_ms.saturating_add(start_offset_ms);
+        self.current_phase = Some(ActivePhase {
+            name: phase_owned.clone(),
+            started_at: now,
+            start_ms,
+        });
         self.last_phase = Some(phase_owned.clone());
-        let elapsed_sec = now.saturating_duration_since(self.started_at).as_secs_f64();
+        let elapsed_sec = elapsed.as_secs_f64();
         WorkerEvent::PhaseChanged {
             drv_path: self.expected_drv.clone(),
             phase: phase_owned,
@@ -272,9 +325,18 @@ impl LogStreamParser {
     }
 
     fn close_current_phase(&mut self, now: Instant) {
-        if let Some((phase, phase_start)) = self.current_phase.take() {
-            let delta = now.saturating_duration_since(phase_start).as_secs_f64();
-            *self.phase_durations.entry(phase).or_insert(0.0) += delta;
+        if let Some(active) = self.current_phase.take() {
+            let delta = now.saturating_duration_since(active.started_at);
+            let dur_ms = delta.as_millis().min(u64::MAX as u128) as u64;
+            *self
+                .phase_durations
+                .entry(active.name.clone())
+                .or_insert(0.0) += delta.as_secs_f64();
+            self.phase_timeline.push(PhaseSpan {
+                phase: active.name,
+                start_ms: active.start_ms,
+                dur_ms,
+            });
         }
     }
 }
@@ -350,8 +412,8 @@ fn scan_detected_flags(line: &str, flags: &mut DetectedFlags) {
 
     if !flags.parallel_make_race
         && (line.contains("jobserver unavailable")
-            || (line.contains("make[") && line.contains("No rule to make target"))
-            || line.contains("Text file busy"))
+            || contains_ascii_ignore_case(line, "text file busy")
+            || (line.contains("cannot open output file") && line.contains("No such file")))
     {
         flags.parallel_make_race = true;
     }
@@ -372,6 +434,8 @@ fn is_lto_line(line: &str) -> bool {
 fn is_cuda_tool_invocation(line: &str) -> bool {
     if line.contains("-gencode arch=compute_")
         || line.contains("--generate-code=arch=compute_")
+        || line.contains("Building CUDA object")
+        || line.contains("Linking CUDA")
         || line.contains("ptxas info")
         || line.contains("ptxas warning")
         || line.contains("ptxas fatal")
@@ -788,6 +852,171 @@ mod tests {
                 .log_tail
                 .iter()
                 .any(|l| l == "error: builder failed")
+        );
+    }
+
+    #[test]
+    fn tracks_ordered_phase_timeline_cuda_cmake_markers_make_race_and_post_stop_guards() {
+        let drv = DrvPath::from("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-onnxruntime.drv");
+        let t0 = Instant::now();
+        let epoch_ms = 1_750_000_000_000i64;
+        let mut parser = LogStreamParser::new(drv.clone(), t0).with_start_unix_ms(epoch_ms);
+
+        let _ = parser.process_line_at(
+            r#"@nix {"action":"start","fields":["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-onnxruntime.drv"],"id":7,"type":105}"#,
+            t0 + Duration::from_millis(100),
+        );
+        let _ = parser.process_line_at(
+            r#"@nix {"action":"result","fields":["unpackPhase"],"id":7,"type":104}"#,
+            t0 + Duration::from_millis(200),
+        );
+        let _ = parser.process_line_at(
+            r#"@nix {"action":"result","fields":["buildPhase"],"id":7,"type":104}"#,
+            t0 + Duration::from_millis(1_200),
+        );
+        // CMake/Ninja non-verbose CUDA compilation & linking markers must set `cuda = true`.
+        let _ = parser.process_line_at(
+            r#"@nix {"action":"result","fields":["[ 23%] Building CUDA object CMakeFiles/ort.dir/gemm.cu.o"],"id":7,"type":101}"#,
+            t0 + Duration::from_millis(2_000),
+        );
+        // Generic deterministic Makefile `No rule to make target` must NOT set `parallel_make_race`.
+        let _ = parser.process_line_at(
+            r#"@nix {"action":"result","fields":["make[2]: *** No rule to make target 'missing.c', needed by 'all'.  Stop."],"id":7,"type":101}"#,
+            t0 + Duration::from_millis(2_500),
+        );
+        // Nix `msg` frame after target activity is bound must NOT flip flags or inject phases,
+        // while still being preserved in `log_tail`.
+        let _ = parser.process_line_at(
+            r#"@nix {"action":"msg","level":0,"msg":"Running phase: bogusMsgPhase\nText file busy"}"#,
+            t0 + Duration::from_millis(3_000),
+        );
+        let _ = parser.process_line_at(
+            r#"@nix {"action":"result","fields":["fixupPhase"],"id":7,"type":104}"#,
+            t0 + Duration::from_millis(4_200),
+        );
+        let _ = parser.process_line_at(
+            r#"@nix {"action":"stop","id":7}"#,
+            t0 + Duration::from_millis(5_000),
+        );
+        // Post-stop phase line must NOT open a bogus phase or corrupt timeline.
+        assert!(
+            parser
+                .process_line_at(
+                    "Running phase: postStopBogusPhase",
+                    t0 + Duration::from_millis(5_500),
+                )
+                .is_none()
+        );
+
+        let summary = parser.finish_at(t0 + Duration::from_millis(6_000));
+        assert!(summary.detected_flags.cuda);
+        assert!(!summary.detected_flags.parallel_make_race);
+        assert_eq!(summary.last_phase.as_deref(), Some("fixupPhase"));
+        assert_eq!(
+            summary.phase_timeline,
+            vec![
+                PhaseSpan {
+                    phase: "unpackPhase".into(),
+                    start_ms: epoch_ms + 200,
+                    dur_ms: 1_000,
+                },
+                PhaseSpan {
+                    phase: "buildPhase".into(),
+                    start_ms: epoch_ms + 1_200,
+                    dur_ms: 3_000,
+                },
+                PhaseSpan {
+                    phase: "fixupPhase".into(),
+                    start_ms: epoch_ms + 4_200,
+                    dur_ms: 800,
+                },
+            ]
+        );
+        assert!(summary.log_tail.iter().any(|l| l.contains("bogusMsgPhase")));
+
+        // Separate check for `Linking CUDA` and genuine `Text file busy` / `cannot open output file`.
+        let mut link_parser = LogStreamParser::new(drv, t0);
+        let _ = link_parser.process_line_at(
+            "[ 99%] Linking CUDA shared library libfoo.so",
+            t0 + Duration::from_secs(1),
+        );
+        let _ = link_parser.process_line_at(
+            "gcc: fatal error: cannot open output file obj/foo.o: No such file or directory",
+            t0 + Duration::from_secs(2),
+        );
+        let link_summary = link_parser.finish_at(t0 + Duration::from_secs(3));
+        assert!(link_summary.detected_flags.cuda);
+        assert!(link_summary.detected_flags.parallel_make_race);
+    }
+
+    #[test]
+    fn res_set_phase_deduplicates_when_running_phase_log_line_arrives_first() {
+        let drv = DrvPath::from("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-demo-1.0.drv");
+        let t0 = Instant::now();
+        let epoch_ms = 1_760_000_000_000i64;
+        let mut parser = LogStreamParser::new(drv, t0).with_start_unix_ms(epoch_ms);
+
+        let _ = parser.process_line_at(
+            r#"@nix {"action":"start","fields":["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-demo-1.0.drv"],"id":9,"type":105}"#,
+            t0 + Duration::from_millis(10),
+        );
+
+        // Real Nix 2.36 stdenv emits `Running phase: buildPhase` on RES_BUILD_LOG_LINE first,
+        // followed <1ms later by RES_SET_PHASE("buildPhase").
+        let ev1 = parser.process_line_at(
+            r#"@nix {"action":"result","fields":["Running phase: buildPhase"],"id":9,"type":101}"#,
+            t0 + Duration::from_millis(100),
+        );
+        assert!(matches!(
+            ev1,
+            Some(WorkerEvent::PhaseChanged { ref phase, .. }) if phase == "buildPhase"
+        ));
+
+        let ev2 = parser.process_line_at(
+            r#"@nix {"action":"result","fields":["buildPhase"],"id":9,"type":104}"#,
+            t0 + Duration::from_millis(101),
+        );
+        assert!(
+            ev2.is_none(),
+            "RES_SET_PHASE matching current phase must not emit a duplicate event"
+        );
+
+        let ev3 = parser.process_line_at(
+            r#"@nix {"action":"result","fields":["Running phase: fixupPhase"],"id":9,"type":101}"#,
+            t0 + Duration::from_millis(1_100),
+        );
+        assert!(matches!(
+            ev3,
+            Some(WorkerEvent::PhaseChanged { ref phase, .. }) if phase == "fixupPhase"
+        ));
+        assert!(
+            parser
+                .process_line_at(
+                    r#"@nix {"action":"result","fields":["fixupPhase"],"id":9,"type":104}"#,
+                    t0 + Duration::from_millis(1_101),
+                )
+                .is_none()
+        );
+
+        let _ = parser.process_line_at(
+            r#"@nix {"action":"stop","id":9}"#,
+            t0 + Duration::from_millis(1_600),
+        );
+        let summary = parser.finish_at(t0 + Duration::from_millis(1_600));
+        assert_eq!(
+            summary.phase_timeline,
+            vec![
+                PhaseSpan {
+                    phase: "buildPhase".into(),
+                    start_ms: epoch_ms + 100,
+                    dur_ms: 1_000,
+                },
+                PhaseSpan {
+                    phase: "fixupPhase".into(),
+                    start_ms: epoch_ms + 1_100,
+                    dur_ms: 500,
+                },
+            ]
         );
     }
 

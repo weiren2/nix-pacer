@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -11,6 +12,22 @@ use tokio_util::sync::CancellationToken;
 
 pub const MIB: u64 = 1024 * 1024;
 pub const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Current Unix wall-clock timestamp in whole seconds.
+pub fn unix_now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs().min(i64::MAX as u64) as i64)
+        .unwrap_or(0)
+}
+
+/// Current Unix wall-clock timestamp in milliseconds.
+pub fn unix_now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
 
 /// Host-scaled concurrency cap for flaky/retryable derivations: `clamp(T / 4, 2, 8)` bounded by `T`.
 pub const fn safe_retry_cap(host_threads: u16) -> u16 {
@@ -229,6 +246,7 @@ impl ColdPriorSpec {
 #[serde(rename_all = "kebab-case")]
 pub enum ColdPrior {
     Fetch,
+    Trivial,
     Serial,
     #[default]
     Standard,
@@ -239,8 +257,9 @@ pub enum ColdPrior {
 }
 
 impl ColdPrior {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Fetch,
+        Self::Trivial,
         Self::Serial,
         Self::Standard,
         Self::BigParallel,
@@ -255,6 +274,11 @@ impl ColdPrior {
                 base_mem_bytes: 128 * MIB,
                 mem_per_core_bytes: 0,
                 default_wall_sec: 10.0,
+            },
+            Self::Trivial => ColdPriorSpec {
+                base_mem_bytes: 128 * MIB,
+                mem_per_core_bytes: 0,
+                default_wall_sec: 1.0,
             },
             Self::Serial => ColdPriorSpec {
                 base_mem_bytes: 256 * MIB,
@@ -271,7 +295,12 @@ impl ColdPrior {
                 mem_per_core_bytes: GIB,
                 default_wall_sec: 180.0,
             },
-            Self::Cuda | Self::Rocm => ColdPriorSpec {
+            Self::Cuda => ColdPriorSpec {
+                base_mem_bytes: 4 * GIB,
+                mem_per_core_bytes: 2253 * MIB,
+                default_wall_sec: 1200.0,
+            },
+            Self::Rocm => ColdPriorSpec {
                 base_mem_bytes: 4 * GIB,
                 mem_per_core_bytes: 3277 * MIB,
                 default_wall_sec: 900.0,
@@ -739,6 +768,13 @@ pub struct CgroupSummary {
     pub oom_kill_count: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhaseSpan {
+    pub phase: String,
+    pub start_ms: i64,
+    pub dur_ms: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BuildOutcome {
     pub drv_path: DrvPath,
@@ -748,6 +784,8 @@ pub struct BuildOutcome {
     pub cancelled: bool,
     pub wall_sec: f64,
     pub phase_durations: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub phase_timeline: Vec<PhaseSpan>,
     pub last_phase: Option<String>,
     pub detected_flags: DetectedFlags,
     pub log_tail: Vec<String>,
@@ -837,6 +875,10 @@ pub struct SystemSnapshot {
     pub mem: MemInfo,
     pub psi_memory: PsiMetric,
     pub psi_io: PsiMetric,
+    /// Cgroup-scoped `io.pressure` on the Nix build cgroup (`nix-build.slice` or
+    /// `nix-daemon.service`) when available, isolating build I/O from unrelated host workloads.
+    #[serde(default)]
+    pub build_io_psi: Option<PsiMetric>,
     pub psi_cpu: Option<PsiMetric>,
     pub host_cpu_busy_ratio: Option<f64>,
     pub zfs_arc: Option<ZfsArc>,
@@ -1073,6 +1115,8 @@ pub struct FailureReport {
     pub tail_hash: Option<String>,
     pub excerpt: String,
     pub oom_source: OomAttributionSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1249,6 +1293,14 @@ pub struct BuildSample {
     pub host_mem_total_bytes: Option<u64>,
     pub host_threads: Option<u16>,
     pub finished_at: i64,
+    #[serde(default)]
+    pub started_ms: Option<i64>,
+    #[serde(default)]
+    pub finished_ms: Option<i64>,
+    #[serde(default)]
+    pub phase_timeline_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1405,6 +1457,9 @@ pub trait SystemProbe: Send + Sync {
     async fn sample_cgroup(&self, target: &CgroupTarget) -> Result<Option<CgroupSample>>;
     async fn check_kernel_oom(&self, drv_hash: &str, since_unix: i64) -> Result<bool>;
     fn cgroup_attribution_available(&self) -> bool;
+    /// Evicts any cached cgroup directory for `drv_hash` once a build attempt ends so retries
+    /// or subsequent runs always discover the new build cgroup cleanly.
+    fn evict_drv_cgroup(&self, _drv_hash: &str) {}
 }
 
 #[async_trait]
@@ -1451,6 +1506,27 @@ pub trait UiSink: Send {
     fn on_event(&mut self, event: &UiEvent);
     fn on_snapshot(&mut self, snapshot: &UiSnapshot);
     fn finish(&mut self);
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunTelemetrySample {
+    pub run_id: i64,
+    pub timestamp_ms: i64,
+    pub pressure_band: PressureBand,
+    pub active_jobs: u16,
+    pub cores_used: u16,
+    pub core_budget: u16,
+    pub mem_avail_bytes: u64,
+    pub effective_ram_bytes: u64,
+    pub admit_budget_bytes: u64,
+    pub arc_size_bytes: Option<u64>,
+    pub arc_reclaim_bytes: Option<u64>,
+    pub disk_swap_used_bytes: u64,
+    pub zram_used_bytes: u64,
+    pub psi_mem_some10: f64,
+    pub psi_mem_full10: f64,
+    pub psi_io_full10: f64,
+    pub cpu_busy_ratio: Option<f64>,
 }
 
 #[cfg(test)]
@@ -1738,8 +1814,12 @@ mod tests {
         }
         assert_eq!(
             ColdPrior::Cuda.predict_mem_bytes(10),
-            4 * GIB + 10 * 3277 * MIB
+            4 * GIB + 10 * 2253 * MIB
         );
+        assert_eq!(ColdPrior::Cuda.spec().default_wall_sec, 1200.0);
+        assert_eq!(ColdPrior::Trivial.predict_mem_bytes(1), 128 * MIB);
+        assert_eq!(ColdPrior::Trivial.predict_mem_bytes(16), 128 * MIB);
+        assert_eq!(ColdPrior::Trivial.spec().default_wall_sec, 1.0);
         assert_eq!(safe_retry_cap(1), 1);
         assert_eq!(safe_retry_cap(4), 2);
         assert_eq!(safe_retry_cap(8), 2);

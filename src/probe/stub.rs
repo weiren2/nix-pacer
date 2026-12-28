@@ -1,12 +1,10 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use anyhow::Result;
 use async_trait::async_trait;
 
 use crate::probe::{ProbeDiagnostics, host_thread_count};
 use crate::types::{
     CgroupSample, CgroupTarget, DaemonConfig, GIB, HostCapabilities, MemInfo, PsiMetric, SwapInfo,
-    SystemProbe, SystemSnapshot,
+    SystemProbe, SystemSnapshot, unix_now_secs,
 };
 
 const FALLBACK_MEM_TOTAL_BYTES: u64 = 64 * GIB;
@@ -35,7 +33,7 @@ impl StubProbe {
         };
 
         let snapshot = SystemSnapshot {
-            timestamp_unix: current_unix_secs(),
+            timestamp_unix: unix_now_secs(),
             mem: MemInfo {
                 mem_total_bytes,
                 mem_available_bytes,
@@ -43,6 +41,7 @@ impl StubProbe {
             },
             psi_memory: PsiMetric::default(),
             psi_io: PsiMetric::default(),
+            build_io_psi: None,
             psi_cpu: None,
             host_cpu_busy_ratio: None,
             zfs_arc: None,
@@ -83,7 +82,7 @@ impl SystemProbe for StubProbe {
 
     async fn sample_system(&self) -> Result<SystemSnapshot> {
         let mut snap = self.snapshot.clone();
-        snap.timestamp_unix = current_unix_secs();
+        snap.timestamp_unix = unix_now_secs();
         Ok(snap)
     }
 
@@ -166,13 +165,6 @@ pub fn detect_non_linux_mem_total_bytes() -> u64 {
         }
     }
     FALLBACK_MEM_TOTAL_BYTES
-}
-
-fn current_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

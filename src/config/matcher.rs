@@ -8,6 +8,7 @@ use crate::types::{
     safe_retry_cap,
 };
 
+pub const CUDA_COMPILER_MARKERS: [&str; 2] = ["cuda_nvcc", "cudatoolkit"];
 pub const CUDA_INPUT_MARKERS: [&str; 4] = ["cuda_nvcc", "cudatoolkit", "cuda_cudart", "libcublas"];
 pub const CUDA_ENV_KEYS: [&str; 3] = ["cudaCapabilities", "cudaPackages", "__cuda_version"];
 pub const ROCM_INPUT_MARKERS: [&str; 11] = [
@@ -237,21 +238,26 @@ impl PolicyMatcher {
             }
         };
 
+        let has_cuda_compiler = detect_cuda_compiler(meta);
+        let is_trivial = detect_trivial_build(meta);
+
         let cold_prior = match mode {
             ScheduleMode::Fetch => ColdPrior::Fetch,
             ScheduleMode::Serial => ColdPrior::Serial,
             ScheduleMode::Exclusive if is_pgo => ColdPrior::ExclusivePgo,
-            ScheduleMode::Exclusive | ScheduleMode::Parallel | ScheduleMode::Flaky => match accel {
-                Accelerator::Cuda => ColdPrior::Cuda,
-                Accelerator::Rocm => ColdPrior::Rocm,
-                Accelerator::None => {
-                    if detect_big_parallel(meta) {
-                        ColdPrior::BigParallel
-                    } else {
-                        ColdPrior::Standard
-                    }
+            ScheduleMode::Exclusive | ScheduleMode::Parallel | ScheduleMode::Flaky => {
+                if mode == ScheduleMode::Parallel && is_trivial {
+                    ColdPrior::Trivial
+                } else if has_cuda_compiler {
+                    ColdPrior::Cuda
+                } else if accel == Accelerator::Rocm {
+                    ColdPrior::Rocm
+                } else if detect_big_parallel(meta) {
+                    ColdPrior::BigParallel
+                } else {
+                    ColdPrior::Standard
                 }
-            },
+            }
         };
 
         let explicit_min = matched_rule
@@ -270,17 +276,28 @@ impl PolicyMatcher {
             )));
         }
 
-        let b_green = self.budgets.resolved_green_cores(threads);
-        let b_solo = self.budgets.resolved_solo_cores(threads);
-        let b_upper = b_green.max(b_solo);
+        let green_budget = self.budgets.resolved_green_cores(threads);
+        let solo_budget = self.budgets.resolved_solo_cores(threads);
+        let max_budget = green_budget.max(solo_budget);
+
+        let profile_proves_parallel = profile.is_some_and(|p| {
+            p.sample_count >= 1
+                && (p.build_parallelism_p50.is_some_and(|par| par >= 1.5)
+                    || p.ewma_wall_sec >= 15.0)
+        });
 
         let (min_cores, max_cores) = if mode.is_single_core() {
             (1, 1)
         } else {
             let (auto_min, auto_max) = match mode {
-                ScheduleMode::Flaky => (1, safe_retry_cap(threads).min(b_upper).max(1)),
-                ScheduleMode::Exclusive => (1, b_solo),
-                ScheduleMode::Parallel => (1, b_upper),
+                ScheduleMode::Flaky => (1, safe_retry_cap(threads).min(max_budget).max(1)),
+                ScheduleMode::Exclusive => (1, solo_budget),
+                ScheduleMode::Parallel
+                    if cold_prior == ColdPrior::Trivial && !profile_proves_parallel =>
+                {
+                    (1, 1)
+                }
+                ScheduleMode::Parallel => (1, max_budget),
                 ScheduleMode::Fetch | ScheduleMode::Serial => (1, 1),
             };
             match (explicit_min, explicit_max) {
@@ -349,6 +366,13 @@ fn store_entry_name(path: &str) -> &str {
     without_hash.strip_suffix(".drv").unwrap_or(without_hash)
 }
 
+fn is_cuda_compiler_path(path: &str) -> bool {
+    let name = store_entry_name(path);
+    CUDA_COMPILER_MARKERS
+        .iter()
+        .any(|marker| name.contains(marker))
+}
+
 fn is_cuda_path(path: &str) -> bool {
     let name = store_entry_name(path);
     CUDA_INPUT_MARKERS
@@ -395,6 +419,46 @@ pub fn detect_pgo_env(env: &BTreeMap<String, String>) -> bool {
 
 pub fn detect_pgo(meta: &DrvMeta) -> bool {
     meta.has_pgo_markers || detect_pgo_env(&meta.env)
+}
+
+/// Returns `true` only when a CUDA compiler (`cuda_nvcc` or `cudatoolkit`) is present in
+/// `inputDrvs` or build input env variables. Runtime-only CUDA wrappers linking `cuda_cudart` or
+/// `libcublas` without `nvcc` still receive `+cuda` package identity via `detect_accelerator`,
+/// but are NOT assigned the heavy `ColdPrior::Cuda` memory/wall prior.
+pub fn detect_cuda_compiler_inputs_and_env(
+    input_drvs: &BTreeMap<DrvPath, Vec<String>>,
+    env: &BTreeMap<String, String>,
+) -> bool {
+    input_drvs
+        .keys()
+        .any(|drv| is_cuda_compiler_path(drv.as_str()))
+        || env_input_tokens(env).any(is_cuda_compiler_path)
+}
+
+pub fn detect_cuda_compiler(meta: &DrvMeta) -> bool {
+    detect_cuda_compiler_inputs_and_env(&meta.input_drvs, &meta.env)
+}
+
+/// Detects lightweight local-only assembly derivations (`preferLocalBuild=1` with
+/// `allowSubstitutes` disabled, empty, or unset) such as NixOS unit/config wrappers.
+pub fn detect_trivial_build_env(env: &BTreeMap<String, String>) -> bool {
+    if !is_truthy_env_flag(env, "preferLocalBuild") {
+        return false;
+    }
+    match env.get("allowSubstitutes").map(|v| v.trim()) {
+        None | Some("") | Some("0") => true,
+        Some(v) if v.eq_ignore_ascii_case("false") => true,
+        _ => false,
+    }
+}
+
+pub fn detect_trivial_build(meta: &DrvMeta) -> bool {
+    !detect_fod(meta)
+        && !detect_pgo(meta)
+        && !detect_big_parallel(meta)
+        && !detect_cuda_compiler(meta)
+        && detect_accelerator(meta) != Accelerator::Rocm
+        && detect_trivial_build_env(&meta.env)
 }
 
 pub fn detect_cuda_inputs_and_env(
@@ -590,6 +654,10 @@ mod tests {
 
         let mut torch_cuda = base_meta("torch");
         torch_cuda.accelerator = Accelerator::Cuda;
+        torch_cuda.input_drvs.insert(
+            DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-cuda_nvcc-12.8.drv"),
+            vec!["out".into()],
+        );
         let cuda_res = matcher
             .resolve(&PkgKey::from("python3-torch+cuda"), &torch_cuda, None, 32)
             .unwrap();
@@ -919,5 +987,118 @@ mod tests {
             detect_accelerator_inputs_and_env(&hash_collision_drvs, &hash_collision_env),
             Accelerator::None
         );
+    }
+
+    #[test]
+    fn cuda_cold_prior_requires_compiler_while_runtime_wrapper_keeps_cuda_identity() {
+        let matcher = PolicyMatcher::new(&PolicyConfig::default()).unwrap();
+
+        // Runtime-only CUDA wrapper (links cuda_cudart + libcublas, no cuda_nvcc/cudatoolkit).
+        let mut wrapper = base_meta("onnxruntime");
+        wrapper.input_drvs.insert(
+            DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-cuda_cudart-12.8.drv"),
+            vec!["out".into()],
+        );
+        wrapper.input_drvs.insert(
+            DrvPath::from("/nix/store/11111111111111111111111111111111-libcublas-12.8.drv"),
+            vec!["out".into()],
+        );
+        assert_eq!(detect_accelerator(&wrapper), Accelerator::Cuda);
+        assert!(!detect_cuda_compiler(&wrapper));
+        let wrapper_res = matcher
+            .resolve(
+                &PkgKey::from("python3-onnxruntime+cuda"),
+                &wrapper,
+                None,
+                32,
+            )
+            .unwrap();
+        assert_eq!(wrapper_res.cold_prior, ColdPrior::Standard);
+
+        // Actual CUDA compiler build (has cuda_nvcc in input_drvs) -> ColdPrior::Cuda.
+        let mut nvcc_build = wrapper.clone();
+        nvcc_build.input_drvs.insert(
+            DrvPath::from("/nix/store/22222222222222222222222222222222-cuda_nvcc-12.8.drv"),
+            vec!["out".into()],
+        );
+        assert!(detect_cuda_compiler(&nvcc_build));
+        let nvcc_res = matcher
+            .resolve(&PkgKey::from("onnxruntime+cuda"), &nvcc_build, None, 32)
+            .unwrap();
+        assert_eq!(nvcc_res.cold_prior, ColdPrior::Cuda);
+
+        // Legacy monolithic cudatoolkit in input_drvs -> ColdPrior::Cuda.
+        let mut toolkit_build = base_meta("legacy-cuda");
+        toolkit_build.input_drvs.insert(
+            DrvPath::from("/nix/store/33333333333333333333333333333333-cudatoolkit-12.4.drv"),
+            vec!["out".into()],
+        );
+        assert!(detect_cuda_compiler(&toolkit_build));
+        let toolkit_res = matcher
+            .resolve(&PkgKey::from("legacy-cuda+cuda"), &toolkit_build, None, 32)
+            .unwrap();
+        assert_eq!(toolkit_res.cold_prior, ColdPrior::Cuda);
+    }
+
+    #[test]
+    fn trivial_cold_prior_detects_prefer_local_build_and_caps_to_one_core() {
+        let matcher = PolicyMatcher::new(&PolicyConfig::default()).unwrap();
+
+        // preferLocalBuild=1 + allowSubstitutes="" (Nix false coercion) -> Trivial, 1 core.
+        let mut unit = base_meta("unit-sshd.service");
+        unit.env.insert("preferLocalBuild".into(), "1".into());
+        unit.env.insert("allowSubstitutes".into(), String::new());
+        assert!(detect_trivial_build(&unit));
+        let res = matcher
+            .resolve(&PkgKey::from("unit-sshd.service"), &unit, None, 32)
+            .unwrap();
+        assert_eq!(res.mode, ScheduleMode::Parallel);
+        assert_eq!(res.cold_prior, ColdPrior::Trivial);
+        assert_eq!(res.min_cores, 1);
+        assert_eq!(res.max_cores, 1);
+
+        // preferLocalBuild=1 + allowSubstitutes="0" -> Trivial.
+        let mut etc = base_meta("etc-nix-registry.json");
+        etc.env.insert("preferLocalBuild".into(), "1".into());
+        etc.env.insert("allowSubstitutes".into(), "0".into());
+        assert!(detect_trivial_build(&etc));
+
+        // preferLocalBuild=1 with allowSubstitutes unset -> Trivial.
+        let mut unset = base_meta("hm-wrapper");
+        unset.env.insert("preferLocalBuild".into(), "1".into());
+        assert!(detect_trivial_build(&unset));
+
+        // preferLocalBuild=1 with allowSubstitutes=1 -> NOT trivial (Standard prior).
+        let mut substitutable = base_meta("real-pkg");
+        substitutable
+            .env
+            .insert("preferLocalBuild".into(), "1".into());
+        substitutable
+            .env
+            .insert("allowSubstitutes".into(), "1".into());
+        assert!(!detect_trivial_build(&substitutable));
+        let sub_res = matcher
+            .resolve(&PkgKey::from("real-pkg"), &substitutable, None, 32)
+            .unwrap();
+        assert_eq!(sub_res.cold_prior, ColdPrior::Standard);
+        assert_eq!(sub_res.max_cores, 32);
+
+        // Manual maxCores rule overrides trivial 1-core cap cleanly.
+        let cfg = PolicyConfig {
+            rules: vec![PolicyRule {
+                match_spec: RuleMatch {
+                    pkg_key: Some("unit-sshd.service".into()),
+                    ..Default::default()
+                },
+                max_cores: Some(CoreSpec::Absolute(4)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let custom_matcher = PolicyMatcher::new(&cfg).unwrap();
+        let override_res = custom_matcher
+            .resolve(&PkgKey::from("unit-sshd.service"), &unit, None, 32)
+            .unwrap();
+        assert_eq!(override_res.max_cores, 4);
     }
 }

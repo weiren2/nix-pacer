@@ -1,13 +1,20 @@
 use crate::types::{MIB, PressureBand, SwapKind, SystemSnapshot};
 
 const SWAPLESS_TIGHTEN_FACTOR: f64 = 1.35;
+const GLOBAL_IO_CORROBORATION_MEM_PSI_SOME10: f64 = 2.0;
+const GLOBAL_IO_CORROBORATION_MEM_PSI_FULL10: f64 = 0.5;
+const GLOBAL_IO_CORROBORATION_SWAPOUT_BYTES_PER_SEC: f64 = MIB as f64;
+const SWAPOUT_RATE_MAX_INTERVAL_SEC: f64 = 30.0;
 
-/// RAM headroom thresholds scaled proportionally from host `MemTotal` (`M`) with low-RAM floors
+/// RAM headroom thresholds scaled proportionally from host `MemTotal` with low-RAM floors
 /// valid down to 2-4 GiB VMs. Swapless hosts tighten every band by `1.35x`.
+///
+/// `low_ram_min` (6% of `MemTotal`, floor 256 MiB) gates Yellow on DiskOnly/Hybrid hosts
+/// (where disk swap provides spill headroom) and gates Red on ZramOnly/swapless hosts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeadroomThresholds {
     pub red_min: u64,
-    pub orange_min: u64,
+    pub low_ram_min: u64,
     pub yellow_min: u64,
     pub green_min: u64,
     pub hysteresis_pad: u64,
@@ -15,18 +22,18 @@ pub struct HeadroomThresholds {
 
 impl HeadroomThresholds {
     pub fn for_host(mem_total_bytes: u64, swap_kind: SwapKind) -> Self {
-        let m = mem_total_bytes as f64;
-        let base_red = (128 * MIB).max((0.03 * m).round() as u64);
-        let base_orange = (256 * MIB).max((0.06 * m).round() as u64);
-        let base_yellow = (512 * MIB).max((0.12 * m).round() as u64);
-        let base_green = (768 * MIB).max((0.18 * m).round() as u64);
-        let base_pad = (128 * MIB).max((0.02 * m).round() as u64);
+        let mem_total = mem_total_bytes as f64;
+        let base_red = (128 * MIB).max((0.03 * mem_total).round() as u64);
+        let base_low_ram = (256 * MIB).max((0.06 * mem_total).round() as u64);
+        let base_yellow = (512 * MIB).max((0.12 * mem_total).round() as u64);
+        let base_green = (768 * MIB).max((0.18 * mem_total).round() as u64);
+        let base_pad = (128 * MIB).max((0.02 * mem_total).round() as u64);
 
         if swap_kind == SwapKind::None {
             let tighten = |bytes: u64| ((bytes as f64) * SWAPLESS_TIGHTEN_FACTOR).round() as u64;
             Self {
                 red_min: tighten(base_red),
-                orange_min: tighten(base_orange),
+                low_ram_min: tighten(base_low_ram),
                 yellow_min: tighten(base_yellow),
                 green_min: tighten(base_green),
                 hysteresis_pad: tighten(base_pad),
@@ -34,7 +41,7 @@ impl HeadroomThresholds {
         } else {
             Self {
                 red_min: base_red,
-                orange_min: base_orange,
+                low_ram_min: base_low_ram,
                 yellow_min: base_yellow,
                 green_min: base_green,
                 hysteresis_pad: base_pad,
@@ -68,6 +75,7 @@ pub struct PressureController {
     deescalate_since: Option<f64>,
     psi_mem_io_available: bool,
     config: PressureConfig,
+    last_disk_swap_sample: Option<(f64, u64)>,
 }
 
 impl PressureController {
@@ -81,6 +89,7 @@ impl PressureController {
             deescalate_since: None,
             psi_mem_io_available,
             config,
+            last_disk_swap_sample: None,
         }
     }
 
@@ -96,17 +105,48 @@ impl PressureController {
         self.psi_mem_io_available = available;
     }
 
+    fn observe_disk_swapout(&mut self, disk_used_bytes: u64, now_sec: f64) -> bool {
+        if !now_sec.is_finite() {
+            return false;
+        }
+        match self.last_disk_swap_sample {
+            Some((prev_sec, prev_bytes)) if now_sec > prev_sec => {
+                let dt = now_sec - prev_sec;
+                let delta = disk_used_bytes.saturating_sub(prev_bytes);
+                self.last_disk_swap_sample = Some((now_sec, disk_used_bytes));
+                dt <= SWAPOUT_RATE_MAX_INTERVAL_SEC
+                    && (delta as f64 / dt) >= GLOBAL_IO_CORROBORATION_SWAPOUT_BYTES_PER_SEC
+            }
+            Some((prev_sec, _)) if now_sec < prev_sec => {
+                self.last_disk_swap_sample = Some((now_sec, disk_used_bytes));
+                false
+            }
+            Some(_) => false,
+            None => {
+                self.last_disk_swap_sample = Some((now_sec, disk_used_bytes));
+                false
+            }
+        }
+    }
+
     /// Updates the pressure band at virtual time `now_sec`. Escalates immediately; de-escalates
     /// strictly one level per tick after continuous dwell (`15s` / `20s` / `30s`).
     pub fn update(
         &mut self,
         snapshot: &SystemSnapshot,
-        e_ram_for_band: impl Fn(PressureBand) -> u64,
+        effective_ram_for_band: impl Fn(PressureBand) -> u64,
         now_sec: f64,
     ) -> Option<(PressureBand, PressureBand)> {
         let old = self.band;
-        let e_ram = e_ram_for_band(self.band);
-        let raw = raw_escalation_band(snapshot, e_ram, self.psi_mem_io_available);
+        let active_disk_swapout =
+            self.observe_disk_swapout(snapshot.mem.swap.disk_used_bytes, now_sec);
+        let current_ram_bytes = effective_ram_for_band(self.band);
+        let raw = raw_escalation_band_with_swapout(
+            snapshot,
+            current_ram_bytes,
+            self.psi_mem_io_available,
+            active_disk_swapout,
+        );
 
         if raw > self.band {
             self.band = raw;
@@ -115,8 +155,24 @@ impl PressureController {
         }
 
         if self.band > PressureBand::Green {
-            if raw < self.band
-                && exit_condition_holds(self.band, snapshot, e_ram, self.psi_mem_io_available)
+            // Evaluate de-escalation against the target band's ARC credit so a steeper Yellow
+            // `arc_alpha` cannot trap a ZFS host permanently in Yellow once PSI returns to calm.
+            let target_band = step_down_one(self.band);
+            let target_ram_bytes = effective_ram_for_band(target_band);
+            let raw_at_target = raw_escalation_band_with_swapout(
+                snapshot,
+                target_ram_bytes,
+                self.psi_mem_io_available,
+                active_disk_swapout,
+            );
+            if raw_at_target < self.band
+                && exit_condition_holds_with_swapout(
+                    self.band,
+                    snapshot,
+                    target_ram_bytes,
+                    self.psi_mem_io_available,
+                    active_disk_swapout,
+                )
             {
                 let since = *self.deescalate_since.get_or_insert(now_sec);
                 let dwell = match self.band {
@@ -126,22 +182,31 @@ impl PressureController {
                     PressureBand::Green => 0.0,
                 };
                 if now_sec - since >= dwell {
-                    self.band = step_down_one(self.band);
-                    // Re-evaluate with the stepped-down band's ARC alpha to arm the next dwell
-                    // timer without ever stepping down twice in one tick.
-                    let next_e_ram = e_ram_for_band(self.band);
-                    let next_raw =
-                        raw_escalation_band(snapshot, next_e_ram, self.psi_mem_io_available);
-                    if self.band > PressureBand::Green
-                        && next_raw < self.band
-                        && exit_condition_holds(
-                            self.band,
+                    self.band = target_band;
+                    // Re-evaluate against the next lower band to arm the next dwell timer without
+                    // ever stepping down twice in one tick.
+                    if self.band > PressureBand::Green {
+                        let next_target_band = step_down_one(self.band);
+                        let next_ram_bytes = effective_ram_for_band(next_target_band);
+                        let next_raw = raw_escalation_band_with_swapout(
                             snapshot,
-                            next_e_ram,
+                            next_ram_bytes,
                             self.psi_mem_io_available,
-                        )
-                    {
-                        self.deescalate_since = Some(now_sec);
+                            active_disk_swapout,
+                        );
+                        if next_raw < self.band
+                            && exit_condition_holds_with_swapout(
+                                self.band,
+                                snapshot,
+                                next_ram_bytes,
+                                self.psi_mem_io_available,
+                                active_disk_swapout,
+                            )
+                        {
+                            self.deescalate_since = Some(now_sec);
+                        } else {
+                            self.deescalate_since = None;
+                        }
                     } else {
                         self.deescalate_since = None;
                     }
@@ -156,63 +221,101 @@ impl PressureController {
     }
 }
 
+/// Returns `true` when global `/proc/pressure/io` is corroborated by memory or swapout pressure,
+/// preventing unrelated host `io_uring` workloads or separate storage pools from causing false
+/// Yellow/Red stalls when cgroup-scoped `build_io_psi` is unavailable.
+pub fn is_global_io_psi_corroborated(snapshot: &SystemSnapshot, active_disk_swapout: bool) -> bool {
+    active_disk_swapout
+        || snapshot.psi_memory.some_avg10 >= GLOBAL_IO_CORROBORATION_MEM_PSI_SOME10
+        || snapshot.psi_memory.full_avg10 >= GLOBAL_IO_CORROBORATION_MEM_PSI_FULL10
+}
+
+/// Resolves the effective I/O `full_avg10` pressure for build scheduling: prefers cgroup-scoped
+/// `build_io_psi` when available, otherwise uses global `psi_io` only when corroborated by memory
+/// or disk swapout pressure.
+pub fn effective_io_psi_full_avg10(snapshot: &SystemSnapshot, active_disk_swapout: bool) -> f64 {
+    if let Some(build_io) = &snapshot.build_io_psi {
+        build_io.full_avg10
+    } else if is_global_io_psi_corroborated(snapshot, active_disk_swapout) {
+        snapshot.psi_io.full_avg10
+    } else {
+        0.0
+    }
+}
+
 /// Evaluates instantaneous escalation pressure band using PSI (when available), `MemTotal`-scaled
 /// headroom thresholds, and swap-topology alarms.
 pub fn raw_escalation_band(
     snapshot: &SystemSnapshot,
-    e_ram: u64,
+    effective_ram_bytes: u64,
     psi_mem_io_available: bool,
 ) -> PressureBand {
-    let mem = &snapshot.psi_memory;
-    let io = &snapshot.psi_io;
-    let swap_kind = snapshot.mem.swap.kind();
-    let t = HeadroomThresholds::for_host(snapshot.mem.mem_total_bytes, swap_kind);
+    raw_escalation_band_with_swapout(snapshot, effective_ram_bytes, psi_mem_io_available, false)
+}
 
-    let psi_critical = psi_mem_io_available && (mem.full_avg10 >= 25.0 || mem.full_avg60 >= 12.0);
+fn raw_escalation_band_with_swapout(
+    snapshot: &SystemSnapshot,
+    effective_ram_bytes: u64,
+    psi_mem_io_available: bool,
+    active_disk_swapout: bool,
+) -> PressureBand {
+    let psi_mem = &snapshot.psi_memory;
+    let effective_io_full10 = effective_io_psi_full_avg10(snapshot, active_disk_swapout);
+    let swap_kind = snapshot.mem.swap.kind();
+    let thresholds = HeadroomThresholds::for_host(snapshot.mem.mem_total_bytes, swap_kind);
+
+    let psi_critical =
+        psi_mem_io_available && (psi_mem.full_avg10 >= 25.0 || psi_mem.full_avg60 >= 12.0);
     let psi_red = psi_mem_io_available
-        && (mem.some_avg10 >= 25.0
-            || mem.full_avg10 >= 8.0
-            || mem.some_avg60 >= 15.0
-            || io.full_avg10 >= 65.0);
+        && (psi_mem.some_avg10 >= 25.0
+            || psi_mem.full_avg10 >= 8.0
+            || psi_mem.some_avg60 >= 15.0
+            || effective_io_full10 >= 65.0);
     let psi_yellow = psi_mem_io_available
-        && (mem.some_avg10 >= 10.0 || mem.full_avg10 >= 2.0 || io.full_avg10 >= 40.0);
+        && (psi_mem.some_avg10 >= 10.0 || psi_mem.full_avg10 >= 2.0 || effective_io_full10 >= 40.0);
 
     let (mem_critical, mem_red, mem_yellow) = match swap_kind {
         SwapKind::DiskOnly | SwapKind::Hybrid => {
-            let s_disk = snapshot.mem.swap.disk_swap_used_ratio().unwrap_or(0.0);
-            let crit = (s_disk >= 0.65
-                && (e_ram < t.orange_min || (psi_mem_io_available && mem.full_avg10 >= 8.0)))
-                || (!psi_mem_io_available && e_ram < t.red_min);
-            let red = e_ram < t.red_min
-                || (!psi_mem_io_available && e_ram < t.orange_min)
-                || (s_disk >= 0.40
-                    && (e_ram < t.yellow_min || (psi_mem_io_available && mem.some_avg10 >= 10.0)));
-            let yellow = e_ram < t.orange_min
-                || (!psi_mem_io_available && e_ram < t.yellow_min)
-                || (s_disk >= 0.20
-                    && (e_ram < t.yellow_min || (psi_mem_io_available && mem.some_avg10 >= 5.0)));
+            let disk_swap_ratio = snapshot.mem.swap.disk_swap_used_ratio().unwrap_or(0.0);
+            let crit = (disk_swap_ratio >= 0.65
+                && (effective_ram_bytes < thresholds.low_ram_min
+                    || (psi_mem_io_available && psi_mem.full_avg10 >= 8.0)))
+                || (!psi_mem_io_available && effective_ram_bytes < thresholds.red_min);
+            let red = effective_ram_bytes < thresholds.red_min
+                || (!psi_mem_io_available && effective_ram_bytes < thresholds.low_ram_min)
+                || (disk_swap_ratio >= 0.40
+                    && (effective_ram_bytes < thresholds.yellow_min
+                        || (psi_mem_io_available && psi_mem.some_avg10 >= 10.0)));
+            let yellow = effective_ram_bytes < thresholds.low_ram_min
+                || (!psi_mem_io_available && effective_ram_bytes < thresholds.yellow_min)
+                || (disk_swap_ratio >= 0.20
+                    && (effective_ram_bytes < thresholds.yellow_min
+                        || (psi_mem_io_available && psi_mem.some_avg10 >= 5.0)));
             (crit, red, yellow)
         }
         SwapKind::ZramOnly => {
-            let s_zram = snapshot.mem.swap.zram_used_ratio().unwrap_or(0.0);
-            let crit = e_ram < t.red_min
-                || (s_zram >= 0.95
-                    && (e_ram < t.orange_min || (psi_mem_io_available && mem.full_avg10 >= 8.0)));
-            let red = e_ram < t.orange_min
-                || (s_zram >= 0.80
-                    && (e_ram < t.yellow_min || (psi_mem_io_available && mem.some_avg10 >= 10.0)));
-            let yellow = e_ram < t.yellow_min
-                || (s_zram >= 0.60
-                    && (e_ram < t.green_min || (psi_mem_io_available && mem.some_avg10 >= 5.0)));
+            let zram_used_ratio = snapshot.mem.swap.zram_used_ratio().unwrap_or(0.0);
+            let crit = effective_ram_bytes < thresholds.red_min
+                || (zram_used_ratio >= 0.95
+                    && (effective_ram_bytes < thresholds.low_ram_min
+                        || (psi_mem_io_available && psi_mem.full_avg10 >= 8.0)));
+            let red = effective_ram_bytes < thresholds.low_ram_min
+                || (zram_used_ratio >= 0.80
+                    && (effective_ram_bytes < thresholds.yellow_min
+                        || (psi_mem_io_available && psi_mem.some_avg10 >= 10.0)));
+            let yellow = effective_ram_bytes < thresholds.yellow_min
+                || (zram_used_ratio >= 0.60
+                    && (effective_ram_bytes < thresholds.green_min
+                        || (psi_mem_io_available && psi_mem.some_avg10 >= 5.0)));
             (crit, red, yellow)
         }
         SwapKind::None => {
             // Swapless hosts have zero swap spill buffer: never fire swap alarms, gate directly
             // on the 1.35x tightened RAM headroom bands.
             (
-                e_ram < t.red_min,
-                e_ram < t.orange_min,
-                e_ram < t.yellow_min,
+                effective_ram_bytes < thresholds.red_min,
+                effective_ram_bytes < thresholds.low_ram_min,
+                effective_ram_bytes < thresholds.yellow_min,
             )
         }
     };
@@ -232,13 +335,29 @@ pub fn raw_escalation_band(
 pub fn exit_condition_holds(
     band: PressureBand,
     snapshot: &SystemSnapshot,
-    e_ram: u64,
+    effective_ram_bytes: u64,
     psi_mem_io_available: bool,
 ) -> bool {
-    let mem = &snapshot.psi_memory;
-    let io = &snapshot.psi_io;
+    exit_condition_holds_with_swapout(
+        band,
+        snapshot,
+        effective_ram_bytes,
+        psi_mem_io_available,
+        false,
+    )
+}
+
+fn exit_condition_holds_with_swapout(
+    band: PressureBand,
+    snapshot: &SystemSnapshot,
+    effective_ram_bytes: u64,
+    psi_mem_io_available: bool,
+    active_disk_swapout: bool,
+) -> bool {
+    let psi_mem = &snapshot.psi_memory;
+    let effective_io_full10 = effective_io_psi_full_avg10(snapshot, active_disk_swapout);
     let swap_kind = snapshot.mem.swap.kind();
-    let t = HeadroomThresholds::for_host(snapshot.mem.mem_total_bytes, swap_kind);
+    let thresholds = HeadroomThresholds::for_host(snapshot.mem.mem_total_bytes, swap_kind);
 
     let psi_ok = if !psi_mem_io_available {
         true
@@ -246,15 +365,15 @@ pub fn exit_condition_holds(
         match band {
             PressureBand::Green => true,
             PressureBand::Yellow => {
-                mem.some_avg10 < 4.0 && mem.full_avg10 < 0.5 && io.full_avg10 < 20.0
+                psi_mem.some_avg10 < 4.0 && psi_mem.full_avg10 < 0.5 && effective_io_full10 < 20.0
             }
             PressureBand::Red => {
-                mem.some_avg10 < 10.0
-                    && mem.full_avg10 < 2.0
-                    && mem.some_avg60 < 8.0
-                    && io.full_avg10 < 35.0
+                psi_mem.some_avg10 < 10.0
+                    && psi_mem.full_avg10 < 2.0
+                    && psi_mem.some_avg60 < 8.0
+                    && effective_io_full10 < 35.0
             }
-            PressureBand::Critical => mem.full_avg10 < 8.0,
+            PressureBand::Critical => psi_mem.full_avg10 < 8.0,
         }
     };
 
@@ -265,52 +384,88 @@ pub fn exit_condition_holds(
     match (band, swap_kind) {
         (PressureBand::Green, _) => true,
         (PressureBand::Yellow, SwapKind::DiskOnly | SwapKind::Hybrid) => {
-            let s_disk = snapshot.mem.swap.disk_swap_used_ratio().unwrap_or(0.0);
+            let disk_swap_ratio = snapshot.mem.swap.disk_swap_used_ratio().unwrap_or(0.0);
             let ram_floor = if psi_mem_io_available {
-                t.orange_min.saturating_add(t.hysteresis_pad)
+                thresholds
+                    .low_ram_min
+                    .saturating_add(thresholds.hysteresis_pad)
             } else {
-                t.green_min
+                thresholds.green_min
             };
-            e_ram >= ram_floor && (s_disk < 0.15 || e_ram >= t.green_min)
+            effective_ram_bytes >= ram_floor
+                && (disk_swap_ratio < 0.15 || effective_ram_bytes >= thresholds.green_min)
         }
         (PressureBand::Red, SwapKind::DiskOnly | SwapKind::Hybrid) => {
-            let s_disk = snapshot.mem.swap.disk_swap_used_ratio().unwrap_or(0.0);
+            let disk_swap_ratio = snapshot.mem.swap.disk_swap_used_ratio().unwrap_or(0.0);
             let ram_floor = if psi_mem_io_available {
-                t.red_min.saturating_add(t.hysteresis_pad)
+                thresholds.red_min.saturating_add(thresholds.hysteresis_pad)
             } else {
-                t.orange_min.saturating_add(t.hysteresis_pad)
+                thresholds
+                    .low_ram_min
+                    .saturating_add(thresholds.hysteresis_pad)
             };
-            e_ram >= ram_floor
-                && (s_disk < 0.35 || e_ram >= t.yellow_min.saturating_add(t.hysteresis_pad))
+            effective_ram_bytes >= ram_floor
+                && (disk_swap_ratio < 0.35
+                    || effective_ram_bytes
+                        >= thresholds
+                            .yellow_min
+                            .saturating_add(thresholds.hysteresis_pad))
         }
         (PressureBand::Critical, SwapKind::DiskOnly | SwapKind::Hybrid) => {
-            let s_disk = snapshot.mem.swap.disk_swap_used_ratio().unwrap_or(0.0);
-            let ram_ok =
-                psi_mem_io_available || e_ram >= t.red_min.saturating_add(t.hysteresis_pad);
+            let disk_swap_ratio = snapshot.mem.swap.disk_swap_used_ratio().unwrap_or(0.0);
+            let ram_ok = psi_mem_io_available
+                || effective_ram_bytes
+                    >= thresholds.red_min.saturating_add(thresholds.hysteresis_pad);
             // Allow Critical -> Red when RAM is ample so cold idle swap never traps Critical.
-            ram_ok && (s_disk < 0.55 || e_ram >= t.orange_min.saturating_add(t.hysteresis_pad))
+            ram_ok
+                && (disk_swap_ratio < 0.55
+                    || effective_ram_bytes
+                        >= thresholds
+                            .low_ram_min
+                            .saturating_add(thresholds.hysteresis_pad))
         }
         (PressureBand::Yellow, SwapKind::ZramOnly) => {
-            let s_zram = snapshot.mem.swap.zram_used_ratio().unwrap_or(0.0);
-            e_ram >= t.yellow_min.saturating_add(t.hysteresis_pad)
-                && (s_zram < 0.50 || e_ram >= t.green_min.saturating_add(t.hysteresis_pad))
+            let zram_used_ratio = snapshot.mem.swap.zram_used_ratio().unwrap_or(0.0);
+            effective_ram_bytes
+                >= thresholds
+                    .yellow_min
+                    .saturating_add(thresholds.hysteresis_pad)
+                && (zram_used_ratio < 0.50
+                    || effective_ram_bytes
+                        >= thresholds
+                            .green_min
+                            .saturating_add(thresholds.hysteresis_pad))
         }
         (PressureBand::Red, SwapKind::ZramOnly) => {
-            let s_zram = snapshot.mem.swap.zram_used_ratio().unwrap_or(0.0);
-            e_ram >= t.orange_min.saturating_add(t.hysteresis_pad)
-                && (s_zram < 0.70 || e_ram >= t.yellow_min.saturating_add(t.hysteresis_pad))
+            let zram_used_ratio = snapshot.mem.swap.zram_used_ratio().unwrap_or(0.0);
+            effective_ram_bytes
+                >= thresholds
+                    .low_ram_min
+                    .saturating_add(thresholds.hysteresis_pad)
+                && (zram_used_ratio < 0.70
+                    || effective_ram_bytes
+                        >= thresholds
+                            .yellow_min
+                            .saturating_add(thresholds.hysteresis_pad))
         }
         (PressureBand::Critical, SwapKind::ZramOnly) => {
-            let s_zram = snapshot.mem.swap.zram_used_ratio().unwrap_or(0.0);
-            e_ram >= t.red_min.saturating_add(t.hysteresis_pad)
-                && (s_zram < 0.85 || e_ram >= t.orange_min.saturating_add(t.hysteresis_pad))
+            let zram_used_ratio = snapshot.mem.swap.zram_used_ratio().unwrap_or(0.0);
+            effective_ram_bytes >= thresholds.red_min.saturating_add(thresholds.hysteresis_pad)
+                && (zram_used_ratio < 0.85
+                    || effective_ram_bytes
+                        >= thresholds
+                            .low_ram_min
+                            .saturating_add(thresholds.hysteresis_pad))
         }
-        (PressureBand::Yellow, SwapKind::None) => e_ram >= t.green_min,
+        (PressureBand::Yellow, SwapKind::None) => effective_ram_bytes >= thresholds.green_min,
         (PressureBand::Red, SwapKind::None) => {
-            e_ram >= t.orange_min.saturating_add(t.hysteresis_pad)
+            effective_ram_bytes
+                >= thresholds
+                    .low_ram_min
+                    .saturating_add(thresholds.hysteresis_pad)
         }
         (PressureBand::Critical, SwapKind::None) => {
-            e_ram >= t.red_min.saturating_add(t.hysteresis_pad)
+            effective_ram_bytes >= thresholds.red_min.saturating_add(thresholds.hysteresis_pad)
         }
     }
 }
@@ -318,7 +473,7 @@ pub fn exit_condition_holds(
 /// Hard safety halt when host RAM and off-RAM swap are both nearly exhausted.
 pub fn is_memory_exhausted(snapshot: &SystemSnapshot) -> bool {
     let swap_kind = snapshot.mem.swap.kind();
-    let t = HeadroomThresholds::for_host(snapshot.mem.mem_total_bytes, swap_kind);
+    let thresholds = HeadroomThresholds::for_host(snapshot.mem.mem_total_bytes, swap_kind);
     let avail_plus_arc = snapshot
         .mem
         .mem_available_bytes
@@ -326,14 +481,15 @@ pub fn is_memory_exhausted(snapshot: &SystemSnapshot) -> bool {
 
     match swap_kind {
         SwapKind::DiskOnly | SwapKind::Hybrid => {
-            let s_disk = snapshot.mem.swap.disk_swap_used_ratio().unwrap_or(0.0);
-            s_disk >= 0.90 && avail_plus_arc < t.red_min
+            let disk_swap_ratio = snapshot.mem.swap.disk_swap_used_ratio().unwrap_or(0.0);
+            disk_swap_ratio >= 0.90 && avail_plus_arc < thresholds.red_min
         }
         SwapKind::ZramOnly => {
-            let s_zram = snapshot.mem.swap.zram_used_ratio().unwrap_or(0.0);
-            avail_plus_arc < t.red_min || (s_zram >= 0.95 && avail_plus_arc < t.orange_min)
+            let zram_used_ratio = snapshot.mem.swap.zram_used_ratio().unwrap_or(0.0);
+            avail_plus_arc < thresholds.red_min
+                || (zram_used_ratio >= 0.95 && avail_plus_arc < thresholds.low_ram_min)
         }
-        SwapKind::None => avail_plus_arc < t.red_min,
+        SwapKind::None => avail_plus_arc < thresholds.red_min,
     }
 }
 
@@ -368,14 +524,14 @@ mod tests {
     fn headroom_thresholds_scale_from_mem_total_and_tighten_when_swapless() {
         let vm4 = HeadroomThresholds::for_host(4 * GIB, SwapKind::DiskOnly);
         assert_eq!(vm4.red_min, 128 * MIB);
-        assert_eq!(vm4.orange_min, 256 * MIB);
+        assert_eq!(vm4.low_ram_min, 256 * MIB);
         assert_eq!(vm4.yellow_min, 512 * MIB);
         assert_eq!(vm4.green_min, 768 * MIB);
         assert_eq!(vm4.hysteresis_pad, 128 * MIB);
 
         let big = HeadroomThresholds::for_host(128 * GIB, SwapKind::DiskOnly);
         assert_eq!(big.red_min, ((128 * GIB) as f64 * 0.03).round() as u64);
-        assert_eq!(big.orange_min, ((128 * GIB) as f64 * 0.06).round() as u64);
+        assert_eq!(big.low_ram_min, ((128 * GIB) as f64 * 0.06).round() as u64);
         assert_eq!(big.yellow_min, ((128 * GIB) as f64 * 0.12).round() as u64);
         assert_eq!(big.green_min, ((128 * GIB) as f64 * 0.18).round() as u64);
         assert_eq!(
@@ -543,6 +699,153 @@ mod tests {
         );
         assert_eq!(
             ctrl.update(&calm, |_| calm.effective_ram_bytes(0.45), 66.0),
+            Some((PressureBand::Yellow, PressureBand::Green))
+        );
+    }
+
+    #[test]
+    fn prefers_build_cgroup_io_psi_and_requires_corroboration_for_global_io_psi() {
+        let disk = SwapInfo {
+            disk_total_bytes: 128 * GIB,
+            disk_used_bytes: 4 * GIB,
+            ..Default::default()
+        };
+
+        // Case 1: Poisoned global /proc/pressure/io (e.g. idle io_uring app at 82%) with clean
+        // build cgroup io.pressure (0%) -> must stay Green even with mild memory reclaim.
+        let mut poisoned_with_build_cg = make_snap(128 * GIB, 96 * GIB, disk);
+        poisoned_with_build_cg.psi_io.full_avg10 = 82.8;
+        poisoned_with_build_cg.psi_memory.some_avg10 = 3.0;
+        poisoned_with_build_cg.build_io_psi = Some(PsiMetric {
+            some_avg10: 0.2,
+            full_avg10: 0.0,
+            ..Default::default()
+        });
+        assert_eq!(
+            raw_escalation_band(
+                &poisoned_with_build_cg,
+                poisoned_with_build_cg.effective_ram_bytes(0.70),
+                true,
+            ),
+            PressureBand::Green
+        );
+
+        // Case 2: Genuine build cgroup I/O stall escalates Yellow -> Red and exits cleanly.
+        let mut build_io_yellow = make_snap(128 * GIB, 96 * GIB, disk);
+        build_io_yellow.build_io_psi = Some(PsiMetric {
+            full_avg10: 45.0,
+            ..Default::default()
+        });
+        assert_eq!(
+            raw_escalation_band(
+                &build_io_yellow,
+                build_io_yellow.effective_ram_bytes(0.70),
+                true,
+            ),
+            PressureBand::Yellow
+        );
+        let mut build_io_red = build_io_yellow.clone();
+        build_io_red.build_io_psi = Some(PsiMetric {
+            full_avg10: 70.0,
+            ..Default::default()
+        });
+        assert_eq!(
+            raw_escalation_band(&build_io_red, build_io_red.effective_ram_bytes(0.70), true),
+            PressureBand::Red
+        );
+
+        // Case 3: No build_io_psi available, global psi_io poisoned at 82%, calm memory -> Green!
+        let mut poisoned_global_only = make_snap(128 * GIB, 96 * GIB, disk);
+        poisoned_global_only.psi_io.full_avg10 = 82.8;
+        assert_eq!(
+            raw_escalation_band(
+                &poisoned_global_only,
+                poisoned_global_only.effective_ram_bytes(0.70),
+                true,
+            ),
+            PressureBand::Green
+        );
+
+        // Case 4: No build_io_psi, global psi_io 70% corroborated by psi_memory.some_avg10 >= 2.0 -> Red!
+        let mut corroborated_mem = poisoned_global_only.clone();
+        corroborated_mem.psi_io.full_avg10 = 70.0;
+        corroborated_mem.psi_memory.some_avg10 = 2.5;
+        assert_eq!(
+            raw_escalation_band(
+                &corroborated_mem,
+                corroborated_mem.effective_ram_bytes(0.70),
+                true,
+            ),
+            PressureBand::Red
+        );
+
+        // Case 5: No build_io_psi, global psi_io 50% corroborated by active disk swapout >= 1 MiB/s -> Yellow!
+        let mut ctrl = PressureController::new(true);
+        let mut s0 = make_snap(128 * GIB, 96 * GIB, disk);
+        s0.psi_io.full_avg10 = 50.0;
+        assert_eq!(
+            ctrl.update(&s0, |_| s0.effective_ram_bytes(0.70), 0.0),
+            None
+        );
+        assert_eq!(ctrl.band(), PressureBand::Green);
+
+        let mut s1 = s0.clone();
+        s1.mem.swap.disk_used_bytes += 4 * MIB; // 4 MiB/s swapout rate
+        assert_eq!(
+            ctrl.update(&s1, |_| s1.effective_ram_bytes(0.70), 1.0),
+            Some((PressureBand::Green, PressureBand::Yellow))
+        );
+
+        // Once swapout stops (global psi_io still 50% from unrelated app), Yellow exits cleanly!
+        let s2 = s1.clone();
+        assert_eq!(
+            ctrl.update(&s2, |_| s2.effective_ram_bytes(0.70), 2.0),
+            None
+        );
+        assert_eq!(
+            ctrl.update(&s2, |_| s2.effective_ram_bytes(0.70), 17.0),
+            Some((PressureBand::Yellow, PressureBand::Green))
+        );
+    }
+
+    #[test]
+    fn zfs_yellow_exits_cleanly_using_target_band_arc_alpha() {
+        use crate::types::ZfsArc;
+
+        let mut ctrl = PressureController::new(true);
+        let disk = SwapInfo {
+            disk_total_bytes: 128 * GIB,
+            disk_used_bytes: 0,
+            ..Default::default()
+        };
+        let mut snap = make_snap(128 * GIB, 4 * GIB, disk);
+        snap.zfs_arc = Some(ZfsArc {
+            size_bytes: 29 * GIB,
+            c_min_bytes: 4 * GIB,
+            c_max_bytes: 120 * GIB,
+            dnode_size_bytes: 4 * GIB,
+        });
+        // Reclaimable ARC = 25 GiB, reserve = 6.4 GiB:
+        //   Green (0.70): 4 + 17.5 - 6.4 = 15.1 GiB (well above low_ram_min + pad = 10.24 GiB)
+        //   Yellow (0.45): 4 + 11.25 - 6.4 = 8.85 GiB (below 10.24 GiB — previously trapped!)
+        let ram_for_band = |band: PressureBand| match band {
+            PressureBand::Green => snap.effective_ram_bytes(0.70),
+            PressureBand::Yellow | PressureBand::Red | PressureBand::Critical => {
+                snap.effective_ram_bytes(0.45)
+            }
+        };
+
+        let mut blip = snap.clone();
+        blip.psi_memory.some_avg10 = 12.0;
+        assert_eq!(
+            ctrl.update(&blip, ram_for_band, 0.0),
+            Some((PressureBand::Green, PressureBand::Yellow))
+        );
+
+        // PSI returns to 0.0 with identical RAM/ARC -> must exit Yellow -> Green after 15s dwell!
+        assert_eq!(ctrl.update(&snap, ram_for_band, 1.0), None);
+        assert_eq!(
+            ctrl.update(&snap, ram_for_band, 16.0),
             Some((PressureBand::Yellow, PressureBand::Green))
         );
     }

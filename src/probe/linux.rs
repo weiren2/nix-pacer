@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -13,17 +13,18 @@ use tokio::process::Command;
 use crate::probe::{
     CpuBusyWindow, ProbeDiagnostics, SystemdDaemonUnitInfo, collect_cgroup_tree_pids_depth,
     evaluate_cgroup_delegation, find_drv_cgroup_dir, find_effective_cpuset_threads,
-    has_core_cgroup_controllers, host_thread_count, is_dedicated_nix_slice,
+    has_core_cgroup_controllers, host_thread_count, is_cached_cgroup_live, is_dedicated_nix_slice,
     is_dedicated_nix_slice_name, journal_line_matches_drv_oom, parse_arcstats,
     parse_cgroup_memory_events, parse_cgroup_memory_stat, parse_cgroup_u64, parse_controller_list,
     parse_loadavg, parse_meminfo, parse_nixbld_uids, parse_proc_self_cgroup_v2_path,
     parse_proc_stat_cpu_ticks, parse_proc_stat_host_cpu, parse_proc_status,
     parse_proc_swaps_with_zram, parse_psi, parse_systemctl_show, parse_zram_mm_stat_mem_used_total,
-    parse_zswap_enabled, read_cgroup_dir_stats, systemd_slice_cgroup_rel_path,
+    parse_zswap_enabled, read_build_cgroup_io_psi, read_cgroup_dir_stats,
+    systemd_slice_cgroup_rel_path,
 };
 use crate::types::{
     AttributionSource, CgroupSample, CgroupStats, CgroupTarget, DaemonConfig, HostCapabilities,
-    SwapInfo, SystemProbe, SystemSnapshot,
+    SwapInfo, SystemProbe, SystemSnapshot, unix_now_secs,
 };
 
 const CGROUP_FS_ROOT: &str = "/sys/fs/cgroup";
@@ -84,6 +85,15 @@ impl LinuxProbe {
             .map(|raw| parse_nixbld_uids(&raw))
             .unwrap_or_default();
 
+        // Seed the rolling CPU busy window immediately so tick-0 polls after startup/eval
+        // already have a baseline `/proc/stat` anchor.
+        let mut cpu_busy_window = CpuBusyWindow::new();
+        if let Ok(raw) = fs::read_to_string(PROC_STAT)
+            && let Some(ticks) = parse_proc_stat_host_cpu(&raw)
+        {
+            let _ = cpu_busy_window.push_and_compute(0.0, ticks);
+        }
+
         // SAFETY: `sysconf(_SC_CLK_TCK)` is thread-safe and takes no pointers.
         let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         let clk_tck = if ticks > 0 { ticks as f64 } else { 100.0 };
@@ -94,7 +104,7 @@ impl LinuxProbe {
                 slice_cgroup_root,
                 effective_threads,
                 drv_cgroup_cache: HashMap::new(),
-                cpu_busy_window: CpuBusyWindow::new(),
+                cpu_busy_window,
                 origin: now,
                 // Leave `last_fs_refresh = None` so cold-start socket-activated daemons pick up
                 // cgroup activation immediately on the first poll with zero 5s blind window.
@@ -292,13 +302,11 @@ impl LinuxProbe {
             .map(|(l1, _, _)| l1)
             .unwrap_or(0.0);
 
-        let timestamp_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let timestamp_unix = unix_now_secs();
 
         let zram_factor = mem.swap.zram_ram_factor();
         let scope_root = slice_root.as_deref().or(daemon_root.as_deref());
+        let build_io_psi = read_build_cgroup_io_psi(slice_root.as_deref(), daemon_root.as_deref());
         let nix_build_slice_ram_commit_bytes =
             scope_root.and_then(|dir| read_cgroup_ram_commit(dir, zram_factor));
         let nix_build_slice_oom_kills = scope_root.and_then(read_cgroup_oom_kills);
@@ -308,6 +316,7 @@ impl LinuxProbe {
             mem,
             psi_memory,
             psi_io,
+            build_io_psi,
             psi_cpu,
             host_cpu_busy_ratio,
             zfs_arc,
@@ -332,13 +341,15 @@ impl LinuxProbe {
 
             if let Some(cg_dir) = cached {
                 match read_cgroup_dir_stats(&cg_dir)? {
-                    Some(stats) => {
+                    Some(stats) if is_cached_cgroup_live(&cg_dir, &stats) => {
                         return Ok(Some(CgroupSample {
                             stats,
                             source: AttributionSource::CgroupV2,
                         }));
                     }
-                    None => {
+                    _ => {
+                        // Cached cgroup was torn down or emptied (e.g. finished attempt or
+                        // leftover dir before retry under another build UID); evict and re-scan.
                         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                         guard.drv_cgroup_cache.remove(&target.drv_hash);
                     }
@@ -520,6 +531,13 @@ impl SystemProbe for LinuxProbe {
 
     fn cgroup_attribution_available(&self) -> bool {
         self.cgroup_available.load(Ordering::Relaxed)
+    }
+
+    fn evict_drv_cgroup(&self, drv_hash: &str) {
+        if !drv_hash.is_empty() {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drv_cgroup_cache.remove(drv_hash);
+        }
     }
 }
 
@@ -863,4 +881,39 @@ fn read_controllers(path: &Path) -> Vec<String> {
     fs::read_to_string(path)
         .map(|raw| parse_controller_list(&raw))
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evict_drv_cgroup_removes_only_matching_hash() {
+        let probe = LinuxProbe::new();
+        {
+            let mut guard = probe.state.lock().unwrap();
+            guard.drv_cgroup_cache.insert(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                PathBuf::from("/sys/fs/cgroup/nix-build@aaa"),
+            );
+            guard.drv_cgroup_cache.insert(
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+                PathBuf::from("/sys/fs/cgroup/nix-build@bbb"),
+            );
+        }
+
+        probe.evict_drv_cgroup("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+
+        let guard = probe.state.lock().unwrap();
+        assert!(
+            !guard
+                .drv_cgroup_cache
+                .contains_key("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert!(
+            guard
+                .drv_cgroup_cache
+                .contains_key("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+    }
 }

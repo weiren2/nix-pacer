@@ -7,6 +7,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -1048,27 +1049,131 @@ pub fn journal_line_matches_drv_oom(line: &str, drv_hash: &str) -> bool {
         || lower.contains("killed process")
 }
 
+/// Reads and parses `io.pressure` from a cgroup v2 directory if present and readable.
+pub fn read_cgroup_io_psi(dir: &Path) -> Option<PsiMetric> {
+    let raw = fs::read_to_string(dir.join("io.pressure")).ok()?;
+    parse_psi(&raw).ok()
+}
+
+/// Reads build-scoped cgroup `io.pressure`, preferring the dedicated Nix build slice
+/// (`nix-build.slice/io.pressure`) and falling back to `nix-daemon.service/io.pressure`.
+pub fn read_build_cgroup_io_psi(
+    slice_root: Option<&Path>,
+    daemon_root: Option<&Path>,
+) -> Option<PsiMetric> {
+    if let Some(slice_dir) = slice_root
+        && let Some(metric) = read_cgroup_io_psi(slice_dir)
+    {
+        return Some(metric);
+    }
+    daemon_root.and_then(read_cgroup_io_psi)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CgroupPopulation {
+    Populated,
+    Unpopulated,
+    Unknown,
+}
+
+/// Parses `populated <0|1>` from cgroup v2 `cgroup.events`.
+pub fn parse_cgroup_events_populated(raw: &str) -> Option<bool> {
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some("populated"), Some(val)) = (parts.next(), parts.next()) {
+            return match val {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// Inspects `cgroup.events` (`populated`) and falls back to `pids.current` to distinguish
+/// live build cgroups from leftover empty `nix-build@*` directories in sysfs.
+pub fn cgroup_dir_population(cg_dir: &Path) -> CgroupPopulation {
+    if let Ok(raw) = fs::read_to_string(cg_dir.join("cgroup.events"))
+        && let Some(populated) = parse_cgroup_events_populated(&raw)
+    {
+        return if populated {
+            CgroupPopulation::Populated
+        } else {
+            CgroupPopulation::Unpopulated
+        };
+    }
+    if let Ok(raw) = fs::read_to_string(cg_dir.join("pids.current"))
+        && let Some(pids) = parse_cgroup_u64(&raw)
+    {
+        return if pids > 0 {
+            CgroupPopulation::Populated
+        } else {
+            CgroupPopulation::Unpopulated
+        };
+    }
+    CgroupPopulation::Unknown
+}
+
+/// Returns `true` when a previously cached build cgroup directory still holds active build
+/// processes rather than a stale empty leftover directory.
+pub fn is_cached_cgroup_live(cg_dir: &Path, stats: &CgroupStats) -> bool {
+    match cgroup_dir_population(cg_dir) {
+        CgroupPopulation::Populated => true,
+        CgroupPopulation::Unpopulated => false,
+        CgroupPopulation::Unknown => stats.pids_current > 0 || stats.live_commit_bytes() > 0,
+    }
+}
+
 /// Scans `<daemon_cg>` (depth 1-2) and `<daemon_cg>/..` (depth 1) using `read_dir()` for
 /// `nix-build@<drv_hash>-*` directories. Never uses `inotify` (unsupported on `kernfs`).
+///
+/// Prefers populated directories (`cgroup.events` `populated 1` or `pids.current > 0`) broken
+/// by newest modification time, and ignores explicitly unpopulated leftover directories so
+/// stale cgroups from interrupted runs never poison live telemetry or retries.
 pub fn find_drv_cgroup_dir(daemon_cg: &Path, drv_hash: &str) -> Option<PathBuf> {
     if drv_hash.is_empty() {
         return None;
     }
     let prefix = format!("nix-build@{drv_hash}-");
-    if let Some(found) = scan_dir_for_prefix(daemon_cg, &prefix, 2) {
-        return Some(found);
-    }
+    let mut matches = Vec::new();
+    collect_dirs_for_prefix(daemon_cg, &prefix, 2, &mut matches);
     if let Some(parent) = daemon_cg.parent()
         && parent.file_name().and_then(|n| n.to_str()) != Some("system.slice")
-        && let Some(found) = scan_dir_for_prefix(parent, &prefix, 1)
     {
-        return Some(found);
+        collect_dirs_for_prefix(parent, &prefix, 1, &mut matches);
     }
-    None
+
+    let mut populated_candidates: Vec<(Option<SystemTime>, PathBuf)> = Vec::new();
+    let mut unknown_candidates: Vec<(Option<SystemTime>, PathBuf)> = Vec::new();
+
+    for path in matches {
+        let mtime = fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        match cgroup_dir_population(&path) {
+            CgroupPopulation::Populated => populated_candidates.push((mtime, path)),
+            CgroupPopulation::Unknown => unknown_candidates.push((mtime, path)),
+            CgroupPopulation::Unpopulated => {}
+        }
+    }
+
+    let pick_newest = |candidates: Vec<(Option<SystemTime>, PathBuf)>| {
+        candidates
+            .into_iter()
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+            .map(|(_, path)| path)
+    };
+
+    if !populated_candidates.is_empty() {
+        pick_newest(populated_candidates)
+    } else {
+        pick_newest(unknown_candidates)
+    }
 }
 
-fn scan_dir_for_prefix(dir: &Path, prefix: &str, depth: usize) -> Option<PathBuf> {
-    let entries = fs::read_dir(dir).ok()?;
+fn collect_dirs_for_prefix(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     let mut subdirs = Vec::new();
 
     for entry in entries.flatten() {
@@ -1080,22 +1185,17 @@ fn scan_dir_for_prefix(dir: &Path, prefix: &str, depth: usize) -> Option<PathBuf
             continue;
         }
         if name.starts_with(prefix) {
-            return Some(path);
-        }
-        if depth > 1 {
+            out.push(path);
+        } else if depth > 1 {
             subdirs.push(path);
         }
     }
 
     if depth > 1 {
         for sub in subdirs {
-            if let Some(found) = scan_dir_for_prefix(&sub, prefix, depth - 1) {
-                return Some(found);
-            }
+            collect_dirs_for_prefix(&sub, prefix, depth - 1, out);
         }
     }
-
-    None
 }
 
 /// Returns `true` for errors produced when Nix calls `destroyCgroup()` mid-read (`ENOENT`/`ENODEV`).
@@ -1827,6 +1927,64 @@ Threads:\t4
         assert_eq!(stats.oom_kill_count, 1);
 
         assert_eq!(read_cgroup_dir_stats(&daemon.join("gone")).unwrap(), None);
+    }
+
+    #[test]
+    fn find_drv_cgroup_dir_ignores_unpopulated_leftovers_and_prefers_populated_newest() {
+        let dir = TempDir::new().unwrap();
+        let daemon = dir.path().join("nix-build.slice/nix-daemon.service");
+        let hash = "11111111111111111111111111111111";
+
+        let stale = daemon.join(format!("nix-build@{hash}-30001"));
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        fs::write(stale.join("pids.current"), "0\n").unwrap();
+
+        // Only a leftover empty cgroup exists -> must return None to avoid stale telemetry.
+        assert_eq!(cgroup_dir_population(&stale), CgroupPopulation::Unpopulated);
+        assert_eq!(find_drv_cgroup_dir(&daemon, hash), None);
+
+        // New populated cgroup under a different build UID -> selected over the stale one.
+        let active = daemon.join(format!("nix-build@{hash}-30002"));
+        fs::create_dir_all(&active).unwrap();
+        fs::write(active.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        fs::write(active.join("pids.current"), "4\n").unwrap();
+
+        assert_eq!(cgroup_dir_population(&active), CgroupPopulation::Populated);
+        assert_eq!(find_drv_cgroup_dir(&daemon, hash), Some(active.clone()));
+        assert!(!is_cached_cgroup_live(&stale, &CgroupStats::default()));
+        assert!(is_cached_cgroup_live(&active, &CgroupStats::default()));
+
+        // A stale cgroup whose only indicator is `pids.current = 0` is also ignored.
+        let pids_only_hash = "22222222222222222222222222222222";
+        let empty_pids = daemon.join(format!("nix-build@{pids_only_hash}-30003"));
+        fs::create_dir_all(&empty_pids).unwrap();
+        fs::write(empty_pids.join("pids.current"), "0\n").unwrap();
+        assert_eq!(find_drv_cgroup_dir(&daemon, pids_only_hash), None);
+    }
+
+    #[test]
+    fn reads_build_cgroup_io_psi_preferring_slice_with_daemon_fallback() {
+        let dir = TempDir::new().unwrap();
+        let slice = dir.path().join("nix-build.slice");
+        let daemon = slice.join("nix-daemon.service");
+        fs::create_dir_all(&daemon).unwrap();
+
+        let daemon_io = "some avg10=5.00 avg60=2.00 avg300=1.00 total=100\nfull avg10=1.50 avg60=0.50 avg300=0.10 total=20\n";
+        fs::write(daemon.join("io.pressure"), daemon_io).unwrap();
+
+        // Without slice io.pressure, falls back to nix-daemon.service/io.pressure.
+        let from_daemon = read_build_cgroup_io_psi(Some(&slice), Some(&daemon)).unwrap();
+        assert!((from_daemon.full_avg10 - 1.50).abs() < 1e-9);
+
+        // When slice io.pressure is present, prefers nix-build.slice/io.pressure.
+        let slice_io = "some avg10=12.00 avg60=4.00 avg300=2.00 total=500\nfull avg10=8.25 avg60=3.00 avg300=1.00 total=80\n";
+        fs::write(slice.join("io.pressure"), slice_io).unwrap();
+        let from_slice = read_build_cgroup_io_psi(Some(&slice), Some(&daemon)).unwrap();
+        assert!((from_slice.full_avg10 - 8.25).abs() < 1e-9);
+
+        // Neither directory present -> None.
+        assert_eq!(read_build_cgroup_io_psi(None, None), None);
     }
 
     #[tokio::test]

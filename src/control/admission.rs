@@ -8,10 +8,22 @@ use crate::control::sizer::{
 use crate::profiler::aggregator::predict_admit_mem_bytes;
 use crate::types::{
     ActiveBuild, AdmissionDecision, CgroupStats, ColdPrior, DeferReason, DrvPath, GIB,
-    HostCapabilities, PkgProfile, PressureBand, ScheduleMode, SwapKind, SystemSnapshot,
+    HostCapabilities, MIB, PkgProfile, PressureBand, ScheduleMode, SwapKind, SystemSnapshot,
 };
 
 pub const MAX_CONCURRENT_FETCHES: u16 = 4;
+pub const ARC_PACE_MIN_COMMIT_BYTES: u64 = GIB;
+pub const TAIL_PHASE_MIN_FORECAST_BYTES: u64 = 512 * MIB;
+
+/// Phases strictly after compilation, linking, testing, and installation where outputs are only
+/// patched, stripped, or archived. Explicitly excludes `installPhase`, which can run heavy
+/// parallel compilation or documentation generation.
+pub fn is_safe_tail_phase(phase: Option<&str>) -> bool {
+    matches!(
+        phase,
+        Some("fixupPhase" | "distPhase" | "stripPhase" | "pythonOutputDistPhase")
+    )
+}
 
 /// Computes canonical physical-RAM commit for an active build's cgroup sample across all swap
 /// topologies (`anon_commit + zswap + swap_current * zram_ram_factor`).
@@ -25,8 +37,9 @@ pub struct AdmissionConfig {
     pub arc_alpha_yellow: f64,
     pub arc_pace_sec: f64,
     pub arc_pace_min_reclaim_bytes: u64,
+    pub arc_pace_min_commit_bytes: u64,
     pub yellow_pace_sec: f64,
-    pub unmat_warmup_sec: f64,
+    pub memory_warmup_sec: f64,
     pub dwell_yellow_to_green_sec: f64,
     pub dwell_red_to_yellow_sec: f64,
     pub dwell_critical_to_red_sec: f64,
@@ -41,11 +54,12 @@ impl Default for AdmissionConfig {
     fn default() -> Self {
         Self {
             arc_alpha_green: 0.70,
-            arc_alpha_yellow: 0.45,
+            arc_alpha_yellow: 0.55,
             arc_pace_sec: 9.0,
             arc_pace_min_reclaim_bytes: 4 * GIB,
+            arc_pace_min_commit_bytes: ARC_PACE_MIN_COMMIT_BYTES,
             yellow_pace_sec: 10.0,
-            unmat_warmup_sec: 5.0,
+            memory_warmup_sec: 5.0,
             dwell_yellow_to_green_sec: 15.0,
             dwell_red_to_yellow_sec: 20.0,
             dwell_critical_to_red_sec: 30.0,
@@ -81,7 +95,7 @@ pub struct AdmissionCandidate<'a> {
     pub retry_cores_cap: Option<u16>,
     /// Memory multiplier from `RetryConstraint` (`1.0` normally; `1.25..=2.0` after OOM retries).
     pub retry_mem_multiplier: f64,
-    pub cp_sec: f64,
+    pub critical_path_sec: f64,
     /// Total launch-eligible ready compute derivations (used for Strict Solo Bottleneck detection).
     pub ready_compute_count: usize,
     /// Subsequent ready compute peers for water-filling lookahead `Q_k`.
@@ -101,7 +115,7 @@ impl<'a> AdmissionCandidate<'a> {
             rule_max_cores: self.rule_max_cores,
             retry_cores_cap: self.retry_cores_cap,
             retry_mem_multiplier: self.retry_mem_multiplier,
-            cp_sec: self.cp_sec,
+            critical_path_sec: self.critical_path_sec,
         }
     }
 }
@@ -120,7 +134,7 @@ pub struct AdmissionController {
     last_launch_at: Option<f64>,
     last_arc_launch_at: Option<f64>,
     solo_psi_grace_since: Option<f64>,
-    solo_starvation_since: Option<f64>,
+    solo_starvation_since: Option<(DrvPath, f64)>,
 }
 
 impl AdmissionController {
@@ -269,9 +283,37 @@ impl AdmissionController {
         }
     }
 
+    /// Scales `arc_pace_min_reclaim_bytes` with host RAM: `min(configured_cap, 0.10 * host_ram)`
+    /// (default cap 4 GiB) so smaller ZFS hosts pace reclaim proportionally.
+    pub fn scaled_arc_pace_min_reclaim_bytes(&self, host_mem_total_bytes: u64) -> u64 {
+        let cap = self.config.arc_pace_min_reclaim_bytes;
+        if host_mem_total_bytes == 0 {
+            return cap;
+        }
+        cap.min(host_mem_total_bytes / 10)
+    }
+
+    fn needs_arc_ramp_pacing(
+        &self,
+        mode: ScheduleMode,
+        estimated_commit_bytes: u64,
+        direct_remaining_bytes: u64,
+        arc_reclaimable_bytes: u64,
+        host_mem_total_bytes: u64,
+    ) -> bool {
+        if mode == ScheduleMode::Fetch
+            || estimated_commit_bytes < self.config.arc_pace_min_commit_bytes
+        {
+            return false;
+        }
+        let min_reclaim = self.scaled_arc_pace_min_reclaim_bytes(host_mem_total_bytes);
+        estimated_commit_bytes > direct_remaining_bytes && arc_reclaimable_bytes > min_reclaim
+    }
+
     /// Computes live admission headroom using unified in-RAM conservation (`ram_commit_bytes`
     /// computed via `CgroupStats::ram_commit_bytes_with_swap_factor(snapshot.zram_ram_factor())`
-    /// and `snapshot.mem.reserve_bytes()`), forcing `ram_used = 0` during the first 5s warmup.
+    /// and `snapshot.mem.reserve_bytes()`), forcing `ram_used = 0` during the initial warmup
+    /// window and releasing unmaterialized peak reserve once a job reaches a safe tail phase.
     pub fn compute_headroom(
         &self,
         snapshot: &SystemSnapshot,
@@ -285,11 +327,11 @@ impl AdmissionController {
         let arc_reclaimable_bytes = snapshot.reclaimable_arc_bytes();
         let solo_swap_headroom_bytes = snapshot.mem.swap.solo_swap_headroom_bytes();
 
-        let warmup = self.config.unmat_warmup_sec;
+        let warmup = self.config.memory_warmup_sec;
         let any_per_job_ram = active
             .iter()
             .any(|j| j.elapsed_sec >= warmup && j.ram_commit_bytes > 0);
-        let slice_fallback = if !any_per_job_ram {
+        let slice_fallback = if !self.caps.cgroup_attribution_available && !any_per_job_ram {
             snapshot.nix_build_slice_ram_commit_bytes.filter(|&v| v > 0)
         } else {
             None
@@ -316,8 +358,14 @@ impl AdmissionController {
             } else {
                 job.ram_commit_bytes
             };
-            unmaterialized_bytes = unmaterialized_bytes
-                .saturating_add(job.predicted_peak_bytes.saturating_sub(ram_used));
+            let remaining_forecast = if is_safe_tail_phase(job.current_phase.as_deref()) {
+                job.predicted_peak_bytes
+                    .min(ram_used.max(TAIL_PHASE_MIN_FORECAST_BYTES))
+            } else {
+                job.predicted_peak_bytes
+            };
+            unmaterialized_bytes =
+                unmaterialized_bytes.saturating_add(remaining_forecast.saturating_sub(ram_used));
         }
 
         let admit_budget_bytes = effective_ram_bytes.saturating_sub(unmaterialized_bytes);
@@ -376,11 +424,15 @@ impl AdmissionController {
     }
 
     /// Records a launched build for Yellow pacing and Green ARC-ramp pacing.
-    pub fn record_launch(&mut self, now_sec: f64, uses_arc_reclaim: bool) {
-        self.last_launch_at = Some(now_sec);
+    /// `Fetch` fast-lane launches do not arm Yellow compute pacing or reset solo timers.
+    pub fn record_launch(&mut self, mode: ScheduleMode, now_sec: f64, uses_arc_reclaim: bool) {
         if uses_arc_reclaim {
             self.last_arc_launch_at = Some(now_sec);
         }
+        if mode == ScheduleMode::Fetch {
+            return;
+        }
+        self.last_launch_at = Some(now_sec);
         self.solo_psi_grace_since = None;
         self.solo_starvation_since = None;
     }
@@ -421,7 +473,7 @@ impl AdmissionController {
 
         let headroom = self.compute_headroom(snapshot, active);
         if cand.mode == ScheduleMode::Fetch {
-            return self.evaluate_fetch(cand, snapshot, headroom, now_sec);
+            return self.evaluate_fetch(cand, snapshot, headroom);
         }
 
         let host_threads = if snapshot.host_threads > 0 {
@@ -486,20 +538,21 @@ impl AdmissionController {
             self.core_budget(host_threads)
         };
         let cores_avail = pool_budget.saturating_sub(cores_used);
-        let c_floor = alloc.floor_cores;
-        let c_target = alloc.target_cores.min(cores_avail);
-        if c_target < c_floor {
+        let min_cores = alloc.floor_cores;
+        let target_cores = alloc.target_cores.min(cores_avail);
+        if target_cores < min_cores {
             return AdmissionDecision::Defer(DeferReason::CoreBudgetFull);
         }
 
         match self.try_admit_in_ram(
             cand,
             &sizer_cand,
-            c_floor,
-            c_target,
+            min_cores,
+            target_cores,
             pool_budget,
             cores_avail,
             headroom,
+            host_mem_total,
             active,
             active_compute > 0,
             now_sec,
@@ -517,7 +570,7 @@ impl AdmissionController {
             return AdmissionDecision::Defer(DeferReason::MemHeadroomInsufficient);
         }
 
-        let (_, c_solo_ceiling) = resolve_core_bounds(
+        let (_, solo_max_cores) = resolve_core_bounds(
             &sizer_cand,
             self.solo_core_budget(host_threads),
             host_threads,
@@ -527,11 +580,12 @@ impl AdmissionController {
             cand,
             &sizer_cand,
             snapshot,
-            c_floor,
-            c_target,
-            c_solo_ceiling,
+            min_cores,
+            target_cores,
+            solo_max_cores,
             pool_budget,
             headroom,
+            host_mem_total,
             now_sec,
         )
     }
@@ -541,30 +595,18 @@ impl AdmissionController {
         cand: &AdmissionCandidate<'_>,
         snapshot: &SystemSnapshot,
         headroom: HeadroomSnapshot,
-        now_sec: f64,
     ) -> AdmissionDecision {
-        let pred = predict_admit_mem_bytes(cand.profile, cand.cold_prior, 1);
-        if pred > headroom.admit_budget_bytes && snapshot.mem.mem_total_bytes > 0 {
+        let predicted_bytes = predict_admit_mem_bytes(cand.profile, cand.cold_prior, 1);
+        if predicted_bytes > headroom.admit_budget_bytes && snapshot.mem.mem_total_bytes > 0 {
             return AdmissionDecision::Defer(DeferReason::MemHeadroomInsufficient);
         }
-        let direct_remaining = headroom
-            .direct_ram_bytes
-            .saturating_sub(headroom.unmaterialized_bytes);
-        let uses_arc_reclaim = pred > direct_remaining
-            && headroom.arc_reclaimable_bytes > self.config.arc_pace_min_reclaim_bytes;
-        if uses_arc_reclaim
-            && self
-                .last_arc_launch_at
-                .is_some_and(|t| now_sec - t < self.config.arc_pace_sec)
-        {
-            return AdmissionDecision::Defer(DeferReason::ArcRampPacing);
-        }
 
+        // Exempt lightweight Fetch jobs from ZFS ARC ramp pacing so warm ARC never stalls fetches.
         AdmissionDecision::Admit {
             cores: 1,
-            estimated_commit_bytes: pred,
+            estimated_commit_bytes: predicted_bytes,
             effective_core_footprint: 0,
-            uses_arc_reclaim,
+            uses_arc_reclaim: false,
             solo_with_swap: false,
             forced_progress: false,
             reason: "fetch_fast_lane",
@@ -638,18 +680,19 @@ impl AdmissionController {
         &self,
         cand: &AdmissionCandidate<'_>,
         sizer_cand: &SizerCandidate<'_>,
-        c_floor: u16,
-        c_target: u16,
+        min_cores: u16,
+        target_cores: u16,
         pool_budget: u16,
         cores_avail: u16,
         headroom: HeadroomSnapshot,
+        host_mem_total_bytes: u64,
         active: &[ActiveBuild],
         has_active_compute: bool,
         now_sec: f64,
     ) -> Result<AdmissionDecision, DeferReason> {
         // In Yellow, never co-schedule two dynamically heavy builds on this host.
         if self.band() == PressureBand::Yellow && active.iter().any(|j| j.is_mem_heavy) {
-            let floor_pred = effective_admit_mem_bytes(sizer_cand, c_floor);
+            let floor_pred = effective_admit_mem_bytes(sizer_cand, min_cores);
             if self.caps.is_mem_heavy(floor_pred, cand.profile) {
                 return Err(DeferReason::HeavyCoScheduleBlocked);
             }
@@ -658,8 +701,8 @@ impl AdmissionController {
         let (cores, estimated_commit, effective_core_footprint) = self.fit_candidate_in_budget(
             cand,
             sizer_cand,
-            c_floor,
-            c_target,
+            min_cores,
+            target_cores,
             pool_budget,
             cores_avail,
             headroom.admit_budget_bytes,
@@ -673,11 +716,16 @@ impl AdmissionController {
             return Err(DeferReason::HeavyCoScheduleBlocked);
         }
 
-        let direct_remaining = headroom
+        let direct_remaining_bytes = headroom
             .direct_ram_bytes
             .saturating_sub(headroom.unmaterialized_bytes);
-        let uses_arc_reclaim = estimated_commit > direct_remaining
-            && headroom.arc_reclaimable_bytes > self.config.arc_pace_min_reclaim_bytes;
+        let uses_arc_reclaim = self.needs_arc_ramp_pacing(
+            cand.mode,
+            estimated_commit,
+            direct_remaining_bytes,
+            headroom.arc_reclaimable_bytes,
+            host_mem_total_bytes,
+        );
 
         // Pace ARC-backed launches even in `Green` so cold-ARC starts never stampede reclaim.
         if uses_arc_reclaim
@@ -705,23 +753,29 @@ impl AdmissionController {
         cand: &AdmissionCandidate<'_>,
         sizer_cand: &SizerCandidate<'_>,
         snapshot: &SystemSnapshot,
-        c_floor: u16,
-        c_target: u16,
-        c_ceiling: u16,
+        min_cores: u16,
+        target_cores: u16,
+        max_cores: u16,
         pool_budget: u16,
         headroom: HeadroomSnapshot,
+        host_mem_total_bytes: u64,
         now_sec: f64,
     ) -> AdmissionDecision {
+        let direct_remaining_bytes = headroom
+            .direct_ram_bytes
+            .saturating_sub(headroom.unmaterialized_bytes);
+
         // Step 2: solo spill into disk swap headroom ONLY (0 on ZramOnly and swapless hosts).
+        // Uses `admit_budget_bytes` so any active Fetch unmaterialized reserve stays conserved.
         if headroom.solo_swap_headroom_bytes > 0 {
-            let c_solo_max = (c_target / 2).max(2).min(c_ceiling).max(1);
-            let c_solo_floor = c_floor.min(c_solo_max);
+            let max_solo_cores = (target_cores / 2).max(2).min(max_cores).max(1);
+            let solo_min_cores = min_cores.min(max_solo_cores);
             let ram_plus_swap = headroom
-                .effective_ram_bytes
+                .admit_budget_bytes
                 .saturating_add(headroom.solo_swap_headroom_bytes);
 
-            if let Some(c_solo) =
-                max_ram_fitting_cores(sizer_cand, c_solo_floor, c_solo_max, ram_plus_swap)
+            if let Some(solo_cores) =
+                max_ram_fitting_cores(sizer_cand, solo_min_cores, max_solo_cores, ram_plus_swap)
             {
                 self.solo_starvation_since = None;
                 if matches!(self.band(), PressureBand::Red | PressureBand::Critical) {
@@ -739,13 +793,19 @@ impl AdmissionController {
                     self.solo_psi_grace_since = None;
                 }
 
-                let pred_solo = effective_admit_mem_bytes(sizer_cand, c_solo);
-                let effective_core_footprint = compute_core_footprint(cand, c_solo, pool_budget);
-                let uses_arc_reclaim = pred_solo > headroom.direct_ram_bytes
-                    && headroom.arc_reclaimable_bytes > self.config.arc_pace_min_reclaim_bytes;
+                let solo_predicted_bytes = effective_admit_mem_bytes(sizer_cand, solo_cores);
+                let effective_core_footprint =
+                    compute_core_footprint(cand, solo_cores, pool_budget);
+                let uses_arc_reclaim = self.needs_arc_ramp_pacing(
+                    cand.mode,
+                    solo_predicted_bytes,
+                    direct_remaining_bytes,
+                    headroom.arc_reclaimable_bytes,
+                    host_mem_total_bytes,
+                );
                 return AdmissionDecision::Admit {
-                    cores: c_solo,
-                    estimated_commit_bytes: pred_solo,
+                    cores: solo_cores,
+                    estimated_commit_bytes: solo_predicted_bytes,
                     effective_core_footprint,
                     uses_arc_reclaim,
                     solo_with_swap: true,
@@ -757,7 +817,13 @@ impl AdmissionController {
 
         // Step 2 did not fit; clear its PSI grace timer before evaluating Step 3 starvation wait.
         self.solo_psi_grace_since = None;
-        let since = *self.solo_starvation_since.get_or_insert(now_sec);
+        let since = match &self.solo_starvation_since {
+            Some((tracked_drv, started)) if tracked_drv == cand.drv_path => *started,
+            _ => {
+                self.solo_starvation_since = Some((cand.drv_path.clone(), now_sec));
+                now_sec
+            }
+        };
         let swap_safe = match snapshot.mem.swap.kind() {
             SwapKind::DiskOnly | SwapKind::Hybrid => {
                 snapshot.mem.swap.disk_swap_used_ratio().unwrap_or(0.0) < 0.85
@@ -766,18 +832,25 @@ impl AdmissionController {
             SwapKind::None => !is_memory_exhausted(snapshot),
         };
         if now_sec - since >= self.config.max_starvation_wait_sec && swap_safe {
+            // Bound forced-progress cores strictly to 2 (diskless/zram) or 4 (disk swap) for OOM
+            // safety even if a manual rule requested a higher `minCores`.
             let max_force_cores = match snapshot.mem.swap.kind() {
                 SwapKind::None | SwapKind::ZramOnly => 2,
                 SwapKind::DiskOnly | SwapKind::Hybrid => 4,
             };
-            let c_force = c_ceiling.clamp(1, max_force_cores);
-            let pred_force = effective_admit_mem_bytes(sizer_cand, c_force);
-            let effective_core_footprint = compute_core_footprint(cand, c_force, pool_budget);
-            let uses_arc_reclaim = pred_force > headroom.direct_ram_bytes
-                && headroom.arc_reclaimable_bytes > self.config.arc_pace_min_reclaim_bytes;
+            let forced_cores = max_cores.clamp(1, max_force_cores);
+            let forced_predicted_bytes = effective_admit_mem_bytes(sizer_cand, forced_cores);
+            let effective_core_footprint = compute_core_footprint(cand, forced_cores, pool_budget);
+            let uses_arc_reclaim = self.needs_arc_ramp_pacing(
+                cand.mode,
+                forced_predicted_bytes,
+                direct_remaining_bytes,
+                headroom.arc_reclaimable_bytes,
+                host_mem_total_bytes,
+            );
             return AdmissionDecision::Admit {
-                cores: c_force,
-                estimated_commit_bytes: pred_force,
+                cores: forced_cores,
+                estimated_commit_bytes: forced_predicted_bytes,
                 effective_core_footprint,
                 uses_arc_reclaim,
                 solo_with_swap: headroom.solo_swap_headroom_bytes > 0,
@@ -794,37 +867,39 @@ impl AdmissionController {
         &self,
         cand: &AdmissionCandidate<'_>,
         sizer_cand: &SizerCandidate<'_>,
-        c_floor: u16,
-        c_target: u16,
+        min_cores: u16,
+        target_cores: u16,
         pool_budget: u16,
         cores_avail: u16,
-        b_admit: u64,
+        admit_budget_bytes: u64,
         has_active_compute: bool,
     ) -> Result<(u16, u64, u16), DeferReason> {
-        let is_oversub = cand.profile.is_some_and(|p| p.is_oversubscriber);
-        if is_oversub {
-            let c_assign = c_target;
-            let footprint = compute_core_footprint(cand, c_assign, pool_budget);
+        let is_oversubscriber = cand.profile.is_some_and(|p| p.is_oversubscriber);
+        if is_oversubscriber {
+            let assigned_cores = target_cores;
+            let footprint = compute_core_footprint(cand, assigned_cores, pool_budget);
             if has_active_compute && footprint > cores_avail {
                 return Err(DeferReason::CoreBudgetFull);
             }
-            let pred = effective_admit_mem_bytes(sizer_cand, c_assign);
-            if pred <= b_admit {
-                return Ok((c_assign, pred, footprint));
+            let predicted_bytes = effective_admit_mem_bytes(sizer_cand, assigned_cores);
+            if predicted_bytes <= admit_budget_bytes {
+                return Ok((assigned_cores, predicted_bytes, footprint));
             }
             return Err(DeferReason::MemHeadroomInsufficient);
         }
 
-        let Some(c_assign) = max_ram_fitting_cores(sizer_cand, c_floor, c_target, b_admit) else {
+        let Some(assigned_cores) =
+            max_ram_fitting_cores(sizer_cand, min_cores, target_cores, admit_budget_bytes)
+        else {
             return Err(DeferReason::MemHeadroomInsufficient);
         };
-        let pred = effective_admit_mem_bytes(sizer_cand, c_assign);
-        let footprint = compute_core_footprint(cand, c_assign, pool_budget);
+        let predicted_bytes = effective_admit_mem_bytes(sizer_cand, assigned_cores);
+        let footprint = compute_core_footprint(cand, assigned_cores, pool_budget);
         if has_active_compute && footprint > cores_avail {
             return Err(DeferReason::CoreBudgetFull);
         }
 
-        Ok((c_assign, pred, footprint))
+        Ok((assigned_cores, predicted_bytes, footprint))
     }
 }
 
@@ -956,6 +1031,7 @@ mod tests {
             },
             psi_memory: PsiMetric::default(),
             psi_io: PsiMetric::default(),
+            build_io_psi: None,
             psi_cpu: Some(PsiMetric::default()),
             host_cpu_busy_ratio: Some(0.05),
             zfs_arc: (arc_gib > 0).then_some(ZfsArc {
@@ -1028,7 +1104,7 @@ mod tests {
             force_solo: false,
             retry_cores_cap: None,
             retry_mem_multiplier: 1.0,
-            cp_sec: 100.0,
+            critical_path_sec: 100.0,
             ready_compute_count: 1,
             lookahead_peers: &[],
             has_other_ram_fitting_ready: false,
@@ -1264,8 +1340,8 @@ mod tests {
         let drv = DrvPath::from("/nix/store/11111111111111111111111111111111-cuda.drv");
         let mut drain = DrainController::new(QuietGateConfig::default());
 
-        // DiskOnly host: CUDA cold prior (4G + 3.2G/c). E_ram = 1.6G, E_swap = 11.9G -> total 13.5G.
-        // Fits solo-with-swap at 2 cores (4G + 6.4G = 10.4G <= 13.5G).
+        // DiskOnly host: CUDA cold prior (4G + 2.2G/c). E_ram = 1.6G, E_swap = 11.9G -> total 13.5G.
+        // Fits solo-with-swap at 4 cores (4G + 8.8G = 12.8G <= 13.5G < 4G + 11.0G = 15.0G).
         let mut ctrl =
             AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
         let mut tight_disk = workstation_snapshot(8, 0, 0.0);
@@ -1284,7 +1360,7 @@ mod tests {
                 forced_progress,
                 ..
             } => {
-                assert_eq!(cores, 2);
+                assert_eq!(cores, 4);
                 assert!(solo_with_swap);
                 assert!(!forced_progress);
             }
@@ -1423,7 +1499,7 @@ mod tests {
             other => panic!("expected Admit, got {other:?}"),
         };
         assert!(uses_arc);
-        ctrl.record_launch(0.0, uses_arc);
+        ctrl.record_launch(ScheduleMode::Parallel, 0.0, uses_arc);
 
         assert_eq!(
             ctrl.evaluate(
@@ -1490,7 +1566,7 @@ mod tests {
             rule_max_cores: None,
             retry_cores_cap: None,
             retry_mem_multiplier: 1.0,
-            cp_sec: 100.0,
+            critical_path_sec: 100.0,
         };
         let mut c = candidate(&d1, ScheduleMode::Parallel, ColdPrior::Standard);
         c.ready_compute_count = 2;
@@ -1515,5 +1591,297 @@ mod tests {
             }
             other => panic!("expected retry-multiplied 6c admit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn warm_arc_exempts_fetch_and_small_commits_and_scales_reclaim_threshold_with_ram() {
+        let mut ctrl =
+            AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
+        let mut drain = DrainController::new(QuietGateConfig::default());
+        // Warm ZFS ARC leaves MemAvailable <= reserve_bytes (direct_ram_bytes == 0), while 50 GiB
+        // reclaimable ARC supplies ample effective_ram_bytes.
+        let warm_arc = workstation_snapshot(6, 54, 0.0);
+        assert_eq!(ctrl.compute_headroom(&warm_arc, &[]).direct_ram_bytes, 0);
+
+        let big_drv = DrvPath::from("/nix/store/11111111111111111111111111111111-big.drv");
+        let fetch_drv = DrvPath::from("/nix/store/22222222222222222222222222222222-src.drv");
+        let trivial_drv = DrvPath::from("/nix/store/33333333333333333333333333333333-unit.drv");
+        let small_drv = DrvPath::from("/nix/store/44444444444444444444444444444444-serial.drv");
+
+        // Large build (>= 1 GiB) uses ARC reclaim and arms the 9s ARC ramp timer.
+        match ctrl.evaluate(
+            &candidate(&big_drv, ScheduleMode::Parallel, ColdPrior::Standard),
+            &warm_arc,
+            &[],
+            &mut drain,
+            0.0,
+        ) {
+            AdmissionDecision::Admit {
+                uses_arc_reclaim, ..
+            } => assert!(uses_arc_reclaim),
+            other => panic!("expected ARC-backed admit, got {other:?}"),
+        }
+        ctrl.record_launch(ScheduleMode::Parallel, 0.0, true);
+
+        // Fetch (128 MiB) must NOT stall on ArcRampPacing 1s later.
+        match ctrl.evaluate(
+            &candidate(&fetch_drv, ScheduleMode::Fetch, ColdPrior::Fetch),
+            &warm_arc,
+            &[],
+            &mut drain,
+            1.0,
+        ) {
+            AdmissionDecision::Admit {
+                uses_arc_reclaim, ..
+            } => assert!(!uses_arc_reclaim),
+            other => panic!("expected exempt Fetch admit, got {other:?}"),
+        }
+
+        // Under Yellow pressure, recording a Fetch launch must NOT trigger 10s YellowPacing
+        // for a ready compute build immediately afterward.
+        let mut yellow_ctrl =
+            AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
+        let mut yellow_drain = DrainController::new(QuietGateConfig::default());
+        let yellow_snap = SystemSnapshot {
+            mem: MemInfo {
+                mem_total_bytes: 128 * GIB,
+                mem_available_bytes: 96 * GIB,
+                ..Default::default()
+            },
+            psi_memory: PsiMetric {
+                some_avg10: 12.0,
+                ..Default::default()
+            },
+            host_threads: 32,
+            ..Default::default()
+        };
+        yellow_ctrl.update_pressure(&yellow_snap, 0.0);
+        assert_eq!(yellow_ctrl.band(), PressureBand::Yellow);
+        assert!(matches!(
+            yellow_ctrl.evaluate(
+                &candidate(&fetch_drv, ScheduleMode::Fetch, ColdPrior::Fetch),
+                &yellow_snap,
+                &[],
+                &mut yellow_drain,
+                0.0,
+            ),
+            AdmissionDecision::Admit { cores: 1, .. }
+        ));
+        let compute_drv =
+            DrvPath::from("/nix/store/cccccccccccccccccccccccccccccccc-yellow-compute.drv");
+        yellow_ctrl.record_launch(ScheduleMode::Fetch, 0.0, false);
+        assert!(matches!(
+            yellow_ctrl.evaluate(
+                &candidate(&compute_drv, ScheduleMode::Parallel, ColdPrior::Standard),
+                &yellow_snap,
+                &[],
+                &mut yellow_drain,
+                0.5,
+            ),
+            AdmissionDecision::Admit { .. }
+        ));
+
+        // Trivial build (128 MiB < 1 GiB) and Serial build (512 MiB < 1 GiB) are also exempt.
+        let mut triv_cand = candidate(&trivial_drv, ScheduleMode::Parallel, ColdPrior::Trivial);
+        triv_cand.rule_max_cores = Some(1);
+        match ctrl.evaluate(&triv_cand, &warm_arc, &[], &mut drain, 2.0) {
+            AdmissionDecision::Admit {
+                uses_arc_reclaim,
+                cores,
+                ..
+            } => {
+                assert!(!uses_arc_reclaim);
+                assert_eq!(cores, 1);
+            }
+            other => panic!("expected exempt Trivial admit, got {other:?}"),
+        }
+        match ctrl.evaluate(
+            &candidate(&small_drv, ScheduleMode::Serial, ColdPrior::Serial),
+            &warm_arc,
+            &[],
+            &mut drain,
+            3.0,
+        ) {
+            AdmissionDecision::Admit {
+                uses_arc_reclaim, ..
+            } => assert!(!uses_arc_reclaim),
+            other => panic!("expected exempt small Serial admit, got {other:?}"),
+        }
+
+        // Host-RAM scaling of `arc_pace_min_reclaim_bytes`: min(4 GiB, 0.10 * host_ram).
+        assert_eq!(ctrl.scaled_arc_pace_min_reclaim_bytes(128 * GIB), 4 * GIB);
+        assert_eq!(
+            ctrl.scaled_arc_pace_min_reclaim_bytes(16 * GIB),
+            (16 * GIB) / 10
+        );
+        assert_eq!(
+            ctrl.scaled_arc_pace_min_reclaim_bytes(8 * GIB),
+            (8 * GIB) / 10
+        );
+    }
+
+    #[test]
+    fn tail_phase_releases_unmaterialized_reserve_but_install_phase_retains_it() {
+        let ctrl = AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
+        let snap = workstation_snapshot(64, 0, 0.0);
+
+        // Active heavy build: predicted 32 GiB, currently using 2 GiB RAM.
+        let mut job = active_job("heavy", ScheduleMode::Parallel, 16, 32, 2, 2, 120.0, true);
+
+        // In buildPhase: holds full 30 GiB unmaterialized reserve.
+        job.current_phase = Some("buildPhase".into());
+        assert_eq!(
+            ctrl.compute_headroom(&snap, std::slice::from_ref(&job))
+                .unmaterialized_bytes,
+            30 * GIB
+        );
+
+        // In installPhase: MUST still hold full 30 GiB reserve (heavy docs/install builds!).
+        job.current_phase = Some("installPhase".into());
+        assert!(!is_safe_tail_phase(job.current_phase.as_deref()));
+        assert_eq!(
+            ctrl.compute_headroom(&snap, std::slice::from_ref(&job))
+                .unmaterialized_bytes,
+            30 * GIB
+        );
+
+        // In every safe tail phase: releases unmaterialized peak reserve (ram_used >= 512 MiB -> 0).
+        for tail_phase in [
+            "fixupPhase",
+            "distPhase",
+            "stripPhase",
+            "pythonOutputDistPhase",
+        ] {
+            job.current_phase = Some(tail_phase.into());
+            assert!(is_safe_tail_phase(job.current_phase.as_deref()));
+            assert_eq!(
+                ctrl.compute_headroom(&snap, std::slice::from_ref(&job))
+                    .unmaterialized_bytes,
+                0,
+                "expected 0 unmaterialized reserve in {tail_phase} when ram_used=2 GiB"
+            );
+        }
+
+        // When ram_used < 512 MiB in a tail phase, caps remaining forecast at 512 MiB.
+        job.current_phase = Some("fixupPhase".into());
+        job.ram_commit_bytes = 100 * MIB;
+        assert_eq!(
+            ctrl.compute_headroom(&snap, std::slice::from_ref(&job))
+                .unmaterialized_bytes,
+            412 * MIB
+        );
+
+        // Small build (predicted 128 MiB) in fixupPhase never inflates above its predicted peak.
+        let mut tiny = active_job("tiny", ScheduleMode::Parallel, 1, 0, 0, 0, 20.0, false);
+        tiny.predicted_peak_bytes = 128 * MIB;
+        tiny.ram_commit_bytes = 28 * MIB;
+        tiny.current_phase = Some("fixupPhase".into());
+        assert_eq!(
+            ctrl.compute_headroom(&snap, std::slice::from_ref(&tiny))
+                .unmaterialized_bytes,
+            100 * MIB
+        );
+    }
+
+    #[test]
+    fn slice_fallback_only_runs_without_per_drv_cgroups_and_starvation_timer_is_per_drv() {
+        let mut snap = workstation_snapshot(64, 0, 0.0);
+        snap.nix_build_slice_ram_commit_bytes = Some(8 * GIB);
+        let zero_ram_job = active_job("idle", ScheduleMode::Parallel, 8, 10, 0, 0, 20.0, false);
+
+        // With per-drv cgroups enabled, slice fallback must NOT credit daemon RSS to the job.
+        let ctrl_cg =
+            AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
+        assert_eq!(
+            ctrl_cg
+                .compute_headroom(&snap, std::slice::from_ref(&zero_ram_job))
+                .unmaterialized_bytes,
+            10 * GIB
+        );
+
+        // Without per-drv cgroups, slice fallback credits slice RAM proportionally.
+        let mut no_cg_caps = workstation_caps(Some(32));
+        no_cg_caps.cgroup_attribution_available = false;
+        let ctrl_no_cg = AdmissionController::new(BudgetsConfig::default(), no_cg_caps);
+        assert_eq!(
+            ctrl_no_cg
+                .compute_headroom(&snap, std::slice::from_ref(&zero_ram_job))
+                .unmaterialized_bytes,
+            2 * GIB
+        );
+
+        // Per-derivation solo starvation timer: giant B must NOT inherit giant A's elapsed timer.
+        let zram_caps = HostCapabilities {
+            host_threads: 16,
+            mem_total_bytes: 16 * GIB,
+            swap_kind: SwapKind::ZramOnly,
+            psi_mem_io_available: true,
+            ..Default::default()
+        };
+        let mut ctrl = AdmissionController::new(BudgetsConfig::default(), zram_caps);
+        let mut drain = DrainController::new(QuietGateConfig::default());
+        let zram_snap = SystemSnapshot {
+            mem: MemInfo {
+                mem_total_bytes: 16 * GIB,
+                mem_available_bytes: 4 * GIB,
+                swap: SwapInfo {
+                    zram_total_bytes: 16 * GIB,
+                    zram_used_bytes: 2 * GIB,
+                    zram_mem_used_bytes: 512 * MIB,
+                    ..Default::default()
+                },
+            },
+            host_threads: 16,
+            ..Default::default()
+        };
+        let drv_a = DrvPath::from("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-giant-a.drv");
+        let drv_b = DrvPath::from("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-giant-b.drv");
+
+        assert_eq!(
+            ctrl.evaluate(
+                &candidate(&drv_a, ScheduleMode::Parallel, ColdPrior::Cuda),
+                &zram_snap,
+                &[],
+                &mut drain,
+                0.0,
+            ),
+            AdmissionDecision::Defer(DeferReason::MemHeadroomInsufficient)
+        );
+        // Switching to drv_b at t=115s resets the starvation clock to 115s.
+        assert_eq!(
+            ctrl.evaluate(
+                &candidate(&drv_b, ScheduleMode::Parallel, ColdPrior::Cuda),
+                &zram_snap,
+                &[],
+                &mut drain,
+                115.0,
+            ),
+            AdmissionDecision::Defer(DeferReason::MemHeadroomInsufficient)
+        );
+        // At t=130s, drv_b has only waited 15s (not 130s!), so it must still defer.
+        assert_eq!(
+            ctrl.evaluate(
+                &candidate(&drv_b, ScheduleMode::Parallel, ColdPrior::Cuda),
+                &zram_snap,
+                &[],
+                &mut drain,
+                130.0,
+            ),
+            AdmissionDecision::Defer(DeferReason::MemHeadroomInsufficient)
+        );
+        // At t=235s (120s since t=115s), drv_b force-admits cleanly.
+        assert!(matches!(
+            ctrl.evaluate(
+                &candidate(&drv_b, ScheduleMode::Parallel, ColdPrior::Cuda),
+                &zram_snap,
+                &[],
+                &mut drain,
+                235.0,
+            ),
+            AdmissionDecision::Admit {
+                forced_progress: true,
+                ..
+            }
+        ));
     }
 }

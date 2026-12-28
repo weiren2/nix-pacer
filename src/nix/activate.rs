@@ -239,14 +239,14 @@ impl ActivationPlan {
                 biased;
                 _ = cancel.force.cancelled() => {
                     if let Some(pid) = pid {
-                        let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+                        signal_activation_child_or_warn(step, pid, libc::SIGKILL, "SIGKILL");
                     }
                     let _ = child.wait().await;
                     return Err(ActivationError::Interrupted);
                 }
                 _ = cancel.graceful.cancelled() => {
                     if let Some(pid) = pid {
-                        let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+                        signal_activation_child_or_warn(step, pid, libc::SIGTERM, "SIGTERM");
                     }
                     let wait_fut = child.wait();
                     tokio::pin!(wait_fut);
@@ -254,7 +254,7 @@ impl ActivationPlan {
                         biased;
                         _ = cancel.force.cancelled() => {
                             if let Some(pid) = pid {
-                                let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+                                signal_activation_child_or_warn(step, pid, libc::SIGKILL, "SIGKILL");
                             }
                             let _ = wait_fut.await;
                         }
@@ -298,6 +298,65 @@ pub async fn activate_with_gcroot_cancellable(
     let result = plan.execute_with_cancel(cancel).await;
     let _ = gc_root.release();
     result
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SignalChildResult {
+    Sent,
+    AlreadyExited,
+    PermissionDenied,
+    Failed(i32),
+}
+
+fn send_signal_to_child(pid: libc::pid_t, signal: libc::c_int) -> SignalChildResult {
+    if pid <= 0 {
+        return SignalChildResult::Failed(libc::EINVAL);
+    }
+    let rc = unsafe { libc::kill(pid, signal) };
+    if rc == 0 {
+        return SignalChildResult::Sent;
+    }
+    let errno = std::io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or_default();
+    match errno {
+        libc::ESRCH => SignalChildResult::AlreadyExited,
+        libc::EPERM => SignalChildResult::PermissionDenied,
+        other => SignalChildResult::Failed(other),
+    }
+}
+
+fn format_signal_warning(
+    step: &CommandStep,
+    pid: libc::pid_t,
+    signal_name: &str,
+    result: SignalChildResult,
+) -> Option<String> {
+    match result {
+        SignalChildResult::Sent | SignalChildResult::AlreadyExited => None,
+        SignalChildResult::PermissionDenied => Some(format!(
+            "pacer: warning: cannot send {signal_name} to activation step '{}' ({} pid {pid}): permission denied (for example, setuid sudo); waiting for process to exit",
+            step.description, step.program
+        )),
+        SignalChildResult::Failed(errno) => Some(format!(
+            "pacer: warning: failed to send {signal_name} to activation step '{}' ({} pid {pid}): {}",
+            step.description,
+            step.program,
+            std::io::Error::from_raw_os_error(errno)
+        )),
+    }
+}
+
+fn signal_activation_child_or_warn(
+    step: &CommandStep,
+    pid: libc::pid_t,
+    signal: libc::c_int,
+    signal_name: &str,
+) {
+    let result = send_signal_to_child(pid, signal);
+    if let Some(warning) = format_signal_warning(step, pid, signal_name, result) {
+        eprintln!("{warning}");
+    }
 }
 
 struct ParsedTargetHost {
@@ -598,6 +657,62 @@ mod tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(5),
             "force cancel after graceful SIGTERM stalled"
+        );
+    }
+
+    #[test]
+    fn signal_warning_reports_eperm_and_silently_accepts_sent_or_exited() {
+        let step = CommandStep {
+            program: "sudo".to_owned(),
+            args: vec!["switch-to-configuration".to_owned(), "switch".to_owned()],
+            description: "activate local configuration (switch)".to_owned(),
+        };
+
+        assert_eq!(
+            format_signal_warning(&step, 1234, "SIGTERM", SignalChildResult::Sent),
+            None
+        );
+        assert_eq!(
+            format_signal_warning(&step, 1234, "SIGKILL", SignalChildResult::AlreadyExited),
+            None
+        );
+
+        let eperm_msg =
+            format_signal_warning(&step, 1234, "SIGTERM", SignalChildResult::PermissionDenied)
+                .expect("expected warning on EPERM");
+        assert!(eperm_msg.contains("SIGTERM"));
+        assert!(eperm_msg.contains("sudo"));
+        assert!(eperm_msg.contains("permission denied"));
+
+        let failed_msg = format_signal_warning(
+            &step,
+            1234,
+            "SIGKILL",
+            SignalChildResult::Failed(libc::EINVAL),
+        )
+        .expect("expected warning on unexpected kill error");
+        assert!(failed_msg.contains("SIGKILL"));
+
+        // Non-positive PIDs must be rejected before calling `kill` (never signal process groups).
+        assert_eq!(
+            send_signal_to_child(0, libc::SIGTERM),
+            SignalChildResult::Failed(libc::EINVAL)
+        );
+        assert_eq!(
+            send_signal_to_child(-1, libc::SIGTERM),
+            SignalChildResult::Failed(libc::EINVAL)
+        );
+
+        // Exited child PID reports `AlreadyExited`.
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let exited_pid = libc::pid_t::try_from(child.id()).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            send_signal_to_child(exited_pid, libc::SIGTERM),
+            SignalChildResult::AlreadyExited
         );
     }
 }

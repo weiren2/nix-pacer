@@ -14,12 +14,13 @@
         "aarch64-darwin"
       ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+      gitRev = self.shortRev or self.dirtyShortRev or "dirty";
     in
     {
       packages = forAllSystems (
         pkgs:
         let
-          pacer = pkgs.callPackage ./nix/package.nix { };
+          pacer = pkgs.callPackage ./nix/package.nix { inherit gitRev; };
         in
         {
           default = pacer;

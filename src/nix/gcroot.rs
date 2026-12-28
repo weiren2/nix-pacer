@@ -53,6 +53,74 @@ pub fn allocate_link_path(runtime_dir: &Path) -> PathBuf {
     runtime_dir.join(format!("gcroot-{pid}-{seq}"))
 }
 
+/// Removes leftover `gcroot-<pid>-*` symlinks from `runtime_dir` whose owning PID is no longer
+/// alive. Safe to invoke after acquiring `RunLock`; never removes symlinks owned by the current
+/// process, symlinks owned by another live process, regular files, or unrelated entries.
+pub fn sweep_stale_gcroots(runtime_dir: &Path) -> usize {
+    sweep_stale_gcroots_with(runtime_dir, std::process::id(), is_process_alive)
+}
+
+fn sweep_stale_gcroots_with<F>(runtime_dir: &Path, current_pid: u32, is_alive: F) -> usize
+where
+    F: Fn(u32) -> bool,
+{
+    let Ok(entries) = std::fs::read_dir(runtime_dir) else {
+        return 0;
+    };
+
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let is_symlink = entry.file_type().is_ok_and(|ft| ft.is_symlink());
+        if !is_symlink {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(owner_pid) = parse_gcroot_owner_pid(name) else {
+            continue;
+        };
+        if owner_pid == current_pid || is_alive(owner_pid) {
+            continue;
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn parse_gcroot_owner_pid(file_name: &str) -> Option<u32> {
+    let rest = file_name.strip_prefix("gcroot-")?;
+    let (pid_str, suffix) = rest.split_once('-')?;
+    if suffix.is_empty() {
+        return None;
+    }
+    let pid = pid_str.parse::<u32>().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+#[cfg(unix)]
+fn is_process_alive(pid: u32) -> bool {
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(raw_pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn is_process_alive(_pid: u32) -> bool {
+    false
+}
+
 /// Reads output symlinks created by `nix build --out-link <link_path>` (single-output `<link>`
 /// and multi-output `<link>-<output>` siblings).
 pub fn read_out_link_outputs(link_path: &Path) -> BTreeMap<String, StorePath> {
@@ -130,9 +198,6 @@ impl GcRootGuard {
                 "0",
                 "--option",
                 "builders",
-                "",
-                "--option",
-                "extra-builders",
                 "",
                 "--option",
                 "substitute",
@@ -325,5 +390,95 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(matches!(err2, GcRootError::InvalidTarget(_)));
+    }
+
+    #[test]
+    fn sweep_stale_gcroots_removes_only_dead_pid_symlinks_and_preserves_live_and_non_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let current_pid = 4242u32;
+        let live_other_pid = 5151u32;
+        let dead_pid = 9001u32;
+
+        let dead_main = dir.path().join(format!("gcroot-{dead_pid}-0"));
+        let dead_multi = dir.path().join(format!("gcroot-{dead_pid}-0-dev"));
+        let self_link = dir.path().join(format!("gcroot-{current_pid}-1"));
+        let live_link = dir.path().join(format!("gcroot-{live_other_pid}-2"));
+        let regular_file = dir.path().join(format!("gcroot-{dead_pid}-regular"));
+        let unrelated_link = dir.path().join("other-link");
+        let malformed_link = dir.path().join("gcroot-0-1");
+
+        symlink(
+            "/nix/store/11111111111111111111111111111111-dead-out",
+            &dead_main,
+        )
+        .unwrap();
+        symlink(
+            "/nix/store/22222222222222222222222222222222-dead-dev",
+            &dead_multi,
+        )
+        .unwrap();
+        symlink(
+            "/nix/store/33333333333333333333333333333333-self-out",
+            &self_link,
+        )
+        .unwrap();
+        symlink(
+            "/nix/store/44444444444444444444444444444444-live-out",
+            &live_link,
+        )
+        .unwrap();
+        std::fs::write(&regular_file, "keep me").unwrap();
+        symlink(
+            "/nix/store/55555555555555555555555555555555-unrelated",
+            &unrelated_link,
+        )
+        .unwrap();
+        symlink(
+            "/nix/store/66666666666666666666666666666666-zero-pid",
+            &malformed_link,
+        )
+        .unwrap();
+
+        let removed =
+            sweep_stale_gcroots_with(dir.path(), current_pid, |pid| pid == live_other_pid);
+        assert_eq!(removed, 2);
+
+        assert!(std::fs::symlink_metadata(&dead_main).is_err());
+        assert!(std::fs::symlink_metadata(&dead_multi).is_err());
+        assert!(std::fs::symlink_metadata(&self_link).is_ok());
+        assert!(std::fs::symlink_metadata(&live_link).is_ok());
+        assert!(std::fs::symlink_metadata(&regular_file).is_ok());
+        assert!(std::fs::symlink_metadata(&unrelated_link).is_ok());
+        assert!(std::fs::symlink_metadata(&malformed_link).is_ok());
+    }
+
+    #[test]
+    fn sweep_stale_gcroots_handles_missing_dir_and_real_exited_pid() {
+        let dir = TempDir::new().unwrap();
+        assert_eq!(sweep_stale_gcroots(&dir.path().join("does-not-exist")), 0);
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let dead_pid = child.id();
+        assert!(child.wait().unwrap().success());
+
+        let stale_link = dir.path().join(format!("gcroot-{dead_pid}-0"));
+        let current_link = allocate_link_path(dir.path());
+        symlink(
+            "/nix/store/11111111111111111111111111111111-stale",
+            &stale_link,
+        )
+        .unwrap();
+        symlink(
+            "/nix/store/22222222222222222222222222222222-active",
+            &current_link,
+        )
+        .unwrap();
+
+        assert_eq!(sweep_stale_gcroots(dir.path()), 1);
+        assert!(std::fs::symlink_metadata(&stale_link).is_err());
+        assert!(std::fs::symlink_metadata(&current_link).is_ok());
     }
 }

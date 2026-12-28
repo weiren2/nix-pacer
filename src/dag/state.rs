@@ -290,6 +290,7 @@ mod tests {
             tail_hash: Some("deadbeef00000001".into()),
             excerpt: "undefined reference to foo".into(),
             oom_source: OomAttributionSource::None,
+            log_path: None,
         }
     }
 

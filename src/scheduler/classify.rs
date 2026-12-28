@@ -169,6 +169,8 @@ static DETERMINISTIC_COMPILE_SET: LazyLock<RegexSet> = LazyLock::new(|| {
         r"unrecognized command-line option",
         r"fatal error: .*: No such file or directory",
         r"undefined reference to",
+        r"ld\.lld: error: undefined symbol:",
+        r"error: linking with",
         r"multiple definition of",
         r"error\[E0\d+\]:",
         r"nvcc fatal",
@@ -177,6 +179,8 @@ static DETERMINISTIC_COMPILE_SET: LazyLock<RegexSet> = LazyLock::new(|| {
         r"command not found",
         r"was not declared in this scope",
         r"internal compiler error:",
+        r"(?i)hash mismatch in fixed-output derivation",
+        r"Hunk #\d+ FAILED",
     ])
     .expect("valid DeterministicCompile regexes")
 });
@@ -188,7 +192,12 @@ static OOM_LOG_SET: LazyLock<RegexSet> = LazyLock::new(|| {
         r"failed due to signal 9 \(Killed\)",
         r"unable to execute command:\s*Killed",
         r"\(signal: 9, SIGKILL",
+        r"failed:\s*signal:\s*9\b",
         r"memory allocation of \d+ bytes failed",
+        r"fatal runtime error: out of memory",
+        r"JavaScript heap out of memory",
+        r"Reached heap limit Allocation failed",
+        r"\bOutOfMemoryError\b",
         r"\bstd::bad_alloc\b",
         r"cc1(?:plus)?: out of memory",
         r"LLVM ERROR: out of memory",
@@ -238,8 +247,8 @@ static EXCERPT_HINT_SET: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         r"(?i)No space left on device|\bENOSPC\b",
         r"(?i)\b(fatal error|internal compiler error|error\[E0\d+\]|CMake Error|nvcc fatal)\b",
-        r"(?i)(out of memory|memory exhausted|Cannot allocate memory|Killed signal terminated|memory allocation of \d+ bytes failed|std::bad_alloc|failed due to signal 9)",
-        r"(undefined reference to|multiple definition of|was not declared in this scope)",
+        r"(?i)(out of memory|OutOfMemoryError|JavaScript heap out of memory|Reached heap limit Allocation failed|memory exhausted|Cannot allocate memory|Killed signal terminated|memory allocation of \d+ bytes failed|std::bad_alloc|failed due to signal 9)",
+        r"(undefined reference to|ld\.lld: error: undefined symbol:|error: linking with|multiple definition of|was not declared in this scope|hash mismatch in fixed-output derivation|Hunk #\d+ FAILED)",
         r"(FAILED tests/|BrokenPipeError|pgo training items timed out|curl:\s*\((6|7|18|28|35|52|56|92)\))",
         r"(?i)(^|\s)(error|fatal):",
     ])
@@ -380,6 +389,7 @@ pub fn classify_failure_report(input: &FailureInput<'_>) -> FailureReport {
         tail_hash: (!input.log_tail.is_empty()).then(|| normalized_tail_hash(input.log_tail)),
         excerpt: extract_error_excerpt(input.log_tail),
         oom_source,
+        log_path: None,
     }
 }
 
@@ -527,6 +537,11 @@ mod tests {
                 "buildPhase",
                 "/usr/bin/ld: main.o: undefined reference to `foo_init'",
             ),
+            ("buildPhase", "ld.lld: error: undefined symbol: foo::bar()"),
+            (
+                "buildPhase",
+                "error: linking with `cc` failed: exit status: 1",
+            ),
             ("buildPhase", "ld: multiple definition of `bar'"),
             ("buildPhase", "error[E0308]: mismatched types"),
             (
@@ -549,6 +564,14 @@ mod tests {
             (
                 "buildPhase",
                 "foo.c:40:1: internal compiler error: in emit_move_insn",
+            ),
+            (
+                "buildPhase",
+                "error: hash mismatch in fixed-output derivation '/nix/store/aaa-src.drv':",
+            ),
+            (
+                "patchPhase",
+                "1 out of 2 hunks FAILED -- Hunk #2 FAILED at 88.",
             ),
         ];
 
@@ -627,6 +650,11 @@ mod tests {
             "clang-19: error: unable to execute command: Killed",
             "error: could not compile `rustc_middle` (lib)\nCaused by:\n  process didn't exit successfully: `rustc ...` (signal: 9, SIGKILL: kill)",
             "memory allocation of 4294967296 bytes failed",
+            "fatal runtime error: out of memory",
+            "FATAL ERROR: Ineffective mark-compacts near heap limit Allocation failed - JavaScript heap out of memory",
+            "FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory",
+            "Exception in thread \"main\" java.lang.OutOfMemoryError: Java heap space",
+            "error: linking with `cc` failed: signal: 9 (SIGKILL)",
             "terminate called after throwing an instance of 'std::bad_alloc'",
             "cc1plus: out of memory allocating 65536 bytes",
             "LLVM ERROR: out of memory",
@@ -1013,9 +1041,15 @@ mod tests {
         assert_eq!(serial_cls.min_cores, 1);
         assert_eq!(serial_cls.max_cores, 1);
 
-        // Parallel default + CUDA & ROCm accelerators.
+        // Parallel default + CUDA compiler & ROCm accelerators.
         let mut cuda_meta = test_meta("torch");
         cuda_meta.accelerator = Accelerator::Cuda;
+        cuda_meta.input_drvs.insert(
+            crate::types::DrvPath::from(
+                "/nix/store/0123456789abcdef0123456789abcdef-cuda_nvcc-12.8.drv",
+            ),
+            vec!["out".into()],
+        );
         let cuda_cls = classify_node(
             &matcher,
             &PkgKey::from("python3-torch+cuda"),
@@ -1029,6 +1063,26 @@ mod tests {
         assert_eq!(cuda_cls.accelerator, Accelerator::Cuda);
         assert_eq!(cuda_cls.cold_prior, ColdPrior::Cuda);
         assert!(cuda_cls.is_mem_heavy);
+
+        // CUDA runtime-only wrapper (no cuda_nvcc) keeps Accelerator::Cuda but uses Standard prior.
+        let mut cuda_runtime_only = test_meta("onnxruntime-py");
+        cuda_runtime_only.input_drvs.insert(
+            crate::types::DrvPath::from(
+                "/nix/store/11111111111111111111111111111111-cuda_cudart-12.8.drv",
+            ),
+            vec!["out".into()],
+        );
+        let runtime_cls = classify_node(
+            &matcher,
+            &PkgKey::from("python3-onnxruntime+cuda"),
+            &cuda_runtime_only,
+            None,
+            &caps_128g,
+        )
+        .unwrap();
+        assert_eq!(runtime_cls.accelerator, Accelerator::Cuda);
+        assert_eq!(runtime_cls.cold_prior, ColdPrior::Standard);
+        assert!(!runtime_cls.is_mem_heavy);
 
         let mut rocm_meta = test_meta("llama-cpp");
         rocm_meta.accelerator = Accelerator::Rocm;
@@ -1203,12 +1257,18 @@ mod tests {
             .is_mem_heavy
         );
 
-        // Cold-start CUDA build (`4 GiB + 3.2 GiB/c`):
-        //   8 GiB (4T, nominal 2c -> 10.4 GiB >= 2.0 GiB): heavy
-        //   128 GiB (32T, nominal 8c -> 29.6 GiB >= 16.0 GiB): heavy
-        //   256 GiB (32T, nominal 8c -> 29.6 GiB < 32.0 GiB): not heavy
+        // Cold-start CUDA compiler build (`4 GiB + 2.2 GiB/c`):
+        //   8 GiB (4T, nominal 2c -> 8.4 GiB >= 2.0 GiB): heavy
+        //   128 GiB (32T, nominal 8c -> 21.6 GiB >= 16.0 GiB): heavy
+        //   256 GiB (32T, nominal 8c -> 21.6 GiB < 32.0 GiB): not heavy
         let mut cuda_meta = test_meta("torch");
         cuda_meta.accelerator = Accelerator::Cuda;
+        cuda_meta.input_drvs.insert(
+            crate::types::DrvPath::from(
+                "/nix/store/0123456789abcdef0123456789abcdef-cuda_nvcc-12.8.drv",
+            ),
+            vec!["out".into()],
+        );
         let cuda_key = PkgKey::from("python3-torch+cuda");
         assert!(
             classify_node(&matcher, &cuda_key, &cuda_meta, None, &host_8g)

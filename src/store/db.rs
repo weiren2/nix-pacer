@@ -1,19 +1,25 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::UNIX_EPOCH;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction, params};
 
 use crate::store::migrations::{CURRENT_SCHEMA_VERSION, current_user_version, run_migrations};
 use crate::types::{
     Accelerator, ActivateAction, AttributionSource, BuildSample, DrvPath, DrvStateRecord,
     DrvStateStatus, EnumParseError, FailureClass, ModeSource, OomAttributionSource, PkgKey,
-    PkgProfile, PressureBand, RunOutcome, RunRecord, ScheduleMode, TelemetryCompleteness,
+    PkgProfile, PressureBand, RunOutcome, RunRecord, RunTelemetrySample, ScheduleMode,
+    TelemetryCompleteness,
 };
 
 pub const DEFAULT_RETENTION_DAYS: u64 = 180;
 pub const DEFAULT_MIN_SAMPLES_PER_PKG: usize = 24;
+pub const DEFAULT_TELEMETRY_RETENTION_DAYS: u64 = 30;
+pub const DEFAULT_TELEMETRY_KEEP_RUNS: usize = 20;
+pub const DEFAULT_LOG_RETENTION_DAYS: u64 = 30;
+pub const DEFAULT_LOG_KEEP_FILES: usize = 100;
 
-const BUILD_SAMPLE_COLS: &str = "\
+const BUILD_SAMPLE_COLS_V1: &str = "\
     sample_id, run_id, drv_path, pkg_key, pname, version, \
     assigned_mode, mode_source, assigned_cores, \
     concurrent_jobs_start, concurrent_jobs_max, \
@@ -26,7 +32,38 @@ const BUILD_SAMPLE_COLS: &str = "\
     oom_killed, oom_attribution_source, preempted, \
     exit_code, succeeded, failure_class, failed_phase, \
     retry_count, flaky_pass, pressure_band_at_start, \
-    mem_avail_at_start, host_mem_total_bytes, host_threads, finished_at";
+    mem_avail_at_start, host_mem_total_bytes, host_threads, finished_at, \
+    NULL, NULL, NULL, NULL";
+
+const BUILD_SAMPLE_COLS_V2: &str = "\
+    sample_id, run_id, drv_path, pkg_key, pname, version, \
+    assigned_mode, mode_source, assigned_cores, \
+    concurrent_jobs_start, concurrent_jobs_max, \
+    wall_sec, phase_durations_json, detected_flags_json, \
+    cpu_user_sec, cpu_sys_sec, build_phase_cpu_sec, \
+    peak_anon_commit_bytes, peak_total_mem_bytes, \
+    cgroup_memory_peak_bytes, peak_swap_bytes, peak_pids, \
+    io_read_bytes, io_write_bytes, \
+    attribution_source, telemetry_completeness, \
+    oom_killed, oom_attribution_source, preempted, \
+    exit_code, succeeded, failure_class, failed_phase, \
+    retry_count, flaky_pass, pressure_band_at_start, \
+    mem_avail_at_start, host_mem_total_bytes, host_threads, finished_at, \
+    started_ms, finished_ms, phase_timeline_json, log_path";
+
+const RUN_TELEMETRY_COLS: &str = "\
+    run_id, t_ms, pressure_band, active_jobs, cores_used, core_budget, \
+    mem_avail_bytes, effective_ram_bytes, admit_budget_bytes, \
+    arc_size_bytes, arc_reclaim_bytes, disk_swap_used, zram_used, \
+    psi_mem_some10, psi_mem_full10, psi_io_full10, cpu_busy_ratio";
+
+const fn build_sample_cols(schema_version: u32) -> &'static str {
+    if schema_version >= 2 {
+        BUILD_SAMPLE_COLS_V2
+    } else {
+        BUILD_SAMPLE_COLS_V1
+    }
+}
 
 const PKG_PROFILE_COLS: &str = "\
     pkg_key, sample_count, ewma_wall_sec, \
@@ -63,6 +100,8 @@ pub enum StoreError {
 pub struct MaintenanceReport {
     pub crashed_runs: usize,
     pub pruned_samples: usize,
+    pub pruned_telemetry_rows: usize,
+    pub pruned_log_files: usize,
 }
 
 pub fn cutoff_unix_days_ago(now_unix: i64, days: u64) -> i64 {
@@ -93,6 +132,56 @@ pub fn default_db_path() -> PathBuf {
 
 pub struct Store {
     conn: Connection,
+    schema_version: u32,
+    logs_dir: Option<PathBuf>,
+}
+
+/// Active SQLite write transaction for atomic multi-step store mutations (such as profile imports).
+pub struct StoreTx<'conn> {
+    tx: Transaction<'conn>,
+    schema_version: u32,
+}
+
+impl StoreTx<'_> {
+    pub fn get_pkg_profile(&self, pkg_key: &PkgKey) -> Result<Option<PkgProfile>, StoreError> {
+        get_pkg_profile_on(&self.tx, pkg_key)
+    }
+
+    pub fn list_all_samples_for_pkg(
+        &self,
+        pkg_key: &PkgKey,
+    ) -> Result<Vec<BuildSample>, StoreError> {
+        list_all_samples_for_pkg_on(&self.tx, self.schema_version, pkg_key)
+    }
+
+    pub fn list_non_preempted_samples_for_pkg(
+        &self,
+        pkg_key: &PkgKey,
+        limit: usize,
+    ) -> Result<Vec<BuildSample>, StoreError> {
+        list_non_preempted_samples_for_pkg_on(&self.tx, self.schema_version, pkg_key, limit)
+    }
+
+    pub fn insert_build_sample(&self, sample: &BuildSample) -> Result<i64, StoreError> {
+        insert_build_sample_on(&self.tx, sample)
+    }
+
+    pub fn delete_samples_for_pkg(&self, pkg_key: &PkgKey) -> Result<usize, StoreError> {
+        delete_samples_for_pkg_on(&self.tx, pkg_key)
+    }
+
+    pub fn delete_pkg_profile(&self, pkg_key: &PkgKey) -> Result<bool, StoreError> {
+        delete_pkg_profile_on(&self.tx, pkg_key)
+    }
+
+    pub fn upsert_pkg_profile(&self, profile: &PkgProfile) -> Result<(), StoreError> {
+        upsert_pkg_profile_on(&self.tx, profile)
+    }
+
+    pub fn commit(self) -> Result<(), StoreError> {
+        self.tx.commit()?;
+        Ok(())
+    }
 }
 
 impl Store {
@@ -105,22 +194,23 @@ impl Store {
                 source,
             })?;
         }
+        let logs_dir = Some(sibling_logs_dir(path));
         let conn = Connection::open(path)?;
-        Self::init(conn, true)
+        Self::init(conn, true, logs_dir)
     }
 
-    /// Opens an existing SQLite store strictly read-only without creating directories, DB files,
-    /// or WAL journals. Returns `Ok(None)` when `path` does not exist yet.
+    /// Opens an existing SQLite store read-only without creating missing directories, DB files,
+    /// or mutating schema versions (supporting both v1 and v2 databases).
+    ///
+    /// Note: SQLite may create a `-shm` index file when opening a WAL-mode DB in a writable
+    /// directory. If the directory is read-only and no active `-wal` file is present, this falls
+    /// back to `immutable=1` URI mode so read-only inspection still succeeds.
+    /// Returns `Ok(None)` when `path` does not exist yet.
     pub fn open_read_only(path: &Path) -> Result<Option<Self>, StoreError> {
         if !path.exists() {
             return Ok(None);
         }
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.pragma_update(None, "busy_timeout", 5000i64)?;
-        let ver = current_user_version(&conn)?;
+        let (conn, ver) = open_read_only_connection(path)?;
         if ver > CURRENT_SCHEMA_VERSION {
             return Err(StoreError::UnsupportedSchemaVersion {
                 found: ver,
@@ -130,15 +220,23 @@ impl Store {
         if ver == 0 {
             return Err(StoreError::UninitializedSchema);
         }
-        Ok(Some(Self { conn }))
+        Ok(Some(Self {
+            conn,
+            schema_version: ver,
+            logs_dir: None,
+        }))
     }
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        Self::init(conn, false)
+        Self::init(conn, false, None)
     }
 
-    fn init(mut conn: Connection, enable_wal: bool) -> Result<Self, StoreError> {
+    fn init(
+        mut conn: Connection,
+        enable_wal: bool,
+        logs_dir: Option<PathBuf>,
+    ) -> Result<Self, StoreError> {
         if enable_wal {
             conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
                 row.get::<_, String>(0)
@@ -147,20 +245,43 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000i64)?;
-        run_migrations(&mut conn)?;
-        Ok(Self { conn })
+        let schema_version = run_migrations(&mut conn)?;
+        Ok(Self {
+            conn,
+            schema_version,
+            logs_dir,
+        })
+    }
+
+    pub fn begin_tx(&mut self) -> Result<StoreTx<'_>, StoreError> {
+        let tx = self.conn.transaction()?;
+        Ok(StoreTx {
+            tx,
+            schema_version: self.schema_version,
+        })
     }
 
     pub fn schema_version(&self) -> Result<u32, StoreError> {
         current_user_version(&self.conn)
     }
 
-    /// Marks stale in-progress runs from prior crashes and prunes samples older than 180 days
-    /// while preserving at least the newest 24 samples per `pkg_key`.
+    /// Marks stale in-progress runs from prior crashes, prunes old build samples (>180 days while
+    /// keeping >=24 per `pkg_key`), prunes old `run_telemetry` (>30 days or beyond newest 20 runs),
+    /// and prunes saved failure logs in `<state_dir>/logs/` (>30 days or beyond newest 100 files).
     pub fn run_startup_maintenance(
         &mut self,
         now_unix: i64,
     ) -> Result<MaintenanceReport, StoreError> {
+        let default_logs = self.logs_dir.clone();
+        self.run_startup_maintenance_with_logs(now_unix, default_logs.as_deref())
+    }
+
+    pub fn run_startup_maintenance_with_logs(
+        &mut self,
+        now_unix: i64,
+        logs_dir: Option<&Path>,
+    ) -> Result<MaintenanceReport, StoreError> {
+        let schema_version = self.schema_version;
         let tx = self.conn.transaction()?;
         let crashed_runs = mark_stale_runs_crashed_on(&tx, now_unix)?;
         let pruned_samples = prune_old_samples_on(
@@ -169,10 +290,37 @@ impl Store {
             DEFAULT_RETENTION_DAYS,
             DEFAULT_MIN_SAMPLES_PER_PKG,
         )?;
+        let pruned_telemetry_rows = if schema_version >= 2 {
+            prune_run_telemetry_on(
+                &tx,
+                now_unix,
+                DEFAULT_TELEMETRY_RETENTION_DAYS,
+                DEFAULT_TELEMETRY_KEEP_RUNS,
+            )?
+        } else {
+            0
+        };
         tx.commit()?;
+
+        let pruned_log_files = match logs_dir {
+            Some(dir) => prune_failure_logs(
+                dir,
+                now_unix,
+                DEFAULT_LOG_RETENTION_DAYS,
+                DEFAULT_LOG_KEEP_FILES,
+            )
+            .map_err(|source| StoreError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?,
+            None => 0,
+        };
+
         Ok(MaintenanceReport {
             crashed_runs,
             pruned_samples,
+            pruned_telemetry_rows,
+            pruned_log_files,
         })
     }
 
@@ -224,6 +372,21 @@ impl Store {
         row.map(RawRunRow::into_record).transpose()
     }
 
+    pub fn get_latest_run(&self) -> Result<Option<RunRecord>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT run_id, flake_ref, target_host, action, top_drv, started_at, finished_at, outcome
+                 FROM runs
+                 ORDER BY started_at DESC, run_id DESC
+                 LIMIT 1",
+                [],
+                RawRunRow::from_row,
+            )
+            .optional()?;
+        row.map(RawRunRow::into_record).transpose()
+    }
+
     pub fn list_recent_runs(&self, limit: usize) -> Result<Vec<RunRecord>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT run_id, flake_ref, target_host, action, top_drv, started_at, finished_at, outcome
@@ -242,31 +405,7 @@ impl Store {
     }
 
     pub fn upsert_drv_state(&self, record: &DrvStateRecord) -> Result<(), StoreError> {
-        self.conn.execute(
-            "INSERT INTO drv_state (
-                 drv_path, pkg_key, status, attempts,
-                 last_failure_class, last_tail_hash, last_error_excerpt, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(drv_path) DO UPDATE SET
-                 pkg_key = excluded.pkg_key,
-                 status = excluded.status,
-                 attempts = excluded.attempts,
-                 last_failure_class = excluded.last_failure_class,
-                 last_tail_hash = excluded.last_tail_hash,
-                 last_error_excerpt = excluded.last_error_excerpt,
-                 updated_at = excluded.updated_at",
-            params![
-                record.drv_path.as_str(),
-                record.pkg_key.as_str(),
-                record.status.as_str(),
-                i64::from(record.attempts),
-                record.last_failure_class.map(FailureClass::as_str),
-                record.last_tail_hash.as_deref(),
-                record.last_error_excerpt.as_deref(),
-                record.updated_at,
-            ],
-        )?;
-        Ok(())
+        upsert_drv_state_on(&self.conn, record)
     }
 
     pub fn get_drv_state(&self, drv_path: &DrvPath) -> Result<Option<DrvStateRecord>, StoreError> {
@@ -309,79 +448,46 @@ impl Store {
     }
 
     pub fn insert_build_sample(&self, sample: &BuildSample) -> Result<i64, StoreError> {
-        self.conn.execute(
-            "INSERT INTO build_samples (
-                 run_id, drv_path, pkg_key, pname, version,
-                 assigned_mode, mode_source, assigned_cores,
-                 concurrent_jobs_start, concurrent_jobs_max,
-                 wall_sec, phase_durations_json, detected_flags_json,
-                 cpu_user_sec, cpu_sys_sec, build_phase_cpu_sec,
-                 peak_anon_commit_bytes, peak_total_mem_bytes,
-                 cgroup_memory_peak_bytes, peak_swap_bytes, peak_pids,
-                 io_read_bytes, io_write_bytes,
-                 attribution_source, telemetry_completeness,
-                 oom_killed, oom_attribution_source, preempted,
-                 exit_code, succeeded, failure_class, failed_phase,
-                 retry_count, flaky_pass, pressure_band_at_start,
-                 mem_avail_at_start, host_mem_total_bytes, host_threads, finished_at
-             ) VALUES (
-                 ?1, ?2, ?3, ?4, ?5,
-                 ?6, ?7, ?8,
-                 ?9, ?10,
-                 ?11, ?12, ?13,
-                 ?14, ?15, ?16,
-                 ?17, ?18,
-                 ?19, ?20, ?21,
-                 ?22, ?23,
-                 ?24, ?25,
-                 ?26, ?27, ?28,
-                 ?29, ?30, ?31, ?32,
-                 ?33, ?34, ?35,
-                 ?36, ?37, ?38, ?39
-             )",
-            params![
-                sample.run_id,
-                sample.drv_path.as_str(),
-                sample.pkg_key.as_str(),
-                &sample.pname,
-                &sample.version,
-                sample.assigned_mode.as_str(),
-                sample.mode_source.as_str(),
-                i64::from(sample.assigned_cores),
-                i64::from(sample.concurrent_jobs_start),
-                i64::from(sample.concurrent_jobs_max),
-                sanitize_f64(sample.wall_sec),
-                &sample.phase_durations_json,
-                &sample.detected_flags_json,
-                sanitize_opt_f64(sample.cpu_user_sec),
-                sanitize_opt_f64(sample.cpu_sys_sec),
-                sanitize_opt_f64(sample.build_phase_cpu_sec),
-                opt_u64_to_i64("peak_anon_commit_bytes", sample.peak_anon_commit_bytes)?,
-                opt_u64_to_i64("peak_total_mem_bytes", sample.peak_total_mem_bytes)?,
-                opt_u64_to_i64("cgroup_memory_peak_bytes", sample.cgroup_memory_peak_bytes)?,
-                opt_u64_to_i64("peak_swap_bytes", sample.peak_swap_bytes)?,
-                sample.peak_pids.map(i64::from),
-                opt_u64_to_i64("io_read_bytes", sample.io_read_bytes)?,
-                opt_u64_to_i64("io_write_bytes", sample.io_write_bytes)?,
-                sample.attribution_source.as_str(),
-                sample.telemetry_completeness.as_str(),
-                bool_to_int(sample.oom_killed),
-                sample.oom_attribution_source.as_str(),
-                bool_to_int(sample.preempted),
-                sample.exit_code,
-                bool_to_int(sample.succeeded),
-                sample.failure_class.map(FailureClass::as_str),
-                sample.failed_phase.as_deref(),
-                i64::from(sample.retry_count),
-                bool_to_int(sample.flaky_pass),
-                sample.pressure_band_at_start.as_str(),
-                opt_u64_to_i64("mem_avail_at_start", sample.mem_avail_at_start)?,
-                opt_u64_to_i64("host_mem_total_bytes", sample.host_mem_total_bytes)?,
-                sample.host_threads.map(i64::from),
-                sample.finished_at,
-            ],
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        insert_build_sample_on(&self.conn, sample)
+    }
+
+    /// Atomically persists a completed build's `drv_state` (optional), `build_samples` row,
+    /// and recomputed `pkg_profiles` row in a single SQLite transaction.
+    pub fn commit_build_completion<F>(
+        &mut self,
+        drv_state: Option<&DrvStateRecord>,
+        sample: &BuildSample,
+        rolling_window: usize,
+        compute_profile: Option<F>,
+    ) -> Result<Option<PkgProfile>, StoreError>
+    where
+        F: FnOnce(&[BuildSample]) -> PkgProfile,
+    {
+        let schema_version = self.schema_version;
+        let tx = self.conn.transaction()?;
+        if let Some(state) = drv_state {
+            upsert_drv_state_on(&tx, state)?;
+        }
+        insert_build_sample_on(&tx, sample)?;
+        let updated_profile = if let Some(compute) = compute_profile {
+            let window = list_non_preempted_samples_for_pkg_on(
+                &tx,
+                schema_version,
+                &sample.pkg_key,
+                rolling_window,
+            )?;
+            if window.is_empty() {
+                None
+            } else {
+                let profile = compute(&window);
+                upsert_pkg_profile_on(&tx, &profile)?;
+                Some(profile)
+            }
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(updated_profile)
     }
 
     pub fn list_samples_for_pkg(
@@ -389,8 +495,9 @@ impl Store {
         pkg_key: &PkgKey,
         limit: usize,
     ) -> Result<Vec<BuildSample>, StoreError> {
+        let cols = build_sample_cols(self.schema_version);
         let sql = format!(
-            "SELECT {BUILD_SAMPLE_COLS}
+            "SELECT {cols}
              FROM build_samples
              WHERE pkg_key = ?1
              ORDER BY finished_at DESC, sample_id DESC
@@ -408,6 +515,13 @@ impl Store {
             .collect()
     }
 
+    pub fn list_all_samples_for_pkg(
+        &self,
+        pkg_key: &PkgKey,
+    ) -> Result<Vec<BuildSample>, StoreError> {
+        list_all_samples_for_pkg_on(&self.conn, self.schema_version, pkg_key)
+    }
+
     /// Queries only non-preempted samples so a burst of `CRITICAL` preemptions cannot starve
     /// the profiler's rolling window.
     pub fn list_non_preempted_samples_for_pkg(
@@ -415,28 +529,13 @@ impl Store {
         pkg_key: &PkgKey,
         limit: usize,
     ) -> Result<Vec<BuildSample>, StoreError> {
-        let sql = format!(
-            "SELECT {BUILD_SAMPLE_COLS}
-             FROM build_samples
-             WHERE pkg_key = ?1 AND preempted = 0
-             ORDER BY finished_at DESC, sample_id DESC
-             LIMIT ?2"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(
-                params![pkg_key.as_str(), usize_to_i64("limit", limit)?],
-                RawBuildSampleRow::from_row,
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows.into_iter()
-            .map(RawBuildSampleRow::into_sample)
-            .collect()
+        list_non_preempted_samples_for_pkg_on(&self.conn, self.schema_version, pkg_key, limit)
     }
 
     pub fn list_samples_for_run(&self, run_id: i64) -> Result<Vec<BuildSample>, StoreError> {
+        let cols = build_sample_cols(self.schema_version);
         let sql = format!(
-            "SELECT {BUILD_SAMPLE_COLS}
+            "SELECT {cols}
              FROM build_samples
              WHERE run_id = ?1
              ORDER BY finished_at ASC, sample_id ASC"
@@ -450,12 +549,94 @@ impl Store {
             .collect()
     }
 
+    pub fn insert_run_telemetry(&self, sample: &RunTelemetrySample) -> Result<(), StoreError> {
+        insert_run_telemetry_on(&self.conn, sample)
+    }
+
+    pub fn insert_run_telemetry_batch(
+        &mut self,
+        samples: &[RunTelemetrySample],
+    ) -> Result<usize, StoreError> {
+        if samples.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO run_telemetry (
+                     run_id, t_ms, pressure_band, active_jobs, cores_used, core_budget,
+                     mem_avail_bytes, effective_ram_bytes, admit_budget_bytes,
+                     arc_size_bytes, arc_reclaim_bytes, disk_swap_used, zram_used,
+                     psi_mem_some10, psi_mem_full10, psi_io_full10, cpu_busy_ratio
+                 ) VALUES (
+                     ?1, ?2, ?3, ?4, ?5, ?6,
+                     ?7, ?8, ?9,
+                     ?10, ?11, ?12, ?13,
+                     ?14, ?15, ?16, ?17
+                 )",
+            )?;
+            for sample in samples {
+                stmt.execute(params![
+                    sample.run_id,
+                    sample.timestamp_ms,
+                    sample.pressure_band.as_str(),
+                    i64::from(sample.active_jobs),
+                    i64::from(sample.cores_used),
+                    i64::from(sample.core_budget),
+                    u64_to_i64("mem_avail_bytes", sample.mem_avail_bytes)?,
+                    u64_to_i64("effective_ram_bytes", sample.effective_ram_bytes)?,
+                    u64_to_i64("admit_budget_bytes", sample.admit_budget_bytes)?,
+                    opt_u64_to_i64("arc_size_bytes", sample.arc_size_bytes)?,
+                    opt_u64_to_i64("arc_reclaim_bytes", sample.arc_reclaim_bytes)?,
+                    u64_to_i64("disk_swap_used", sample.disk_swap_used_bytes)?,
+                    u64_to_i64("zram_used", sample.zram_used_bytes)?,
+                    sanitize_f64(sample.psi_mem_some10),
+                    sanitize_f64(sample.psi_mem_full10),
+                    sanitize_f64(sample.psi_io_full10),
+                    sanitize_opt_f64(sample.cpu_busy_ratio),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(samples.len())
+    }
+
+    pub fn list_telemetry_for_run(
+        &self,
+        run_id: i64,
+    ) -> Result<Vec<RunTelemetrySample>, StoreError> {
+        if self.schema_version < 2 {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT {RUN_TELEMETRY_COLS}
+             FROM run_telemetry
+             WHERE run_id = ?1
+             ORDER BY t_ms ASC, rowid ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![run_id], RawRunTelemetryRow::from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(RawRunTelemetryRow::into_sample)
+            .collect()
+    }
+
+    pub fn prune_run_telemetry(
+        &self,
+        now_unix: i64,
+        retention_days: u64,
+        keep_newest_runs: usize,
+    ) -> Result<usize, StoreError> {
+        if self.schema_version < 2 {
+            return Ok(0);
+        }
+        prune_run_telemetry_on(&self.conn, now_unix, retention_days, keep_newest_runs)
+    }
+
     pub fn delete_samples_for_pkg(&self, pkg_key: &PkgKey) -> Result<usize, StoreError> {
-        let count = self.conn.execute(
-            "DELETE FROM build_samples WHERE pkg_key = ?1",
-            params![pkg_key.as_str()],
-        )?;
-        Ok(count)
+        delete_samples_for_pkg_on(&self.conn, pkg_key)
     }
 
     pub fn prune_old_samples(
@@ -468,93 +649,11 @@ impl Store {
     }
 
     pub fn upsert_pkg_profile(&self, profile: &PkgProfile) -> Result<(), StoreError> {
-        self.conn.execute(
-            "INSERT INTO pkg_profiles (
-                 pkg_key, sample_count, ewma_wall_sec,
-                 peak_commit_bytes, p95_peak_swap_bytes,
-                 base_mem_bytes, mem_per_core_bytes, single_point_ref_cores, is_calibrated,
-                 build_parallelism_p50, core_efficiency, max_tested_cores,
-                 oversubscription_max, is_oversubscriber,
-                 observed_mode, observed_pgo, accelerator,
-                 flaky_rate, consecutive_clean_passes,
-                 oom_rate, last_oom_cores, last_oom_host_mem_bytes,
-                 confidence, builds_since_mode_change, last_mode_change_at, updated_at
-             ) VALUES (
-                 ?1, ?2, ?3,
-                 ?4, ?5,
-                 ?6, ?7, ?8, ?9,
-                 ?10, ?11, ?12,
-                 ?13, ?14,
-                 ?15, ?16, ?17,
-                 ?18, ?19,
-                 ?20, ?21, ?22,
-                 ?23, ?24, ?25, ?26
-             )
-             ON CONFLICT(pkg_key) DO UPDATE SET
-                 sample_count = excluded.sample_count,
-                 ewma_wall_sec = excluded.ewma_wall_sec,
-                 peak_commit_bytes = excluded.peak_commit_bytes,
-                 p95_peak_swap_bytes = excluded.p95_peak_swap_bytes,
-                 base_mem_bytes = excluded.base_mem_bytes,
-                 mem_per_core_bytes = excluded.mem_per_core_bytes,
-                 single_point_ref_cores = excluded.single_point_ref_cores,
-                 is_calibrated = excluded.is_calibrated,
-                 build_parallelism_p50 = excluded.build_parallelism_p50,
-                 core_efficiency = excluded.core_efficiency,
-                 max_tested_cores = excluded.max_tested_cores,
-                 oversubscription_max = excluded.oversubscription_max,
-                 is_oversubscriber = excluded.is_oversubscriber,
-                 observed_mode = excluded.observed_mode,
-                 observed_pgo = excluded.observed_pgo,
-                 accelerator = excluded.accelerator,
-                 flaky_rate = excluded.flaky_rate,
-                 consecutive_clean_passes = excluded.consecutive_clean_passes,
-                 oom_rate = excluded.oom_rate,
-                 last_oom_cores = excluded.last_oom_cores,
-                 last_oom_host_mem_bytes = excluded.last_oom_host_mem_bytes,
-                 confidence = excluded.confidence,
-                 builds_since_mode_change = excluded.builds_since_mode_change,
-                 last_mode_change_at = excluded.last_mode_change_at,
-                 updated_at = excluded.updated_at",
-            params![
-                profile.pkg_key.as_str(),
-                i64::from(profile.sample_count),
-                sanitize_f64(profile.ewma_wall_sec),
-                opt_u64_to_i64("peak_commit_bytes", profile.peak_commit_bytes)?,
-                opt_u64_to_i64("p95_peak_swap_bytes", profile.p95_peak_swap_bytes)?,
-                opt_u64_to_i64("base_mem_bytes", profile.base_mem_bytes)?,
-                opt_u64_to_i64("mem_per_core_bytes", profile.mem_per_core_bytes)?,
-                profile.single_point_ref_cores.map(i64::from),
-                bool_to_int(profile.is_calibrated),
-                sanitize_opt_f64(profile.build_parallelism_p50),
-                sanitize_opt_f64(profile.core_efficiency),
-                profile.max_tested_cores.map(i64::from),
-                sanitize_opt_f64(profile.oversubscription_max),
-                bool_to_int(profile.is_oversubscriber),
-                profile.observed_mode.map(ScheduleMode::as_str),
-                bool_to_int(profile.observed_pgo),
-                profile.accelerator.as_str(),
-                sanitize_f64(profile.flaky_rate),
-                i64::from(profile.consecutive_clean_passes),
-                sanitize_f64(profile.oom_rate),
-                profile.last_oom_cores.map(i64::from),
-                opt_u64_to_i64("last_oom_host_mem_bytes", profile.last_oom_host_mem_bytes)?,
-                sanitize_f64(profile.confidence),
-                i64::from(profile.builds_since_mode_change),
-                profile.last_mode_change_at,
-                profile.updated_at,
-            ],
-        )?;
-        Ok(())
+        upsert_pkg_profile_on(&self.conn, profile)
     }
 
     pub fn get_pkg_profile(&self, pkg_key: &PkgKey) -> Result<Option<PkgProfile>, StoreError> {
-        let sql = format!("SELECT {PKG_PROFILE_COLS} FROM pkg_profiles WHERE pkg_key = ?1");
-        let row = self
-            .conn
-            .query_row(&sql, params![pkg_key.as_str()], RawPkgProfileRow::from_row)
-            .optional()?;
-        row.map(RawPkgProfileRow::into_profile).transpose()
+        get_pkg_profile_on(&self.conn, pkg_key)
     }
 
     pub fn list_all_pkg_profiles(&self) -> Result<Vec<PkgProfile>, StoreError> {
@@ -569,11 +668,7 @@ impl Store {
     }
 
     pub fn delete_pkg_profile(&self, pkg_key: &PkgKey) -> Result<bool, StoreError> {
-        let affected = self.conn.execute(
-            "DELETE FROM pkg_profiles WHERE pkg_key = ?1",
-            params![pkg_key.as_str()],
-        )?;
-        Ok(affected > 0)
+        delete_pkg_profile_on(&self.conn, pkg_key)
     }
 
     /// Atomically deletes stale `pkg_profiles` and their associated `build_samples` so stale
@@ -605,6 +700,456 @@ impl Store {
         tx.commit()?;
         Ok(profiles)
     }
+}
+
+fn sibling_logs_dir(db_path: &Path) -> PathBuf {
+    db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join("logs"))
+        .unwrap_or_else(|| PathBuf::from("logs"))
+}
+
+fn open_read_only_connection(path: &Path) -> Result<(Connection, u32), StoreError> {
+    let try_standard = || -> Result<(Connection, u32), rusqlite::Error> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.pragma_update(None, "busy_timeout", 5000i64)?;
+        let ver: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        Ok((conn, ver))
+    };
+
+    match try_standard() {
+        Ok(res) => Ok(res),
+        Err(err) if is_readonly_shm_open_error(&err) && !has_nonempty_wal_file(path) => {
+            let uri = sqlite_immutable_ro_uri(path);
+            let conn = Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_URI
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let ver = current_user_version(&conn)?;
+            Ok((conn, ver))
+        }
+        Err(err) => Err(StoreError::Sqlite(err)),
+    }
+}
+
+fn is_readonly_shm_open_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(code, _)
+            if matches!(code.code, ErrorCode::ReadOnly | ErrorCode::CannotOpen)
+    )
+}
+
+fn has_nonempty_wal_file(db_path: &Path) -> bool {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    std::fs::metadata(wal_path)
+        .map(|meta| meta.len() > 0)
+        .unwrap_or(false)
+}
+
+fn sqlite_immutable_ro_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            other => encoded.push(other),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    encoded
+}
+
+fn upsert_drv_state_on(conn: &Connection, record: &DrvStateRecord) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO drv_state (
+             drv_path, pkg_key, status, attempts,
+             last_failure_class, last_tail_hash, last_error_excerpt, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(drv_path) DO UPDATE SET
+             pkg_key = excluded.pkg_key,
+             status = excluded.status,
+             attempts = excluded.attempts,
+             last_failure_class = excluded.last_failure_class,
+             last_tail_hash = excluded.last_tail_hash,
+             last_error_excerpt = excluded.last_error_excerpt,
+             updated_at = excluded.updated_at",
+        params![
+            record.drv_path.as_str(),
+            record.pkg_key.as_str(),
+            record.status.as_str(),
+            i64::from(record.attempts),
+            record.last_failure_class.map(FailureClass::as_str),
+            record.last_tail_hash.as_deref(),
+            record.last_error_excerpt.as_deref(),
+            record.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_build_sample_on(conn: &Connection, sample: &BuildSample) -> Result<i64, StoreError> {
+    conn.execute(
+        "INSERT INTO build_samples (
+             run_id, drv_path, pkg_key, pname, version,
+             assigned_mode, mode_source, assigned_cores,
+             concurrent_jobs_start, concurrent_jobs_max,
+             wall_sec, phase_durations_json, detected_flags_json,
+             cpu_user_sec, cpu_sys_sec, build_phase_cpu_sec,
+             peak_anon_commit_bytes, peak_total_mem_bytes,
+             cgroup_memory_peak_bytes, peak_swap_bytes, peak_pids,
+             io_read_bytes, io_write_bytes,
+             attribution_source, telemetry_completeness,
+             oom_killed, oom_attribution_source, preempted,
+             exit_code, succeeded, failure_class, failed_phase,
+             retry_count, flaky_pass, pressure_band_at_start,
+             mem_avail_at_start, host_mem_total_bytes, host_threads, finished_at,
+             started_ms, finished_ms, phase_timeline_json, log_path
+         ) VALUES (
+             ?1, ?2, ?3, ?4, ?5,
+             ?6, ?7, ?8,
+             ?9, ?10,
+             ?11, ?12, ?13,
+             ?14, ?15, ?16,
+             ?17, ?18,
+             ?19, ?20, ?21,
+             ?22, ?23,
+             ?24, ?25,
+             ?26, ?27, ?28,
+             ?29, ?30, ?31, ?32,
+             ?33, ?34, ?35,
+             ?36, ?37, ?38, ?39,
+             ?40, ?41, ?42, ?43
+         )",
+        params![
+            sample.run_id,
+            sample.drv_path.as_str(),
+            sample.pkg_key.as_str(),
+            &sample.pname,
+            &sample.version,
+            sample.assigned_mode.as_str(),
+            sample.mode_source.as_str(),
+            i64::from(sample.assigned_cores),
+            i64::from(sample.concurrent_jobs_start),
+            i64::from(sample.concurrent_jobs_max),
+            sanitize_f64(sample.wall_sec),
+            &sample.phase_durations_json,
+            &sample.detected_flags_json,
+            sanitize_opt_f64(sample.cpu_user_sec),
+            sanitize_opt_f64(sample.cpu_sys_sec),
+            sanitize_opt_f64(sample.build_phase_cpu_sec),
+            opt_u64_to_i64("peak_anon_commit_bytes", sample.peak_anon_commit_bytes)?,
+            opt_u64_to_i64("peak_total_mem_bytes", sample.peak_total_mem_bytes)?,
+            opt_u64_to_i64("cgroup_memory_peak_bytes", sample.cgroup_memory_peak_bytes)?,
+            opt_u64_to_i64("peak_swap_bytes", sample.peak_swap_bytes)?,
+            sample.peak_pids.map(i64::from),
+            opt_u64_to_i64("io_read_bytes", sample.io_read_bytes)?,
+            opt_u64_to_i64("io_write_bytes", sample.io_write_bytes)?,
+            sample.attribution_source.as_str(),
+            sample.telemetry_completeness.as_str(),
+            bool_to_int(sample.oom_killed),
+            sample.oom_attribution_source.as_str(),
+            bool_to_int(sample.preempted),
+            sample.exit_code,
+            bool_to_int(sample.succeeded),
+            sample.failure_class.map(FailureClass::as_str),
+            sample.failed_phase.as_deref(),
+            i64::from(sample.retry_count),
+            bool_to_int(sample.flaky_pass),
+            sample.pressure_band_at_start.as_str(),
+            opt_u64_to_i64("mem_avail_at_start", sample.mem_avail_at_start)?,
+            opt_u64_to_i64("host_mem_total_bytes", sample.host_mem_total_bytes)?,
+            sample.host_threads.map(i64::from),
+            sample.finished_at,
+            sample.started_ms,
+            sample.finished_ms,
+            sample.phase_timeline_json.as_deref(),
+            sample.log_path.as_deref(),
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn list_all_samples_for_pkg_on(
+    conn: &Connection,
+    schema_version: u32,
+    pkg_key: &PkgKey,
+) -> Result<Vec<BuildSample>, StoreError> {
+    let cols = build_sample_cols(schema_version);
+    let sql = format!(
+        "SELECT {cols}
+         FROM build_samples
+         WHERE pkg_key = ?1
+         ORDER BY finished_at DESC, sample_id DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params![pkg_key.as_str()], RawBuildSampleRow::from_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(RawBuildSampleRow::into_sample)
+        .collect()
+}
+
+fn list_non_preempted_samples_for_pkg_on(
+    conn: &Connection,
+    schema_version: u32,
+    pkg_key: &PkgKey,
+    limit: usize,
+) -> Result<Vec<BuildSample>, StoreError> {
+    let cols = build_sample_cols(schema_version);
+    let sql = format!(
+        "SELECT {cols}
+         FROM build_samples
+         WHERE pkg_key = ?1 AND preempted = 0
+         ORDER BY finished_at DESC, sample_id DESC
+         LIMIT ?2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(
+            params![pkg_key.as_str(), usize_to_i64("limit", limit)?],
+            RawBuildSampleRow::from_row,
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.into_iter()
+        .map(RawBuildSampleRow::into_sample)
+        .collect()
+}
+
+fn delete_samples_for_pkg_on(conn: &Connection, pkg_key: &PkgKey) -> Result<usize, StoreError> {
+    let count = conn.execute(
+        "DELETE FROM build_samples WHERE pkg_key = ?1",
+        params![pkg_key.as_str()],
+    )?;
+    Ok(count)
+}
+
+fn upsert_pkg_profile_on(conn: &Connection, profile: &PkgProfile) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO pkg_profiles (
+             pkg_key, sample_count, ewma_wall_sec,
+             peak_commit_bytes, p95_peak_swap_bytes,
+             base_mem_bytes, mem_per_core_bytes, single_point_ref_cores, is_calibrated,
+             build_parallelism_p50, core_efficiency, max_tested_cores,
+             oversubscription_max, is_oversubscriber,
+             observed_mode, observed_pgo, accelerator,
+             flaky_rate, consecutive_clean_passes,
+             oom_rate, last_oom_cores, last_oom_host_mem_bytes,
+             confidence, builds_since_mode_change, last_mode_change_at, updated_at
+         ) VALUES (
+             ?1, ?2, ?3,
+             ?4, ?5,
+             ?6, ?7, ?8, ?9,
+             ?10, ?11, ?12,
+             ?13, ?14,
+             ?15, ?16, ?17,
+             ?18, ?19,
+             ?20, ?21, ?22,
+             ?23, ?24, ?25, ?26
+         )
+         ON CONFLICT(pkg_key) DO UPDATE SET
+             sample_count = excluded.sample_count,
+             ewma_wall_sec = excluded.ewma_wall_sec,
+             peak_commit_bytes = excluded.peak_commit_bytes,
+             p95_peak_swap_bytes = excluded.p95_peak_swap_bytes,
+             base_mem_bytes = excluded.base_mem_bytes,
+             mem_per_core_bytes = excluded.mem_per_core_bytes,
+             single_point_ref_cores = excluded.single_point_ref_cores,
+             is_calibrated = excluded.is_calibrated,
+             build_parallelism_p50 = excluded.build_parallelism_p50,
+             core_efficiency = excluded.core_efficiency,
+             max_tested_cores = excluded.max_tested_cores,
+             oversubscription_max = excluded.oversubscription_max,
+             is_oversubscriber = excluded.is_oversubscriber,
+             observed_mode = excluded.observed_mode,
+             observed_pgo = excluded.observed_pgo,
+             accelerator = excluded.accelerator,
+             flaky_rate = excluded.flaky_rate,
+             consecutive_clean_passes = excluded.consecutive_clean_passes,
+             oom_rate = excluded.oom_rate,
+             last_oom_cores = excluded.last_oom_cores,
+             last_oom_host_mem_bytes = excluded.last_oom_host_mem_bytes,
+             confidence = excluded.confidence,
+             builds_since_mode_change = excluded.builds_since_mode_change,
+             last_mode_change_at = excluded.last_mode_change_at,
+             updated_at = excluded.updated_at",
+        params![
+            profile.pkg_key.as_str(),
+            i64::from(profile.sample_count),
+            sanitize_f64(profile.ewma_wall_sec),
+            opt_u64_to_i64("peak_commit_bytes", profile.peak_commit_bytes)?,
+            opt_u64_to_i64("p95_peak_swap_bytes", profile.p95_peak_swap_bytes)?,
+            opt_u64_to_i64("base_mem_bytes", profile.base_mem_bytes)?,
+            opt_u64_to_i64("mem_per_core_bytes", profile.mem_per_core_bytes)?,
+            profile.single_point_ref_cores.map(i64::from),
+            bool_to_int(profile.is_calibrated),
+            sanitize_opt_f64(profile.build_parallelism_p50),
+            sanitize_opt_f64(profile.core_efficiency),
+            profile.max_tested_cores.map(i64::from),
+            sanitize_opt_f64(profile.oversubscription_max),
+            bool_to_int(profile.is_oversubscriber),
+            profile.observed_mode.map(ScheduleMode::as_str),
+            bool_to_int(profile.observed_pgo),
+            profile.accelerator.as_str(),
+            sanitize_f64(profile.flaky_rate),
+            i64::from(profile.consecutive_clean_passes),
+            sanitize_f64(profile.oom_rate),
+            profile.last_oom_cores.map(i64::from),
+            opt_u64_to_i64("last_oom_host_mem_bytes", profile.last_oom_host_mem_bytes)?,
+            sanitize_f64(profile.confidence),
+            i64::from(profile.builds_since_mode_change),
+            profile.last_mode_change_at,
+            profile.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn get_pkg_profile_on(
+    conn: &Connection,
+    pkg_key: &PkgKey,
+) -> Result<Option<PkgProfile>, StoreError> {
+    let sql = format!("SELECT {PKG_PROFILE_COLS} FROM pkg_profiles WHERE pkg_key = ?1");
+    let row = conn
+        .query_row(&sql, params![pkg_key.as_str()], RawPkgProfileRow::from_row)
+        .optional()?;
+    row.map(RawPkgProfileRow::into_profile).transpose()
+}
+
+fn delete_pkg_profile_on(conn: &Connection, pkg_key: &PkgKey) -> Result<bool, StoreError> {
+    let affected = conn.execute(
+        "DELETE FROM pkg_profiles WHERE pkg_key = ?1",
+        params![pkg_key.as_str()],
+    )?;
+    Ok(affected > 0)
+}
+
+fn insert_run_telemetry_on(
+    conn: &Connection,
+    sample: &RunTelemetrySample,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO run_telemetry (
+             run_id, t_ms, pressure_band, active_jobs, cores_used, core_budget,
+             mem_avail_bytes, effective_ram_bytes, admit_budget_bytes,
+             arc_size_bytes, arc_reclaim_bytes, disk_swap_used, zram_used,
+             psi_mem_some10, psi_mem_full10, psi_io_full10, cpu_busy_ratio
+         ) VALUES (
+             ?1, ?2, ?3, ?4, ?5, ?6,
+             ?7, ?8, ?9,
+             ?10, ?11, ?12, ?13,
+             ?14, ?15, ?16, ?17
+         )",
+        params![
+            sample.run_id,
+            sample.timestamp_ms,
+            sample.pressure_band.as_str(),
+            i64::from(sample.active_jobs),
+            i64::from(sample.cores_used),
+            i64::from(sample.core_budget),
+            u64_to_i64("mem_avail_bytes", sample.mem_avail_bytes)?,
+            u64_to_i64("effective_ram_bytes", sample.effective_ram_bytes)?,
+            u64_to_i64("admit_budget_bytes", sample.admit_budget_bytes)?,
+            opt_u64_to_i64("arc_size_bytes", sample.arc_size_bytes)?,
+            opt_u64_to_i64("arc_reclaim_bytes", sample.arc_reclaim_bytes)?,
+            u64_to_i64("disk_swap_used", sample.disk_swap_used_bytes)?,
+            u64_to_i64("zram_used", sample.zram_used_bytes)?,
+            sanitize_f64(sample.psi_mem_some10),
+            sanitize_f64(sample.psi_mem_full10),
+            sanitize_f64(sample.psi_io_full10),
+            sanitize_opt_f64(sample.cpu_busy_ratio),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Prunes whole runs from `run_telemetry` whose newest sample is older than `retention_days`
+/// or that fall outside the newest `keep_newest_runs` runs.
+fn prune_run_telemetry_on(
+    conn: &Connection,
+    now_unix: i64,
+    retention_days: u64,
+    keep_newest_runs: usize,
+) -> Result<usize, StoreError> {
+    let cutoff_ms = cutoff_unix_days_ago(now_unix, retention_days).saturating_mul(1000);
+    let keep_runs = usize_to_i64("keep_newest_runs", keep_newest_runs)?;
+    let count = conn.execute(
+        "DELETE FROM run_telemetry
+         WHERE run_id NOT IN (
+             SELECT run_id
+             FROM run_telemetry
+             GROUP BY run_id
+             HAVING MAX(t_ms) >= ?1
+             ORDER BY MAX(t_ms) DESC, run_id DESC
+             LIMIT ?2
+         )",
+        params![cutoff_ms, keep_runs],
+    )?;
+    Ok(count)
+}
+
+/// Prunes regular `.log` files in `logs_dir` older than `retention_days` or exceeding
+/// `max_files` newest files. Symlinks, subdirectories, and non-`.log` files are ignored.
+pub fn prune_failure_logs(
+    logs_dir: &Path,
+    now_unix: i64,
+    retention_days: u64,
+    max_files: usize,
+) -> std::io::Result<usize> {
+    if !logs_dir.is_dir() {
+        return Ok(0);
+    }
+
+    let cutoff_unix = cutoff_unix_days_ago(now_unix, retention_days);
+    let mut entries: Vec<(i64, String, PathBuf)> = Vec::new();
+
+    for entry in std::fs::read_dir(logs_dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("log") {
+            continue;
+        }
+        let mtime_unix = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let name = entry.file_name().to_string_lossy().into_owned();
+        entries.push((mtime_unix, name, path));
+    }
+
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut removed = 0usize;
+    for (idx, (mtime_unix, _, path)) in entries.into_iter().enumerate() {
+        if mtime_unix < cutoff_unix || idx >= max_files {
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    Ok(removed)
 }
 
 fn mark_stale_runs_crashed_on(conn: &Connection, now_unix: i64) -> Result<usize, StoreError> {
@@ -666,14 +1211,15 @@ fn usize_to_i64(column: &'static str, v: usize) -> Result<i64, StoreError> {
     })
 }
 
-fn opt_u64_to_i64(column: &'static str, v: Option<u64>) -> Result<Option<i64>, StoreError> {
-    v.map(|n| {
-        i64::try_from(n).map_err(|_| StoreError::IntegerRange {
-            column,
-            value: n.to_string(),
-        })
+fn u64_to_i64(column: &'static str, v: u64) -> Result<i64, StoreError> {
+    i64::try_from(v).map_err(|_| StoreError::IntegerRange {
+        column,
+        value: v.to_string(),
     })
-    .transpose()
+}
+
+fn opt_u64_to_i64(column: &'static str, v: Option<u64>) -> Result<Option<i64>, StoreError> {
+    v.map(|n| u64_to_i64(column, n)).transpose()
 }
 
 fn i64_to_u64(column: &'static str, v: i64) -> Result<u64, StoreError> {
@@ -839,6 +1385,10 @@ struct RawBuildSampleRow {
     host_mem_total_bytes: Option<i64>,
     host_threads: Option<i64>,
     finished_at: i64,
+    started_ms: Option<i64>,
+    finished_ms: Option<i64>,
+    phase_timeline_json: Option<String>,
+    log_path: Option<String>,
 }
 
 impl RawBuildSampleRow {
@@ -884,6 +1434,10 @@ impl RawBuildSampleRow {
             host_mem_total_bytes: row.get(37)?,
             host_threads: row.get(38)?,
             finished_at: row.get(39)?,
+            started_ms: row.get(40)?,
+            finished_ms: row.get(41)?,
+            phase_timeline_json: row.get(42)?,
+            log_path: row.get(43)?,
         })
     }
 
@@ -945,6 +1499,76 @@ impl RawBuildSampleRow {
             )?,
             host_threads: opt_i64_to_u16("host_threads", self.host_threads)?,
             finished_at: self.finished_at,
+            started_ms: self.started_ms,
+            finished_ms: self.finished_ms,
+            phase_timeline_json: self.phase_timeline_json,
+            log_path: self.log_path,
+        })
+    }
+}
+
+struct RawRunTelemetryRow {
+    run_id: i64,
+    timestamp_ms: i64,
+    pressure_band: String,
+    active_jobs: i64,
+    cores_used: i64,
+    core_budget: i64,
+    mem_avail_bytes: i64,
+    effective_ram_bytes: i64,
+    admit_budget_bytes: i64,
+    arc_size_bytes: Option<i64>,
+    arc_reclaim_bytes: Option<i64>,
+    disk_swap_used: i64,
+    zram_used: i64,
+    psi_mem_some10: f64,
+    psi_mem_full10: f64,
+    psi_io_full10: f64,
+    cpu_busy_ratio: Option<f64>,
+}
+
+impl RawRunTelemetryRow {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            run_id: row.get(0)?,
+            timestamp_ms: row.get(1)?,
+            pressure_band: row.get(2)?,
+            active_jobs: row.get(3)?,
+            cores_used: row.get(4)?,
+            core_budget: row.get(5)?,
+            mem_avail_bytes: row.get(6)?,
+            effective_ram_bytes: row.get(7)?,
+            admit_budget_bytes: row.get(8)?,
+            arc_size_bytes: row.get(9)?,
+            arc_reclaim_bytes: row.get(10)?,
+            disk_swap_used: row.get(11)?,
+            zram_used: row.get(12)?,
+            psi_mem_some10: row.get(13)?,
+            psi_mem_full10: row.get(14)?,
+            psi_io_full10: row.get(15)?,
+            cpu_busy_ratio: row.get(16)?,
+        })
+    }
+
+    fn into_sample(self) -> Result<RunTelemetrySample, StoreError> {
+        Ok(RunTelemetrySample {
+            run_id: self.run_id,
+            timestamp_ms: self.timestamp_ms,
+            pressure_band: PressureBand::from_str(&self.pressure_band)?,
+            active_jobs: i64_to_u16("active_jobs", self.active_jobs)?,
+            cores_used: i64_to_u16("cores_used", self.cores_used)?,
+            core_budget: i64_to_u16("core_budget", self.core_budget)?,
+            mem_avail_bytes: i64_to_u64("mem_avail_bytes", self.mem_avail_bytes)?,
+            effective_ram_bytes: i64_to_u64("effective_ram_bytes", self.effective_ram_bytes)?,
+            admit_budget_bytes: i64_to_u64("admit_budget_bytes", self.admit_budget_bytes)?,
+            arc_size_bytes: opt_i64_to_u64("arc_size_bytes", self.arc_size_bytes)?,
+            arc_reclaim_bytes: opt_i64_to_u64("arc_reclaim_bytes", self.arc_reclaim_bytes)?,
+            disk_swap_used_bytes: i64_to_u64("disk_swap_used", self.disk_swap_used)?,
+            zram_used_bytes: i64_to_u64("zram_used", self.zram_used)?,
+            psi_mem_some10: self.psi_mem_some10,
+            psi_mem_full10: self.psi_mem_full10,
+            psi_io_full10: self.psi_io_full10,
+            cpu_busy_ratio: self.cpu_busy_ratio,
         })
     }
 }
@@ -1110,6 +1734,12 @@ mod tests {
             host_mem_total_bytes: Some(256 * GIB),
             host_threads: Some(32),
             finished_at,
+            started_ms: Some((finished_at - 342) * 1000),
+            finished_ms: Some(finished_at * 1000),
+            phase_timeline_json: Some(
+                r#"[{"phase":"unpackPhase","start_ms":1000,"dur_ms":2100}]"#.into(),
+            ),
+            log_path: None,
         }
     }
 
@@ -1178,9 +1808,9 @@ mod tests {
         assert!(matches!(
             err,
             StoreError::UnsupportedSchemaVersion {
-                found: 2,
-                max_supported: 1
-            }
+                found,
+                max_supported,
+            } if found == CURRENT_SCHEMA_VERSION + 1 && max_supported == CURRENT_SCHEMA_VERSION
         ));
     }
 
@@ -1427,5 +2057,311 @@ mod tests {
         assert_eq!(mixed.len(), 24);
         assert_eq!(mixed.first().unwrap().finished_at, recent_base + 9);
         assert_eq!(mixed.last().unwrap().finished_at, old_base + 6);
+    }
+
+    fn telemetry_fixture(run_id: i64, timestamp_ms: i64, band: PressureBand) -> RunTelemetrySample {
+        RunTelemetrySample {
+            run_id,
+            timestamp_ms,
+            pressure_band: band,
+            active_jobs: 2,
+            cores_used: 16,
+            core_budget: 28,
+            mem_avail_bytes: 64 * GIB,
+            effective_ram_bytes: 80 * GIB,
+            admit_budget_bytes: 50 * GIB,
+            arc_size_bytes: Some(32 * GIB),
+            arc_reclaim_bytes: Some(24 * GIB),
+            disk_swap_used_bytes: 2 * GIB,
+            zram_used_bytes: 0,
+            psi_mem_some10: 1.25,
+            psi_mem_full10: 0.1,
+            psi_io_full10: 2.5,
+            cpu_busy_ratio: Some(0.62),
+        }
+    }
+
+    #[test]
+    fn migrates_v1_database_in_place_and_supports_v1_read_only_access() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy_v1.db");
+
+        // Build an authentic schema v1 database directly from 0001_init.sql.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(include_str!("../../migrations/0001_init.sql"))
+                .unwrap();
+            conn.pragma_update(None, "user_version", 1u32).unwrap();
+            conn.execute(
+                "INSERT INTO runs (flake_ref, target_host, action, top_drv, started_at, finished_at, outcome)
+                 VALUES ('.#workstation', NULL, 'build', '/nix/store/00000000000000000000000000000000-top.drv', 1000, 1100, 'succeeded')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO build_samples (
+                     run_id, drv_path, pkg_key, pname, version,
+                     assigned_mode, mode_source, assigned_cores,
+                     concurrent_jobs_start, concurrent_jobs_max,
+                     wall_sec, phase_durations_json, detected_flags_json,
+                     attribution_source, telemetry_completeness,
+                     oom_killed, oom_attribution_source, preempted,
+                     exit_code, succeeded, retry_count, flaky_pass,
+                     pressure_band_at_start, finished_at
+                 ) VALUES (
+                     1, '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-legacy-1.0.drv', 'legacy', 'legacy', '1.0',
+                     'parallel', 'default', 8,
+                     1, 1,
+                     42.5, '{\"buildPhase\":40.0}', '{}',
+                     'cgroup_v2', 'full',
+                     0, 'none', 0,
+                     0, 1, 0, 0,
+                     'green', 1080
+                 )",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Opening strictly read-only must succeed on v1 without migrating or failing on missing v2 cols.
+        {
+            let ro = Store::open_read_only(&db_path).unwrap().unwrap();
+            assert_eq!(ro.schema_version().unwrap(), 1);
+            let samples = ro.list_samples_for_run(1).unwrap();
+            assert_eq!(samples.len(), 1);
+            assert_eq!(samples[0].pkg_key.as_str(), "legacy");
+            assert_eq!(samples[0].started_ms, None);
+            assert_eq!(samples[0].finished_ms, None);
+            assert_eq!(samples[0].phase_timeline_json, None);
+            assert_eq!(samples[0].log_path, None);
+            assert!(ro.list_telemetry_for_run(1).unwrap().is_empty());
+        }
+
+        // Opening read-write migrates v1 -> v2 safely in place while preserving existing rows.
+        let mut store = Store::open(&db_path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let legacy_samples = store.list_samples_for_run(1).unwrap();
+        assert_eq!(legacy_samples.len(), 1);
+        assert_eq!(legacy_samples[0].wall_sec, 42.5);
+        assert_eq!(legacy_samples[0].started_ms, None);
+
+        // New v2 rows and telemetry now persist cleanly on the migrated DB.
+        let mut v2_sample = sample_fixture("modern", Some(1), 1200);
+        v2_sample.log_path = Some("/tmp/run-1-modern.log".into());
+        store.insert_build_sample(&v2_sample).unwrap();
+        store
+            .insert_run_telemetry_batch(&[telemetry_fixture(1, 1_050_000, PressureBand::Green)])
+            .unwrap();
+
+        let all_samples = store.list_samples_for_run(1).unwrap();
+        assert_eq!(all_samples.len(), 2);
+        assert_eq!(
+            all_samples[1].log_path.as_deref(),
+            Some("/tmp/run-1-modern.log")
+        );
+        let tel = store.list_telemetry_for_run(1).unwrap();
+        assert_eq!(tel.len(), 1);
+        assert_eq!(tel[0].cores_used, 16);
+    }
+
+    #[test]
+    fn telemetry_batch_and_retention_prunes_by_age_and_run_cap() {
+        let dir = TempDir::new().unwrap();
+        let mut store = Store::open(&dir.path().join("state.db")).unwrap();
+        let top = DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-top.drv");
+
+        let day = 86_400_i64;
+        let now = 100 * day;
+
+        // 1 old run (> 30 days ago) with 2 telemetry points.
+        let old_run = store
+            .create_run(".#host", None, ActivateAction::Build, &top, 10 * day)
+            .unwrap();
+        store
+            .insert_run_telemetry_batch(&[
+                telemetry_fixture(old_run, 10 * day * 1000, PressureBand::Green),
+                telemetry_fixture(old_run, (10 * day + 5) * 1000, PressureBand::Yellow),
+            ])
+            .unwrap();
+
+        // 25 recent runs (within last 25 days), each with 2 points.
+        let mut recent_runs = Vec::new();
+        for idx in 0..25_i64 {
+            let started = (75 + idx) * day;
+            let rid = store
+                .create_run(".#host", None, ActivateAction::Build, &top, started)
+                .unwrap();
+            store
+                .insert_run_telemetry_batch(&[
+                    telemetry_fixture(rid, started * 1000, PressureBand::Green),
+                    telemetry_fixture(rid, (started + 2) * 1000, PressureBand::Green),
+                ])
+                .unwrap();
+            recent_runs.push(rid);
+        }
+
+        // Maintenance should drop the 1 old run (2 rows) + oldest 5 recent runs (10 rows) = 12 rows.
+        let report = store.run_startup_maintenance(now).unwrap();
+        assert_eq!(report.pruned_telemetry_rows, 12);
+        assert!(store.list_telemetry_for_run(old_run).unwrap().is_empty());
+        for &dropped in &recent_runs[..5] {
+            assert!(store.list_telemetry_for_run(dropped).unwrap().is_empty());
+        }
+        for &kept in &recent_runs[5..] {
+            assert_eq!(store.list_telemetry_for_run(kept).unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn prune_failure_logs_enforces_age_and_count_caps_and_skips_non_logs() {
+        let dir = TempDir::new().unwrap();
+        let logs_dir = dir.path().join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+
+        // Non-.log file and subdirectory must never be deleted.
+        let keep_txt = logs_dir.join("notes.txt");
+        std::fs::write(&keep_txt, "keep me").unwrap();
+        let sub_dir = logs_dir.join("nested.log");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        // Create 5 `.log` files with current mtime and cap at 3.
+        for i in 0..5 {
+            std::fs::write(logs_dir.join(format!("run-1-pkg-{i:02}.log")), "err").unwrap();
+        }
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let pruned = prune_failure_logs(&logs_dir, now_unix, 30, 3).unwrap();
+        assert_eq!(pruned, 2);
+        assert!(keep_txt.exists());
+        assert!(sub_dir.is_dir());
+
+        // Simulating a future clock >30 days ahead removes the remaining 3 `.log` files.
+        let pruned_old = prune_failure_logs(&logs_dir, now_unix + 31 * 86_400, 30, 100).unwrap();
+        assert_eq!(pruned_old, 3);
+        assert!(keep_txt.exists());
+        assert!(sub_dir.is_dir());
+    }
+
+    #[test]
+    fn open_read_only_falls_back_cleanly_in_readonly_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let ro_dir = dir.path().join("readonly");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let db_path = ro_dir.join("state.db");
+
+        {
+            let store = Store::open(&db_path).unwrap();
+            store
+                .insert_build_sample(&sample_fixture("ro-dir-pkg", None, 1000))
+                .unwrap();
+            // Switch to DELETE journal mode / checkpoint so no active -wal remains on close.
+            store
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap();
+        }
+        let _ = std::fs::remove_file(ro_dir.join("state.db-wal"));
+        let _ = std::fs::remove_file(ro_dir.join("state.db-shm"));
+
+        // Make directory read-only so SQLite cannot create `-shm`.
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_result = Store::open_read_only(&db_path);
+        let sample_count = ro_result
+            .as_ref()
+            .ok()
+            .and_then(|opt| opt.as_ref())
+            .map(|s| {
+                s.list_samples_for_pkg(&PkgKey::from("ro-dir-pkg"), 10)
+                    .unwrap()
+                    .len()
+            });
+        // Restore permissions before asserting so TempDir cleanup always succeeds.
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            ro_result.is_ok(),
+            "open_read_only failed: {:?}",
+            ro_result.err()
+        );
+        assert_eq!(sample_count, Some(1));
+    }
+
+    #[test]
+    fn commit_build_completion_updates_state_sample_and_profile_atomically() {
+        let mut store = Store::open_in_memory().unwrap();
+        let drv = DrvPath::from("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-atomic-1.0.drv");
+        let state = DrvStateRecord {
+            drv_path: drv.clone(),
+            pkg_key: PkgKey::from("atomic"),
+            status: DrvStateStatus::Realized,
+            attempts: 1,
+            last_failure_class: None,
+            last_tail_hash: None,
+            last_error_excerpt: None,
+            updated_at: 1200,
+        };
+        let mut sample = sample_fixture("atomic", None, 1200);
+        sample.drv_path = drv.clone();
+
+        let updated = store
+            .commit_build_completion(
+                Some(&state),
+                &sample,
+                12,
+                Some(|window: &[BuildSample]| PkgProfile {
+                    pkg_key: PkgKey::from("atomic"),
+                    sample_count: window.len() as u32,
+                    ewma_wall_sec: window[0].wall_sec,
+                    peak_commit_bytes: window[0].peak_total_mem_bytes,
+                    p95_peak_swap_bytes: window[0].peak_swap_bytes,
+                    base_mem_bytes: None,
+                    mem_per_core_bytes: None,
+                    single_point_ref_cores: Some(window[0].assigned_cores),
+                    is_calibrated: false,
+                    build_parallelism_p50: None,
+                    core_efficiency: None,
+                    max_tested_cores: Some(window[0].assigned_cores),
+                    oversubscription_max: None,
+                    is_oversubscriber: false,
+                    observed_mode: Some(ScheduleMode::Parallel),
+                    observed_pgo: false,
+                    accelerator: Accelerator::None,
+                    flaky_rate: 0.0,
+                    consecutive_clean_passes: 1,
+                    oom_rate: 0.0,
+                    last_oom_cores: None,
+                    last_oom_host_mem_bytes: None,
+                    confidence: 0.33,
+                    builds_since_mode_change: 1,
+                    last_mode_change_at: None,
+                    updated_at: 1200,
+                }),
+            )
+            .unwrap();
+
+        assert!(updated.is_some());
+        assert_eq!(store.get_drv_state(&drv).unwrap(), Some(state));
+        assert_eq!(
+            store
+                .list_samples_for_pkg(&PkgKey::from("atomic"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .get_pkg_profile(&PkgKey::from("atomic"))
+                .unwrap()
+                .unwrap()
+                .sample_count,
+            1
+        );
     }
 }
