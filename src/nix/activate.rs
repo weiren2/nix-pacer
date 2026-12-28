@@ -637,7 +637,7 @@ mod tests {
             target_host: None,
             steps: vec![CommandStep {
                 program: "/bin/sh".to_owned(),
-                args: vec!["-c".to_owned(), "trap '' TERM; sleep 60".to_owned()],
+                args: vec!["-c".to_owned(), "trap '' TERM; exec sleep 60".to_owned()],
                 description: "ignore-sigterm step".to_owned(),
             }],
         };

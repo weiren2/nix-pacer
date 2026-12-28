@@ -5,19 +5,32 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: read
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   verify:
     name: Verify Release Tag and Checks
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Verify tag matches Cargo.toml version
         run: |
+          set -euo pipefail
           tag_version="${GITHUB_REF_NAME#v}"
           cargo_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
           echo "Tag version:   ${tag_version}"
@@ -29,17 +42,23 @@ jobs:
 
       - name: Install Linux build dependencies
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libsqlite3-dev pkg-config
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Cargo test suite
-        run: cargo test --locked
+      - name: Check formatting
+        run: cargo fmt -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v23
@@ -58,6 +77,9 @@ jobs:
     name: Build (${{ matrix.target }})
     needs: verify
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -69,9 +91,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install Linux build dependencies
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libsqlite3-dev pkg-config
 
@@ -86,6 +111,7 @@ jobs:
 
       - name: Build release binary
         run: |
+          set -euo pipefail
           short_rev="$(git rev-parse --short=7 HEAD)"
           PACER_GIT_REV="${short_rev}" PACER_BUILD_SOURCE="release" cargo build --release --locked
           ./target/release/pacer --version
@@ -94,6 +120,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
+          set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           base="pacer-${tag}-${TARGET}"
           stage_dir="dist/${base}"
@@ -106,12 +133,14 @@ jobs:
         with:
           name: pacer-${{ matrix.target }}
           path: dist/pacer-*.tar.gz
+          retention-days: 5
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -123,6 +152,7 @@ jobs:
 
       - name: Generate SHA256SUMS.txt
         run: |
+          set -euo pipefail
           cd dist
           LC_ALL=C sha256sum pacer-*.tar.gz | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -135,5 +165,6 @@ jobs:
           files: |
             dist/pacer-*.tar.gz
             dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}

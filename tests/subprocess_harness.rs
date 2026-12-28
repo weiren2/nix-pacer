@@ -1,7 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::{Child, Command as StdCommand, Stdio};
 use std::time::Duration;
 
 use pacer::nix::{
@@ -28,6 +27,10 @@ fn fake_nix_fixture() -> PathBuf {
 
 /// Creates a per-test executable wrapper setting environment variables before `exec`ing
 /// `fake-nix.sh`, keeping parallel tests isolated without mutating process-global env vars.
+///
+/// Writes and `chmod`s the script inside a short-lived child `/bin/sh` so the multi-threaded test
+/// process never holds an `O_WRONLY` file descriptor on the wrapper's inode (preventing Linux
+/// `ETXTBSY` races when sibling test threads `fork`/`exec` concurrently).
 fn write_fake_nix_wrapper(dir: &Path, name: &str, env_vars: &[(&str, String)]) -> PathBuf {
     let wrapper = dir.join(name);
     let mut script = String::from("#!/bin/sh\nset -eu\n");
@@ -39,11 +42,44 @@ fn write_fake_nix_wrapper(dir: &Path, name: &str, env_vars: &[(&str, String)]) -
     let fixture_escaped = fixture.to_string_lossy().replace('\'', "'\"'\"'");
     script.push_str(&format!("exec /bin/sh '{fixture_escaped}' \"$@\"\n"));
 
-    std::fs::write(&wrapper, script).unwrap();
-    let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&wrapper, perms).unwrap();
+    let status = StdCommand::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$WRAPPER_CONTENT\" > \"$1\" && chmod 0755 \"$1\"",
+            "sh",
+            wrapper.to_str().expect("wrapper path is valid UTF-8"),
+        ])
+        .env("WRAPPER_CONTENT", &script)
+        .stdin(Stdio::null())
+        .status()
+        .expect("failed to spawn /bin/sh to write fake-nix wrapper");
+    assert!(
+        status.success(),
+        "failed to write fake-nix wrapper {}",
+        wrapper.display()
+    );
     wrapper
+}
+
+struct ChildKillGuard(Option<Child>);
+
+impl ChildKillGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn child_mut(&mut self) -> &mut Child {
+        self.0.as_mut().expect("child still owned")
+    }
+}
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 fn process_alive(pid: i32) -> bool {
@@ -313,14 +349,17 @@ async fn end_to_end_streaming_phase_timing_out_link_and_sibling_filtering() {
 async fn check_trusted_user_handles_polymorphic_int_bool_and_store_ping_fallback() {
     let tmp = TempDir::new().unwrap();
 
-    // `store info --json` returning integer `1`.
+    // `store info --json` returning integer `1` (ping disabled so fallback cannot mask info).
     let bin_int_1 = write_fake_nix_wrapper(
         tmp.path(),
         "fake-trust-int-1",
-        &[(
-            "FAKE_NIX_STORE_INFO_JSON",
-            r#"{"storeDir":"/nix/store","trusted":1,"url":"daemon"}"#.to_owned(),
-        )],
+        &[
+            (
+                "FAKE_NIX_STORE_INFO_JSON",
+                r#"{"storeDir":"/nix/store","trusted":1,"url":"daemon"}"#.to_owned(),
+            ),
+            ("FAKE_NIX_STORE_PING_FAIL", "1".to_owned()),
+        ],
     );
     assert_eq!(
         RealNixBackend::new()
@@ -335,10 +374,13 @@ async fn check_trusted_user_handles_polymorphic_int_bool_and_store_ping_fallback
     let bin_bool_true = write_fake_nix_wrapper(
         tmp.path(),
         "fake-trust-bool-true",
-        &[(
-            "FAKE_NIX_STORE_INFO_JSON",
-            r#"{"storeDir":"/nix/store","trusted":true,"url":"daemon"}"#.to_owned(),
-        )],
+        &[
+            (
+                "FAKE_NIX_STORE_INFO_JSON",
+                r#"{"storeDir":"/nix/store","trusted":true,"url":"daemon"}"#.to_owned(),
+            ),
+            ("FAKE_NIX_STORE_PING_FAIL", "1".to_owned()),
+        ],
     );
     assert_eq!(
         RealNixBackend::new()
@@ -353,37 +395,45 @@ async fn check_trusted_user_handles_polymorphic_int_bool_and_store_ping_fallback
     let bin_int_0 = write_fake_nix_wrapper(
         tmp.path(),
         "fake-trust-int-0",
-        &[(
-            "FAKE_NIX_STORE_INFO_JSON",
-            r#"{"storeDir":"/nix/store","trusted":0,"url":"daemon"}"#.to_owned(),
-        )],
+        &[
+            (
+                "FAKE_NIX_STORE_INFO_JSON",
+                r#"{"storeDir":"/nix/store","trusted":0,"url":"daemon"}"#.to_owned(),
+            ),
+            ("FAKE_NIX_STORE_PING_FAIL", "1".to_owned()),
+        ],
     );
-    assert!(matches!(
-        RealNixBackend::new()
-            .with_nix_bin(&bin_int_0)
-            .check_trusted_user()
-            .await
-            .unwrap(),
-        TrustStatus::Untrusted { .. }
-    ));
+    let status = RealNixBackend::new()
+        .with_nix_bin(&bin_int_0)
+        .check_trusted_user()
+        .await
+        .unwrap();
+    assert!(
+        matches!(status, TrustStatus::Untrusted { .. }),
+        "expected Untrusted for trusted=0, got {status:?}"
+    );
 
     // `store info --json` returning boolean `false` -> Untrusted.
     let bin_bool_false = write_fake_nix_wrapper(
         tmp.path(),
         "fake-trust-bool-false",
-        &[(
-            "FAKE_NIX_STORE_INFO_JSON",
-            r#"{"storeDir":"/nix/store","trusted":false,"url":"daemon"}"#.to_owned(),
-        )],
+        &[
+            (
+                "FAKE_NIX_STORE_INFO_JSON",
+                r#"{"storeDir":"/nix/store","trusted":false,"url":"daemon"}"#.to_owned(),
+            ),
+            ("FAKE_NIX_STORE_PING_FAIL", "1".to_owned()),
+        ],
     );
-    assert!(matches!(
-        RealNixBackend::new()
-            .with_nix_bin(&bin_bool_false)
-            .check_trusted_user()
-            .await
-            .unwrap(),
-        TrustStatus::Untrusted { .. }
-    ));
+    let status = RealNixBackend::new()
+        .with_nix_bin(&bin_bool_false)
+        .check_trusted_user()
+        .await
+        .unwrap();
+    assert!(
+        matches!(status, TrustStatus::Untrusted { .. }),
+        "expected Untrusted for trusted=false, got {status:?}"
+    );
 
     // `store info` unsupported -> falls back to `store ping --json` (`trusted: true`).
     let arg_log = tmp.path().join("fallback_args.log");
@@ -441,14 +491,15 @@ async fn check_trusted_user_handles_polymorphic_int_bool_and_store_ping_fallback
             ("FAKE_NIX_STORE_PING_FAIL", "1".to_owned()),
         ],
     );
-    assert!(matches!(
-        RealNixBackend::new()
-            .with_nix_bin(&bin_both_fail)
-            .check_trusted_user()
-            .await
-            .unwrap(),
-        TrustStatus::Unknown(_)
-    ));
+    let status = RealNixBackend::new()
+        .with_nix_bin(&bin_both_fail)
+        .check_trusted_user()
+        .await
+        .unwrap();
+    assert!(
+        matches!(status, TrustStatus::Unknown(_)),
+        "expected Unknown when both store info and store ping fail, got {status:?}"
+    );
 }
 
 #[tokio::test]
@@ -1199,12 +1250,14 @@ fn run_lock_enforces_cross_process_contention_and_cloexec() {
         .unwrap();
     assert!(contender_status.success());
 
-    let mut sleeper = StdCommand::new("/bin/sh")
-        .args(["-c", "printf 'EXEC_OK\\n'; sleep 30"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut sleeper_out = BufReader::new(sleeper.stdout.take().unwrap());
+    let mut sleeper = ChildKillGuard::new(
+        StdCommand::new("/bin/sh")
+            .args(["-c", "printf 'EXEC_OK\\n'; exec sleep 30"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut sleeper_out = BufReader::new(sleeper.child_mut().stdout.take().unwrap());
     let mut exec_line = String::new();
     sleeper_out.read_line(&mut exec_line).unwrap();
     assert_eq!(exec_line.trim(), "EXEC_OK");
@@ -1216,8 +1269,7 @@ fn run_lock_enforces_cross_process_contention_and_cloexec() {
     assert_eq!(reacquired.info().flake_ref, ".#after-cloexec");
     reacquired.release().unwrap();
 
-    let _ = sleeper.kill();
-    let _ = sleeper.wait();
+    drop(sleeper);
 }
 
 #[tokio::test]
@@ -1355,10 +1407,13 @@ async fn untrusted_user_compile_failure_and_force_cancellable_eval_and_prefetch(
     let untrusted_bin = write_fake_nix_wrapper(
         tmp.path(),
         "fake-nix-untrusted",
-        &[(
-            "FAKE_NIX_STORE_INFO_JSON",
-            r#"{"storeDir":"/nix/store","trusted":0,"url":"daemon"}"#.to_owned(),
-        )],
+        &[
+            (
+                "FAKE_NIX_STORE_INFO_JSON",
+                r#"{"storeDir":"/nix/store","trusted":0,"url":"daemon"}"#.to_owned(),
+            ),
+            ("FAKE_NIX_STORE_PING_FAIL", "1".to_owned()),
+        ],
     );
     let untrusted_backend = RealNixBackend::new().with_nix_bin(&untrusted_bin);
     let trust = untrusted_backend.check_trusted_user().await.unwrap();
