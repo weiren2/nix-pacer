@@ -52,6 +52,9 @@ pub fn decide_retry(input: &RetryDecisionInput<'_>) -> RetryDecision {
         FailureClass::DiskFull => RetryDecision::AbortAll {
             reason: "disk full (ENOSPC); halting all scheduling",
         },
+        FailureClass::StorePathMissing => RetryDecision::AbortAll {
+            reason: "derivation or store path vanished mid-run (likely garbage collected); halting scheduling",
+        },
         FailureClass::DeterministicCompile => RetryDecision::FailPermanent {
             reason: "deterministic compile/packaging error (0 retries)",
         },
@@ -209,6 +212,20 @@ mod tests {
             decide_retry(&input),
             RetryDecision::AbortAll { .. }
         ));
+    }
+
+    #[test]
+    fn store_path_missing_always_aborts_all_without_retry() {
+        for mode in ScheduleMode::ALL {
+            let mut input = base_input(FailureClass::StorePathMissing);
+            input.mode = mode;
+            assert_eq!(
+                decide_retry(&input),
+                RetryDecision::AbortAll {
+                    reason: "derivation or store path vanished mid-run (likely garbage collected); halting scheduling",
+                }
+            );
+        }
     }
 
     #[test]

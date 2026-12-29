@@ -7,7 +7,6 @@ use tokio::process::Command;
 
 use crate::nix::cli::apply_env_sanitized_nix_config;
 use crate::nix::is_valid_nix_store_path;
-use crate::store::db::default_state_dir;
 use crate::types::StorePath;
 
 static GCROOT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -37,13 +36,21 @@ pub enum GcRootError {
     },
 }
 
-pub fn default_runtime_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
-        && !xdg.is_empty()
-    {
-        return PathBuf::from(xdg).join("pacer");
+/// Returns the durable active-run GC root directory colocated with `state.db` and `run.lock`
+/// (`<state_dir>/gcroots`). Avoiding `$XDG_RUNTIME_DIR` prevents `systemd-logind` from wiping
+/// active GC roots when a non-lingering SSH session exits during a detached build.
+pub fn default_gcroot_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("gcroots")
+}
+
+/// Returns the legacy `$XDG_RUNTIME_DIR/pacer` directory when set and non-empty so startup
+/// sweeping can clean dead-PID symlinks left by older `pacer` releases.
+pub fn legacy_runtime_gcroot_dir() -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR")?;
+    if xdg.is_empty() {
+        return None;
     }
-    default_state_dir().join("gcroots")
+    Some(PathBuf::from(xdg).join("pacer"))
 }
 
 /// Allocates a collision-free symlink path (`<runtime_dir>/gcroot-<pid>-<seq>`) suitable for
@@ -257,6 +264,13 @@ impl GcRootGuard {
             return Some(StorePath(path.to_string_lossy().into_owned()));
         }
         self.resolved_outputs().into_values().next()
+    }
+
+    /// Disarms automatic cleanup on drop and returns the link prefix path so ownership can be
+    /// handed off to a longer-lived `GcRootGuard` without removing the symlink.
+    pub fn disarm(mut self) -> PathBuf {
+        self.released = true;
+        std::mem::take(&mut self.link_path)
     }
 
     pub fn release(mut self) -> Result<(), std::io::Error> {
@@ -485,5 +499,35 @@ mod tests {
         assert_eq!(sweep_stale_gcroots(dir.path()), 1);
         assert!(std::fs::symlink_metadata(&stale_link).is_err());
         assert!(std::fs::symlink_metadata(&current_link).is_ok());
+    }
+
+    #[test]
+    fn default_gcroot_dir_colocates_under_state_dir_and_disarm_preserves_siblings() {
+        let dir = TempDir::new().unwrap();
+        let gcroot_dir = default_gcroot_dir(dir.path());
+        assert_eq!(gcroot_dir, dir.path().join("gcroots"));
+        std::fs::create_dir_all(&gcroot_dir).unwrap();
+
+        let link = allocate_link_path(&gcroot_dir);
+        let sib1 = PathBuf::from(format!("{}-1", link.display()));
+        let sib2 = PathBuf::from(format!("{}-2", link.display()));
+        symlink("/nix/store/11111111111111111111111111111111-p0", &link).unwrap();
+        symlink("/nix/store/22222222222222222222222222222222-p1", &sib1).unwrap();
+        symlink("/nix/store/33333333333333333333333333333333-p2", &sib2).unwrap();
+
+        let handed_off = GcRootGuard::from_existing_link(link.clone()).disarm();
+        assert_eq!(handed_off, link);
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert!(std::fs::symlink_metadata(&sib1).is_ok());
+        assert!(std::fs::symlink_metadata(&sib2).is_ok());
+
+        // Re-arming and dropping removes both `<link>` and all multi-path `-1`, `-2` siblings.
+        drop(GcRootGuard::from_existing_link(handed_off));
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert!(std::fs::symlink_metadata(&sib1).is_err());
+        assert!(std::fs::symlink_metadata(&sib2).is_err());
+
+        // Prefetch sibling filenames (`gcroot-<dead_pid>-<seq>-199`) parse owner PID cleanly.
+        assert_eq!(parse_gcroot_owner_pid("gcroot-4242-0-199"), Some(4242));
     }
 }

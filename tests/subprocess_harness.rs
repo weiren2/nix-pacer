@@ -1111,10 +1111,16 @@ async fn prefetch_batches_at_200_paths_and_load_derivations_reads_disk() {
     let paths: Vec<StorePath> = (0..450)
         .map(|i| StorePath::from(format!("/nix/store/{i:032}-pkg-{i}")))
         .collect();
-    backend
-        .prefetch_substitutes(&paths, &NixPassthroughArgs::default(), BuildCancel::new())
+    let unlinked = backend
+        .prefetch_substitutes(
+            &paths,
+            None,
+            &NixPassthroughArgs::default(),
+            BuildCancel::new(),
+        )
         .await
         .unwrap();
+    assert!(unlinked.is_empty());
 
     let batch_lines: Vec<String> = std::fs::read_to_string(&prefetch_log)
         .unwrap()
@@ -1125,6 +1131,81 @@ async fn prefetch_batches_at_200_paths_and_load_derivations_reads_disk() {
     assert!(batch_lines[0].starts_with("batch=200 "));
     assert!(batch_lines[1].starts_with("batch=200 "));
     assert!(batch_lines[2].starts_with("batch=50 "));
+
+    // With `gcroot_dir: Some(...)`, every prefetched path across all batches is pinned via
+    // `--out-link` (`<link>`, `<link>-1`, ...) and cleaned up when guards drop.
+    let gcroot_dir = tmp.path().join("prefetch-gcroots");
+    let pinned_links = backend
+        .prefetch_substitutes(
+            &paths,
+            Some(&gcroot_dir),
+            &NixPassthroughArgs::default(),
+            BuildCancel::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pinned_links.len(), 3);
+    assert_eq!(
+        std::fs::read_dir(&gcroot_dir).unwrap().count(),
+        450,
+        "expected 450 indirect GC root symlinks across 3 prefetch batches"
+    );
+    assert_eq!(
+        std::fs::read_link(&pinned_links[0]).unwrap(),
+        Path::new("/nix/store/00000000000000000000000000000000-pkg-0")
+    );
+    assert_eq!(
+        std::fs::read_link(format!("{}-199", pinned_links[0].display())).unwrap(),
+        Path::new("/nix/store/00000000000000000000000000000199-pkg-199")
+    );
+    assert_eq!(
+        std::fs::read_link(format!("{}-49", pinned_links[2].display())).unwrap(),
+        Path::new("/nix/store/00000000000000000000000000000449-pkg-449")
+    );
+    let guards: Vec<GcRootGuard> = pinned_links
+        .into_iter()
+        .map(GcRootGuard::from_existing_link)
+        .collect();
+    drop(guards);
+    assert_eq!(
+        std::fs::read_dir(&gcroot_dir).unwrap().count(),
+        0,
+        "all 450 prefetch GC root symlinks must be removed on Drop"
+    );
+
+    // Partial failure in batch 2 must clean up BOTH batch 1 and partial batch 2 symlinks.
+    let fail_prefetch_log = tmp.path().join("fail-prefetch.log");
+    let fail_bin = write_fake_nix_wrapper(
+        tmp.path(),
+        "fake-nix-prefetch-fail",
+        &[
+            (
+                "FAKE_NIX_PREFETCH_LOG",
+                fail_prefetch_log.to_string_lossy().into_owned(),
+            ),
+            ("FAKE_NIX_PREFETCH_FAIL_BATCH", "2".to_owned()),
+        ],
+    );
+    let fail_gcroot_dir = tmp.path().join("fail-prefetch-gcroots");
+    let fail_backend = RealNixBackend::new()
+        .with_nix_bin(&fail_bin)
+        .with_prefetch_batch_size(2);
+    let small_paths = &paths[..4];
+    let err = fail_backend
+        .prefetch_substitutes(
+            small_paths,
+            Some(&fail_gcroot_dir),
+            &NixPassthroughArgs::default(),
+            BuildCancel::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("failed with exit 1"));
+    assert_eq!(
+        std::fs::read_dir(&fail_gcroot_dir).unwrap().count(),
+        0,
+        "failed prefetch must not leak earlier or partial batch symlinks"
+    );
 
     let drv_file = tmp
         .path()
@@ -1502,12 +1583,314 @@ async fn untrusted_user_compile_failure_and_force_cancellable_eval_and_prefetch(
             &[StorePath::from(
                 "/nix/store/11111111111111111111111111111111-slow-dep",
             )],
+            None,
             &NixPassthroughArgs::default(),
             prefetch_cancel,
         )
         .await
         .unwrap_err();
     assert!(err.to_string().contains("cancelled"));
+}
+
+#[tokio::test]
+async fn pin_drv_path_pins_bare_drv_without_building_and_enforces_postcheck() {
+    let tmp = TempDir::new().unwrap();
+    let arg_lines_log = tmp.path().join("pin_args.log");
+    let fake_bin = write_fake_nix_wrapper(
+        tmp.path(),
+        "fake-nix-pin",
+        &[(
+            "FAKE_NIX_ARG_LINES_LOG",
+            arg_lines_log.to_string_lossy().into_owned(),
+        )],
+    );
+    let backend = RealNixBackend::new().with_nix_bin(&fake_bin);
+    let gcroot_dir = tmp.path().join("gcroots");
+    let link_path = allocate_link_path(&gcroot_dir);
+    let top_drv = DrvPath::from("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-system-top.drv");
+
+    let extra = parse_nix_passthrough_args(&[
+        "--show-trace".to_owned(),
+        "--fallback".to_owned(),
+        "--substitute".to_owned(),
+    ])
+    .unwrap();
+
+    let guard = GcRootGuard::from_existing_link(link_path.clone());
+    backend
+        .pin_drv_path(&top_drv, &link_path, &extra, BuildCancel::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_link(&link_path).unwrap(),
+        Path::new(top_drv.as_str())
+    );
+
+    let invocations = parse_logged_arg_invocations(&arg_lines_log);
+    assert_eq!(invocations.len(), 1);
+    let args = &invocations[0];
+    assert_eq!(args.first().map(String::as_str), Some("build"));
+    assert!(args.contains(&"--show-trace".to_owned()));
+    assert!(!args.contains(&"--fallback".to_owned()));
+    assert!(!args.contains(&"--substitute".to_owned()));
+    assert!(args.windows(8).any(|w| {
+        w == [
+            "--max-jobs",
+            "0",
+            "--option",
+            "builders",
+            "",
+            "--option",
+            "substitute",
+            "false",
+        ]
+    }));
+    assert_eq!(args.last().map(String::as_str), Some(top_drv.as_str()));
+
+    drop(guard);
+    assert!(std::fs::symlink_metadata(&link_path).is_err());
+
+    // Rejects invalid / non-`.drv` targets before spawning Nix.
+    let bad_link = allocate_link_path(&gcroot_dir);
+    assert!(
+        backend
+            .pin_drv_path(
+                &DrvPath::from("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-not-a-drv"),
+                &bad_link,
+                &NixPassthroughArgs::default(),
+                BuildCancel::new(),
+            )
+            .await
+            .is_err()
+    );
+
+    // Post-check rejects a symlink pointing at an output instead of the `.drv` and cleans it up.
+    let wrong_bin = write_fake_nix_wrapper(
+        tmp.path(),
+        "fake-nix-pin-wrong",
+        &[(
+            "FAKE_NIX_PIN_WRONG_TARGET",
+            "/nix/store/99999999999999999999999999999999-built-output".to_owned(),
+        )],
+    );
+    let wrong_backend = RealNixBackend::new().with_nix_bin(&wrong_bin);
+    let wrong_link = allocate_link_path(&gcroot_dir);
+    let err = wrong_backend
+        .pin_drv_path(
+            &top_drv,
+            &wrong_link,
+            &NixPassthroughArgs::default(),
+            BuildCancel::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("expected"));
+    assert!(
+        std::fs::symlink_metadata(&wrong_link).is_err(),
+        "pin_drv_path must unlink unexpected symlinks on post-check failure"
+    );
+}
+
+#[test]
+fn cli_build_pins_top_drv_and_prefetch_in_state_gcroots_recovers_eval_cache_and_cleans_up() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    let state_dir = tmp.path().join("state");
+    let db_path = state_dir.join("state.db");
+    let gcroot_dir = state_dir.join("gcroots");
+    std::fs::create_dir_all(&gcroot_dir).unwrap();
+
+    let legacy_xdg = tmp.path().join("xdg-runtime");
+    let legacy_pacer = legacy_xdg.join("pacer");
+    std::fs::create_dir_all(&legacy_pacer).unwrap();
+
+    // Seed dead-PID stale symlinks in BOTH `<state_dir>/gcroots` and legacy `$XDG_RUNTIME_DIR/pacer`.
+    let mut dead_child = StdCommand::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let dead_pid = dead_child.id();
+    assert!(dead_child.wait().unwrap().success());
+    let stale_state_link = gcroot_dir.join(format!("gcroot-{dead_pid}-0"));
+    let stale_legacy_link = legacy_pacer.join(format!("gcroot-{dead_pid}-1"));
+    symlink(
+        "/nix/store/11111111111111111111111111111111-stale-state",
+        &stale_state_link,
+    )
+    .unwrap();
+    symlink(
+        "/nix/store/22222222222222222222222222222222-stale-legacy",
+        &stale_legacy_link,
+    )
+    .unwrap();
+
+    // Write a real ATerm `.drv` file on disk for `load_derivations` and reference it in dry-run.
+    let local_drv_file = tmp
+        .path()
+        .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ok-phases-1.0.drv");
+    std::fs::write(
+        &local_drv_file,
+        r#"Derive([("out","/nix/store/88888888888888888888888888888888-built-out","","")],[],[],"x86_64-linux","/bin/sh",[],[("name","ok-phases-1.0"),("pname","ok-phases"),("version","1.0")])"#,
+    )
+    .unwrap();
+
+    let stale_top_drv = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-stale-top.drv";
+    let refreshed_top_drv = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-refreshed-top.drv";
+    let dep_a = "/nix/store/11111111111111111111111111111111-dep-a";
+    let dep_b = "/nix/store/22222222222222222222222222222222-dep-b";
+    let dry_run_output = format!(
+        "this derivation will be built:\n  {}\nthese 2 paths will be fetched (1.00 MiB download):\n  {}\n  {}\n",
+        local_drv_file.display(),
+        dep_a,
+        dep_b
+    );
+
+    let snapshot_log = tmp.path().join("gcroot_snapshots.log");
+    let pin_fail_marker = tmp.path().join("pin_failed_once");
+    let arg_lines_log = tmp.path().join("cli_nix_args.log");
+
+    write_fake_nix_wrapper(
+        &bin_dir,
+        "nix",
+        &[
+            ("FAKE_NIX_EVAL_DRV", stale_top_drv.to_owned()),
+            ("FAKE_NIX_EVAL_REFRESHED_DRV", refreshed_top_drv.to_owned()),
+            (
+                "FAKE_NIX_PIN_FAIL_ONCE_MARKER",
+                pin_fail_marker.to_string_lossy().into_owned(),
+            ),
+            ("FAKE_NIX_DRY_RUN_OUTPUT", dry_run_output),
+            (
+                "FAKE_NIX_GCROOT_DIR",
+                gcroot_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "FAKE_NIX_GCROOT_SNAPSHOT_LOG",
+                snapshot_log.to_string_lossy().into_owned(),
+            ),
+            (
+                "FAKE_NIX_ARG_LINES_LOG",
+                arg_lines_log.to_string_lossy().into_owned(),
+            ),
+        ],
+    );
+
+    let current_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{current_path}", bin_dir.display());
+    let pacer_bin = env!("CARGO_BIN_EXE_pacer");
+
+    let out = StdCommand::new(pacer_bin)
+        .args(["build", ".#workstation", "--ui", "plain", "--state-db"])
+        .arg(&db_path)
+        .env("PATH", test_path)
+        .env("XDG_RUNTIME_DIR", &legacy_xdg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "pacer build failed: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Both stale symlinks (state dir + legacy XDG_RUNTIME_DIR) were swept on startup.
+    assert!(std::fs::symlink_metadata(&stale_state_link).is_err());
+    assert!(std::fs::symlink_metadata(&stale_legacy_link).is_err());
+    assert!(
+        pin_fail_marker.exists(),
+        "first pin attempt should have failed and triggered re-eval"
+    );
+
+    // Verify `top_drv` was pinned BEFORE `dry_run_plan` and BOTH `top_drv` + prefetched
+    // substitutes remained pinned in `<state_dir>/gcroots` during `run_build`.
+    let snapshots = std::fs::read_to_string(&snapshot_log).unwrap();
+    let dry_run_section = snapshots
+        .split("stage=dry_run\n")
+        .nth(1)
+        .and_then(|s| s.split("stage=").next())
+        .expect("expected dry_run snapshot");
+    assert!(
+        dry_run_section.contains(&format!("-> {refreshed_top_drv}")),
+        "top_drv must already be pinned during dry_run_plan:\n{dry_run_section}"
+    );
+
+    let build_section = snapshots
+        .split("stage=run_build\n")
+        .nth(1)
+        .and_then(|s| s.split("stage=").next())
+        .expect("expected run_build snapshot");
+    assert!(
+        build_section.contains(&format!("-> {refreshed_top_drv}")),
+        "top_drv must stay pinned during worker build:\n{build_section}"
+    );
+    assert!(
+        build_section.contains(&format!("-> {dep_a}"))
+            && build_section.contains(&format!("-> {dep_b}")),
+        "prefetched substitutes must stay pinned during worker build:\n{build_section}"
+    );
+
+    // Verify logged Nix invocations used hardened `pin_drv_path` flags, re-evaluated with
+    // `--option eval-cache false` after the first pin failed, and pinned prefetch via `--out-link`.
+    let invocations = parse_logged_arg_invocations(&arg_lines_log);
+    let eval_invocations: Vec<&Vec<String>> = invocations
+        .iter()
+        .filter(|inv| inv.first().map(String::as_str) == Some("eval"))
+        .collect();
+    assert!(
+        eval_invocations.iter().any(|inv| inv
+            .windows(3)
+            .any(|w| w == ["--option", "eval-cache", "false"])),
+        "expected eval retry with `--option eval-cache false`, got: {eval_invocations:?}"
+    );
+    let pin_invocations: Vec<&Vec<String>> = invocations
+        .iter()
+        .filter(|inv| {
+            inv.first().map(String::as_str) == Some("build")
+                && inv.last().is_some_and(|a| a.ends_with(".drv"))
+        })
+        .collect();
+    assert_eq!(
+        pin_invocations.len(),
+        2,
+        "expected initial + retry pin calls"
+    );
+    for pin_args in &pin_invocations {
+        assert!(pin_args.windows(8).any(|w| {
+            w == [
+                "--max-jobs",
+                "0",
+                "--option",
+                "builders",
+                "",
+                "--option",
+                "substitute",
+                "false",
+            ]
+        }));
+        assert!(pin_args.contains(&"--out-link".to_owned()));
+    }
+    let prefetch_invocation = invocations
+        .iter()
+        .find(|inv| inv.contains(&dep_a.to_owned()))
+        .expect("expected substitute prefetch invocation");
+    assert!(prefetch_invocation.contains(&"--out-link".to_owned()));
+    assert!(!prefetch_invocation.contains(&"--no-link".to_owned()));
+
+    // After `pacer build` exits, `<state_dir>/gcroots` and legacy `$XDG_RUNTIME_DIR/pacer` are clean.
+    assert_eq!(
+        std::fs::read_dir(&gcroot_dir).unwrap().count(),
+        0,
+        "all active-run GC roots must be cleaned up when pacer exits"
+    );
+    assert_eq!(
+        std::fs::read_dir(&legacy_pacer).unwrap().count(),
+        0,
+        "pacer must not leave or create GC roots in legacy $XDG_RUNTIME_DIR/pacer"
+    );
 }
 
 #[tokio::test]

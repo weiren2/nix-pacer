@@ -20,7 +20,8 @@ pub use crate::nix::daemon_config::{
     parse_daemon_config_json, parse_nix_conf_build_users_group, parse_store_trust_json,
     resolve_multi_user_build_users_fallback,
 };
-use crate::nix::gcroot::read_out_link_outputs;
+use crate::nix::gcroot::{GcRootGuard, allocate_link_path, read_out_link_outputs};
+use crate::nix::is_valid_nix_drv_path;
 use crate::nix::log_stream::LogStreamParser;
 use crate::supervisor::child::{DEFAULT_GRACE_PERIOD, TerminationKind, run_piped_command};
 use crate::types::{
@@ -302,9 +303,8 @@ impl NixBackend for RealNixBackend {
         }
 
         let trimmed = flake_ref.trim();
-        let stripped_drv = strip_drv_output_spec(trimmed);
-        if stripped_drv.starts_with("/nix/store/") && stripped_drv.ends_with(".drv") {
-            return Ok(DrvPath::from(stripped_drv));
+        if is_raw_drv_target(trimmed) {
+            return Ok(DrvPath::from(strip_drv_output_spec(trimmed)));
         }
 
         let resolved = resolve_toplevel_eval_ref(trimmed);
@@ -324,6 +324,100 @@ impl NixBackend for RealNixBackend {
         }
 
         Ok(DrvPath(drv))
+    }
+
+    async fn pin_drv_path(
+        &self,
+        top_drv: &DrvPath,
+        out_link: &Path,
+        extra: &NixPassthroughArgs,
+        cancel: BuildCancel,
+    ) -> Result<()> {
+        if is_cancelled(&cancel) {
+            bail!("pin_drv_path cancelled");
+        }
+
+        let clean_top_drv = strip_drv_output_spec(top_drv.as_str()).trim();
+        if !is_valid_nix_drv_path(clean_top_drv) {
+            bail!(
+                "invalid derivation path for GC root pinning: {:?}",
+                top_drv.as_str()
+            );
+        }
+
+        if let Some(parent) = out_link.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create out-link parent directory {}",
+                    parent.display()
+                )
+            })?;
+        }
+
+        // Guard cleanup up front so failures, cancellations, or an unexpected link target never
+        // leave orphaned symlinks behind; disarmed only once the post-check succeeds.
+        let guard = GcRootGuard::from_existing_link(out_link.to_path_buf());
+        let pin_extra = filter_build_args_for_resolve(&extra.build_args);
+
+        let mut cmd = Command::new(&self.nix_bin);
+        self.apply_nix_config(&mut cmd);
+        // A bare `/nix/store/....drv` (without `^...`) is a `DerivedPath::Opaque` in Nix 2.15+/Lix:
+        // `nix build` validates its store presence and registers an indirect GC root pointing to
+        // the `.drv` file itself without building outputs. Pinning `top_drv` protects the entire
+        // transitive `inputDrvs` + `inputSrcs` closure regardless of `keep-derivations`.
+        cmd.arg("build")
+            .args(&pin_extra)
+            .args([
+                "--max-jobs",
+                "0",
+                "--option",
+                "builders",
+                "",
+                "--option",
+                "substitute",
+                "false",
+                "--out-link",
+            ])
+            .arg(out_link)
+            .arg(clean_top_drv);
+
+        let mut stderr_tail = Vec::new();
+        let res = run_piped_command(&mut cmd, cancel, self.grace_period, |line| {
+            push_tail(&mut stderr_tail, line, 32);
+            std::future::ready(())
+        })
+        .await
+        .with_context(|| format!("failed pinning derivation GC root for {clean_top_drv}"))?;
+
+        if res.termination != TerminationKind::Exited {
+            bail!("pin_drv_path for {clean_top_drv} cancelled");
+        }
+        if res.exit_code != 0 {
+            bail!(
+                "pin_drv_path for {clean_top_drv} failed (exit {}): {}",
+                res.exit_code,
+                stderr_tail.join(" | ")
+            );
+        }
+
+        let linked = std::fs::read_link(out_link).with_context(|| {
+            format!(
+                "pin_drv_path did not create GC root symlink at {} for {clean_top_drv}",
+                out_link.display()
+            )
+        })?;
+        if linked != Path::new(clean_top_drv) {
+            bail!(
+                "pin_drv_path linked {} -> {}, expected {clean_top_drv}",
+                out_link.display(),
+                linked.display()
+            );
+        }
+
+        let _ = guard.disarm();
+        Ok(())
     }
 
     async fn dry_run_plan(
@@ -393,14 +487,22 @@ impl NixBackend for RealNixBackend {
     async fn prefetch_substitutes(
         &self,
         paths: &[StorePath],
+        gcroot_dir: Option<&Path>,
         extra: &NixPassthroughArgs,
         cancel: BuildCancel,
-    ) -> Result<()> {
+    ) -> Result<Vec<PathBuf>> {
         if paths.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
+        }
+
+        if let Some(dir) = gcroot_dir {
+            std::fs::create_dir_all(dir).with_context(|| {
+                format!("failed to prepare GC root directory {}", dir.display())
+            })?;
         }
 
         let prefetch_extra = filter_build_args_for_prefetch(&extra.build_args);
+        let mut batch_guards: Vec<GcRootGuard> = Vec::new();
 
         for chunk in paths.chunks(self.prefetch_batch_size) {
             if is_cancelled(&cancel) {
@@ -409,14 +511,20 @@ impl NixBackend for RealNixBackend {
 
             let mut cmd = Command::new(&self.nix_bin);
             self.apply_nix_config(&mut cmd);
-            cmd.arg("build").args(&prefetch_extra).args([
-                "--no-link",
-                "--max-jobs",
-                "0",
-                "--option",
-                "builders",
-                "",
-            ]);
+            cmd.arg("build").args(&prefetch_extra);
+            match gcroot_dir {
+                Some(dir) => {
+                    let link_path = allocate_link_path(dir);
+                    // Register cleanup before spawning so failures or cancellations unlink both
+                    // partial symlinks in this batch and all earlier batches automatically.
+                    batch_guards.push(GcRootGuard::from_existing_link(link_path.clone()));
+                    cmd.arg("--out-link").arg(&link_path);
+                }
+                None => {
+                    cmd.arg("--no-link");
+                }
+            }
+            cmd.args(["--max-jobs", "0", "--option", "builders", ""]);
             for path in chunk {
                 cmd.arg(path.as_str());
             }
@@ -442,7 +550,7 @@ impl NixBackend for RealNixBackend {
             }
         }
 
-        Ok(())
+        Ok(batch_guards.into_iter().map(GcRootGuard::disarm).collect())
     }
 
     async fn load_derivations(&self, drvs: &[DrvPath]) -> Result<BTreeMap<DrvPath, DrvMeta>> {
@@ -680,7 +788,12 @@ impl NixBackend for RealNixBackend {
     }
 }
 
-fn has_disable_eval_cache_flag(eval_args: &[String]) -> bool {
+pub(crate) fn is_raw_drv_target(flake_ref: &str) -> bool {
+    let stripped = strip_drv_output_spec(flake_ref.trim());
+    stripped.starts_with("/nix/store/") && stripped.ends_with(".drv")
+}
+
+pub(crate) fn has_disable_eval_cache_flag(eval_args: &[String]) -> bool {
     if eval_args.iter().any(|a| a == "--no-eval-cache") {
         return true;
     }
@@ -1057,5 +1170,36 @@ this path will be fetched (1.23 MiB download, 4.56 MiB unpacked):
             format_build_target(&drv, &["out".into(), "dev".into()]),
             "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo.drv^out,dev"
         );
+    }
+
+    #[test]
+    fn validates_raw_drv_targets_and_drv_paths() {
+        assert!(is_raw_drv_target(
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-top.drv"
+        ));
+        assert!(is_raw_drv_target(
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-top.drv^*"
+        ));
+        assert!(!is_raw_drv_target(".#workstation"));
+        assert!(!is_raw_drv_target(
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-out"
+        ));
+
+        assert!(is_valid_nix_drv_path(
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-top.drv"
+        ));
+        assert!(!is_valid_nix_drv_path("/nix/store/.drv"));
+        assert!(!is_valid_nix_drv_path(
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-out"
+        ));
+        assert!(!is_valid_nix_drv_path(
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-top.drv^*"
+        ));
+        assert!(!is_valid_nix_drv_path(
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-../top.drv"
+        ));
+        assert!(!is_valid_nix_drv_path("/nix/store/../top.drv"));
+        assert!(!is_valid_nix_drv_path("/nix/store/sub/top.drv"));
+        assert!(!is_valid_nix_drv_path("-bad.drv"));
     }
 }

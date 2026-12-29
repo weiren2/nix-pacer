@@ -851,7 +851,9 @@ fn list_non_preempted_samples_for_pkg_on(
     let sql = format!(
         "SELECT {BUILD_SAMPLE_COLS}
          FROM build_samples
-         WHERE pkg_key = ?1 AND preempted = 0
+         WHERE pkg_key = ?1
+           AND preempted = 0
+           AND (failure_class IS NULL OR failure_class NOT IN ('disk_full', 'store_path_missing'))
          ORDER BY finished_at DESC, sample_id DESC
          LIMIT ?2"
     );
@@ -1881,5 +1883,43 @@ mod tests {
                 .sample_count,
             1
         );
+    }
+
+    #[test]
+    fn rolling_window_excludes_environmental_aborts_while_run_and_pkg_history_retain_them() {
+        let store = Store::open_in_memory().unwrap();
+        let top = DrvPath::from("/nix/store/00000000000000000000000000000000-top.drv");
+        let run_id = store
+            .create_run(".#host", None, ActivateAction::Build, &top, 1000)
+            .unwrap();
+        let key = PkgKey::from("window-pkg");
+
+        for i in 0..12i64 {
+            let s = sample_fixture("window-pkg", Some(run_id), 1000 + i);
+            store.insert_build_sample(&s).unwrap();
+        }
+        for (offset, class) in [
+            (20, FailureClass::DiskFull),
+            (21, FailureClass::StorePathMissing),
+            (22, FailureClass::StorePathMissing),
+        ] {
+            let mut abort = sample_fixture("window-pkg", Some(run_id), 1000 + offset);
+            abort.succeeded = false;
+            abort.exit_code = 1;
+            abort.failure_class = Some(class);
+            store.insert_build_sample(&abort).unwrap();
+        }
+
+        // Rolling window returns all 12 valid samples without eviction by the 3 newer aborts.
+        let window = store.list_non_preempted_samples_for_pkg(&key, 12).unwrap();
+        assert_eq!(window.len(), 12);
+        assert!(window.iter().all(|s| !matches!(
+            s.failure_class,
+            Some(FailureClass::DiskFull | FailureClass::StorePathMissing)
+        )));
+
+        // Trace (`list_samples_for_run`) and history (`list_samples_for_pkg`) still retain all 15 rows.
+        assert_eq!(store.list_samples_for_run(run_id).unwrap().len(), 15);
+        assert_eq!(store.list_samples_for_pkg(&key, 20).unwrap().len(), 15);
     }
 }

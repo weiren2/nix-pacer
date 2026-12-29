@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::{
-    Accelerator, BuildKind, BuildSample, DetectedFlags, PkgKey, PkgProfile, PressureBand,
-    ScheduleMode, TelemetryCompleteness,
+    Accelerator, BuildKind, BuildSample, DetectedFlags, FailureClass, PkgKey, PkgProfile,
+    PressureBand, ScheduleMode, TelemetryCompleteness,
 };
 
 pub const ROLLING_WINDOW: usize = 12;
@@ -256,6 +256,13 @@ pub fn sample_is_saturated(sample: &BuildSample) -> bool {
     }
 }
 
+fn is_environmental_abort(sample: &BuildSample) -> bool {
+    matches!(
+        sample.failure_class,
+        Some(FailureClass::DiskFull | FailureClass::StorePathMissing)
+    )
+}
+
 /// Determines whether a package with an empirical parallelism cap (`max_useful_cores` or empirical
 /// `ScheduleMode::Serial`) should receive a one-off higher-core re-probe:
 /// - Newest 3 succeeded full-telemetry samples all saturated `max_useful_cores`, or
@@ -264,7 +271,10 @@ pub fn sample_is_saturated(sample: &BuildSample) -> bool {
 ///
 /// Callers must skip re-probing when the package is manually pinned (`ModeSource::Manual`).
 pub fn should_reprobe_parallelism(profile: &PkgProfile, recent_samples: &[BuildSample]) -> bool {
-    let mut ordered: Vec<&BuildSample> = recent_samples.iter().filter(|s| !s.preempted).collect();
+    let mut ordered: Vec<&BuildSample> = recent_samples
+        .iter()
+        .filter(|s| !s.preempted && !is_environmental_abort(s))
+        .collect();
     ordered.sort_by_key(|s| (s.finished_at, s.sample_id.unwrap_or(0)));
 
     if let Some(cap) = profile.max_useful_cores.filter(|&c| c >= 1) {
@@ -365,7 +375,10 @@ pub fn aggregate_profile_with_fallback(
     now_unix: i64,
     fallback_parallel_fraction: f64,
 ) -> PkgProfile {
-    let mut ordered: Vec<&BuildSample> = samples.iter().filter(|s| !s.preempted).collect();
+    let mut ordered: Vec<&BuildSample> = samples
+        .iter()
+        .filter(|s| !s.preempted && !is_environmental_abort(s))
+        .collect();
     ordered.sort_by_key(|s| (s.finished_at, s.sample_id.unwrap_or(0)));
     let start = ordered.len().saturating_sub(ROLLING_WINDOW);
     let window = &ordered[start..];
@@ -1707,5 +1720,31 @@ mod tests {
             (prof.confidence - profile_confidence(1)).abs() < 1e-9,
             "wrapper collision must not inflate memory sample confidence"
         );
+    }
+
+    #[test]
+    fn environmental_abort_samples_do_not_pollute_profile_aggregation_or_clean_streaks() {
+        let key = PkgKey::from("libreoffice-wrapped");
+        let ok1 = make_sample(1, 8, 60.0, 4);
+        let mut gc_abort = make_sample(2, 8, 0.2, 0);
+        gc_abort.succeeded = false;
+        gc_abort.exit_code = 1;
+        gc_abort.failure_class = Some(FailureClass::StorePathMissing);
+        gc_abort.telemetry_completeness = TelemetryCompleteness::LogOnly;
+        gc_abort.peak_total_mem_bytes = None;
+        gc_abort.peak_anon_commit_bytes = None;
+
+        let mut enospc = make_sample(3, 8, 12.0, 4);
+        enospc.succeeded = false;
+        enospc.exit_code = 1;
+        enospc.failure_class = Some(FailureClass::DiskFull);
+
+        let ok2 = make_sample(4, 8, 62.0, 4);
+
+        let prof = aggregate_profile(&key, &[ok1, gc_abort, enospc, ok2], None, 32, 1_700_000_900);
+        assert_eq!(prof.sample_count, 2);
+        assert_eq!(prof.consecutive_clean_passes, 2);
+        assert_eq!(prof.oom_rate, 0.0);
+        assert_eq!(prof.flaky_rate, 0.0);
     }
 }

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -427,10 +427,11 @@ impl NixBackend for FakeNixBackend {
     async fn prefetch_substitutes(
         &self,
         _paths: &[StorePath],
+        _gcroot_dir: Option<&Path>,
         _extra: &NixPassthroughArgs,
         _cancel: BuildCancel,
-    ) -> Result<()> {
-        Ok(())
+    ) -> Result<Vec<PathBuf>> {
+        Ok(Vec::new())
     }
 
     async fn load_derivations(&self, _drvs: &[DrvPath]) -> Result<BTreeMap<DrvPath, DrvMeta>> {

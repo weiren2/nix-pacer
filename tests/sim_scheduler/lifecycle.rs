@@ -12,8 +12,8 @@ use pacer::scheduler::engine::{SchedulerConfig, SchedulerEngine};
 use pacer::store::Store;
 use pacer::types::{
     ActivateAction, AttributionSource, BuildCancel, CgroupStats, CoreSpec, DrainTarget, DrvPath,
-    DrvStateStatus, DryRunPlan, GIB, ModeSource, OomAttributionSource, PkgKey, RunOutcome,
-    ScheduleMode, StorePath, TelemetryCompleteness, UiEvent, ZfsArc,
+    DrvStateStatus, DryRunPlan, FailureClass, GIB, ModeSource, OomAttributionSource, PkgKey,
+    RunOutcome, ScheduleMode, StorePath, TelemetryCompleteness, UiEvent, ZfsArc,
 };
 
 use crate::harness::{
@@ -1391,4 +1391,206 @@ async fn sim_16_build_phase_cpu_sec_accumulates_from_cgroup_polls_without_backen
         (build_cpu - 20.0).abs() <= 0.5,
         "expected ~20.0s buildPhase CPU (excluding unpack 2s & check 4s), got {build_cpu:.2}s"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sim_17_store_path_missing_halts_without_retry_poisoning_or_profile_corruption() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let db_path = dir.path().join("state.db");
+
+    let vanished = make_drv('1', "libreoffice-26.8.3.1-wrapped");
+    let slow_sibling = make_drv('2', "slow-sibling");
+    let downstream = make_drv('3', "downstream");
+    let top = make_drv('4', "top");
+
+    let mut metas = BTreeMap::new();
+    let mut vanished_meta = make_meta(&vanished, "libreoffice", &[]);
+    vanished_meta.name = "libreoffice-26.8.3.1-wrapped".to_owned();
+    vanished_meta.version = "26.8.3.1-wrapped".to_owned();
+    vanished_meta
+        .env
+        .insert("version".to_owned(), "26.8.3.1-wrapped".to_owned());
+    metas.insert(vanished.clone(), vanished_meta);
+    metas.insert(
+        slow_sibling.clone(),
+        make_meta(&slow_sibling, "slow-sibling", &[]),
+    );
+    metas.insert(
+        downstream.clone(),
+        make_meta(&downstream, "downstream", &[&slow_sibling]),
+    );
+    metas.insert(
+        top.clone(),
+        make_meta(&top, "top", &[&vanished, &downstream]),
+    );
+
+    let plan = DryRunPlan {
+        to_build: vec![
+            vanished.clone(),
+            slow_sibling.clone(),
+            downstream.clone(),
+            top.clone(),
+        ],
+        to_fetch: Vec::new(),
+        required_outputs: BTreeMap::new(),
+    };
+
+    // Pre-seed an existing empirical profile for `libreoffice-wrapped` so we can verify an
+    // environmental `StorePathMissing` abort never overwrites or corrupts `pkg_profiles`.
+    let baseline_profile = {
+        let store = Store::open(&db_path).unwrap();
+        seed_calibrated_profile(&store, "libreoffice-wrapped", 120.0, 1, 1, 4);
+        store
+            .get_pkg_profile(&PkgKey::from("libreoffice-wrapped"))
+            .unwrap()
+            .unwrap()
+    };
+
+    // Run 1: `vanished` fails pre-build (`last_phase = None`) with Nix GC missing-drv stderr.
+    {
+        let probe = Arc::new(FakeSystemProbe::new(healthy_snapshot(96)));
+        let backend = Arc::new(FakeNixBackend::new(Arc::clone(&probe)));
+
+        let mut missing = SimAttemptBehavior::ok(1);
+        missing.exit_code = 1;
+        missing.succeeded = false;
+        missing.last_phase = None;
+        missing.log_tail = vec![
+            "don't know how to build these paths:".to_owned(),
+            format!("  {}", vanished.as_str()),
+            format!(
+                "error: failed to obtain derivation of '{}'",
+                vanished.as_str()
+            ),
+        ];
+
+        backend.set_attempts(&vanished, vec![missing]);
+        backend.set_attempts(&slow_sibling, vec![SimAttemptBehavior::ok(60)]);
+        backend.set_attempts(&downstream, vec![SimAttemptBehavior::ok(5)]);
+
+        let store = Store::open(&db_path).unwrap();
+        let (ui, events) = RecordingUi::new();
+        let mut engine = SchedulerEngine::new(
+            SchedulerConfig::new(
+                PolicyConfig::default(),
+                ".#workstation",
+                ActivateAction::Build,
+            ),
+            backend.clone(),
+            probe,
+            store,
+            Box::new(ui),
+        );
+
+        let caller_cancel = BuildCancel::new();
+        let res = engine
+            .run(&top, &plan, metas.clone(), caller_cancel.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(res.outcome, RunOutcome::PartialFailed);
+        assert!(
+            !caller_cancel.graceful.is_cancelled(),
+            "internal StorePathMissing abort must not mutate caller BuildCancel"
+        );
+        assert_eq!(res.retry_attempts, 0, "StorePathMissing must never retry");
+        assert_eq!(
+            backend
+                .launches()
+                .iter()
+                .filter(|l| l.drv_path == vanished)
+                .count(),
+            1,
+            "vanished derivation must not trigger a pointless solo retry"
+        );
+        assert!(
+            !backend.launches().iter().any(|l| l.drv_path == downstream),
+            "downstream builds must halt immediately on StorePathMissing"
+        );
+
+        let recorded_events = events.lock().unwrap();
+        assert!(
+            recorded_events.iter().any(|ev| matches!(
+                ev,
+                UiEvent::Warning { message }
+                    if message.contains("/nix/store") && message.contains("--retry-failed")
+            )),
+            "expected actionable Warning event for StorePathMissing, got: {recorded_events:?}"
+        );
+
+        let store = engine.into_store();
+        assert_eq!(
+            store.get_run(res.run_id).unwrap().unwrap().outcome,
+            RunOutcome::PartialFailed
+        );
+        let drv_state = store.get_drv_state(&vanished).unwrap().unwrap();
+        assert_eq!(
+            drv_state.status,
+            DrvStateStatus::Interrupted,
+            "StorePathMissing must persist Interrupted, NEVER FailedPermanent"
+        );
+        assert_eq!(
+            drv_state.last_failure_class,
+            Some(FailureClass::StorePathMissing)
+        );
+        assert!(
+            store
+                .list_drv_states_by_status(DrvStateStatus::FailedPermanent)
+                .unwrap()
+                .is_empty(),
+            "drv_state must have zero FailedPermanent rows after StorePathMissing"
+        );
+
+        // Build sample IS recorded for `pacer trace`, while `pkg_profiles` stays untouched.
+        let samples = store.list_samples_for_run(res.run_id).unwrap();
+        assert!(samples.iter().any(|s| {
+            s.drv_path == vanished && s.failure_class == Some(FailureClass::StorePathMissing)
+        }));
+        assert_eq!(
+            store
+                .get_pkg_profile(&PkgKey::from("libreoffice-wrapped"))
+                .unwrap(),
+            Some(baseline_profile)
+        );
+    }
+
+    // Run 2 on the same DB WITHOUT `--retry-failed`: every derivation builds cleanly.
+    {
+        let probe = Arc::new(FakeSystemProbe::new(healthy_snapshot(96)));
+        let backend = Arc::new(FakeNixBackend::new(Arc::clone(&probe)));
+        backend.set_attempts(&vanished, vec![SimAttemptBehavior::ok(2)]);
+        backend.set_attempts(&slow_sibling, vec![SimAttemptBehavior::ok(2)]);
+        backend.set_attempts(&downstream, vec![SimAttemptBehavior::ok(2)]);
+        backend.set_attempts(&top, vec![SimAttemptBehavior::ok(2)]);
+
+        let store = Store::open(&db_path).unwrap();
+        let (ui, _events) = RecordingUi::new();
+        let mut engine = SchedulerEngine::new(
+            SchedulerConfig::new(
+                PolicyConfig::default(),
+                ".#workstation",
+                ActivateAction::Build,
+            ),
+            backend,
+            probe,
+            store,
+            Box::new(ui),
+        );
+        let res = engine
+            .run(&top, &plan, metas, BuildCancel::new())
+            .await
+            .unwrap();
+        assert_eq!(res.outcome, RunOutcome::Succeeded);
+        assert!(res.top_drv_realized);
+        assert_eq!(res.stats.realized, 4);
+
+        // After a clean build, the prior `StorePathMissing` trace sample must not inflate sample_count.
+        let store = engine.into_store();
+        let updated_prof = store
+            .get_pkg_profile(&PkgKey::from("libreoffice-wrapped"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated_prof.sample_count, 1);
+        assert_eq!(updated_prof.consecutive_clean_passes, 1);
+    }
 }

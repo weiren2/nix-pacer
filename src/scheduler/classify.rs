@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use regex::{Regex, RegexSet};
@@ -209,6 +210,16 @@ static DISK_FULL_SET: LazyLock<RegexSet> = LazyLock::new(|| {
     .expect("valid DiskFull regexes")
 });
 
+static STORE_PATH_MISSING_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        r"don't know how to build these paths:",
+        r"(?i)failed to obtain derivation of\b",
+        r"(?i)path '/nix/store/[^']+\.drv' is not valid",
+        r"opening file '/nix/store/[^']+\.drv': No such file or directory",
+    ])
+    .expect("valid StorePathMissing regexes")
+});
+
 static DETERMINISTIC_COMPILE_SET: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         r"unrecognized command-line option",
@@ -291,6 +302,7 @@ static MAKE_RACE_SET: LazyLock<RegexSet> = LazyLock::new(|| {
 static EXCERPT_HINT_SET: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
         r"(?i)No space left on device|\bENOSPC\b",
+        r"(?i)don't know how to build these paths:|failed to obtain derivation of|path '/nix/store/[^']+\.drv' is not valid|opening file '/nix/store/[^']+\.drv': No such file or directory",
         r"(?i)\b(fatal error|internal compiler error|error\[E0\d+\]|CMake Error|nvcc fatal)\b",
         r"(?i)(out of memory|OutOfMemoryError|JavaScript heap out of memory|Reached heap limit Allocation failed|memory exhausted|Cannot allocate memory|Killed signal terminated|memory allocation of \d+ bytes failed|std::bad_alloc|failed due to signal 9)",
         r"(undefined reference to|ld\.lld: error: undefined symbol:|error: linking with|multiple definition of|was not declared in this scope|hash mismatch in fixed-output derivation|Hunk #\d+ FAILED)",
@@ -371,8 +383,9 @@ fn matches_deterministic_compile(phase_tail: &[String]) -> bool {
     })
 }
 
-/// Evaluates the 5-tier failure classifier strictly top-to-bottom:
-/// 1. `DiskFull`
+/// Evaluates the failure classifier strictly top-to-bottom:
+/// 1a. `DiskFull`
+/// 1b. `StorePathMissing` (pre-build Nix error before any derivation phase starts)
 /// 2. `DeterministicCompile` (non-check active phase tail, no direct per-drv OOM/SIGKILL signal)
 /// 3. `OomOrResource` (exact per-drv OOM, OOM log/exit 137, or shared-cgroup OOM fallback)
 /// 4. `TransientFlaky` (check/profiling failures, EAGAIN, FOD curl network errors, parallel make races)
@@ -380,6 +393,18 @@ fn matches_deterministic_compile(phase_tail: &[String]) -> bool {
 pub fn classify_failure(input: &FailureInput<'_>) -> FailureClass {
     if input.log_tail.iter().any(|l| DISK_FULL_SET.is_match(l)) {
         return FailureClass::DiskFull;
+    }
+
+    // Gate on `failed_phase.is_none()` so Nix commands invoked inside `checkPhase`/`buildPhase`
+    // test suites cannot false-positive as a vanished host store derivation. Strip ANSI escapes
+    // because Nix's `internal-json` `HintFmt` preserves color codes inside quoted store paths.
+    if input.failed_phase.is_none()
+        && input
+            .log_tail
+            .iter()
+            .any(|l| STORE_PATH_MISSING_SET.is_match(&strip_ansi(l)))
+    {
+        return FailureClass::StorePathMissing;
     }
 
     let phase_tail = active_phase_tail(input.log_tail);
@@ -438,11 +463,18 @@ pub fn classify_failure_report(input: &FailureInput<'_>) -> FailureReport {
     }
 }
 
-fn sanitize_excerpt_line(line: &str) -> String {
+fn strip_ansi(line: &str) -> Cow<'_, str> {
+    if !line.contains('\x1b') {
+        return Cow::Borrowed(line);
+    }
     let without_osc = ANSI_OSC_RE.replace_all(line, "");
-    let without_csi = ANSI_CSI_RE.replace_all(&without_osc, "");
-    let mut cleaned = String::with_capacity(without_csi.len());
-    for ch in without_csi.chars() {
+    Cow::Owned(ANSI_CSI_RE.replace_all(&without_osc, "").into_owned())
+}
+
+fn sanitize_excerpt_line(line: &str) -> String {
+    let stripped = strip_ansi(line);
+    let mut cleaned = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
         if ch == '\t' {
             cleaned.push(' ');
         } else if !ch.is_control() {
@@ -561,6 +593,74 @@ mod tests {
             classify_failure(&FailureInput {
                 exit_code: 1,
                 log_tail: &write_err,
+                ..Default::default()
+            }),
+            FailureClass::DiskFull
+        );
+    }
+
+    #[test]
+    fn tier1b_store_path_missing_matches_only_when_no_phase_started() {
+        let cases = [
+            "error: don't know how to build these paths:",
+            "error: failed to obtain derivation of '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-libreoffice-26.8.3.1-wrapped.drv'",
+            "error: path '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-libreoffice-26.8.3.1-wrapped.drv' is not valid",
+            "error: opening file '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-libreoffice-26.8.3.1-wrapped.drv': No such file or directory",
+            "error: path '\x1b[35;1m/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-libreoffice-26.8.3.1-wrapped.drv\x1b[0m' is not valid",
+            "error: opening file '\x1b[35;1m/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-libreoffice-26.8.3.1-wrapped.drv\x1b[0m': No such file or directory",
+        ];
+
+        for msg in cases {
+            let log = lines(&[msg]);
+            let report = classify_failure_report(&FailureInput {
+                exit_code: 1,
+                failed_phase: None,
+                log_tail: &log,
+                ..Default::default()
+            });
+            assert_eq!(
+                report.class,
+                FailureClass::StorePathMissing,
+                "expected StorePathMissing for pre-build msg={msg}"
+            );
+            let plain_msg = strip_ansi(msg);
+            assert!(
+                report.excerpt.contains(plain_msg.as_ref()),
+                "expected excerpt to retain StorePathMissing diagnostic line: {:?}",
+                report.excerpt
+            );
+
+            // Must NOT trigger inside `checkPhase` or `buildPhase` (e.g. Nix test suites).
+            assert_eq!(
+                classify_failure(&FailureInput {
+                    exit_code: 1,
+                    failed_phase: Some("checkPhase"),
+                    log_tail: &log,
+                    ..Default::default()
+                }),
+                FailureClass::TransientFlaky
+            );
+            assert_eq!(
+                classify_failure(&FailureInput {
+                    exit_code: 1,
+                    failed_phase: Some("buildPhase"),
+                    log_tail: &log,
+                    ..Default::default()
+                }),
+                FailureClass::Unknown
+            );
+        }
+
+        // DiskFull still takes precedence over StorePathMissing.
+        let both = lines(&[
+            "error: failed to obtain derivation of '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo.drv'",
+            "No space left on device",
+        ]);
+        assert_eq!(
+            classify_failure(&FailureInput {
+                exit_code: 1,
+                failed_phase: None,
+                log_tail: &both,
                 ..Default::default()
             }),
             FailureClass::DiskFull

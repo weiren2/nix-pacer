@@ -25,7 +25,7 @@ use super::tracker::{
     FailureLogMetadata, RunningBuildTracker, SampleMeta, build_sample_record, merge_telemetry,
     write_failure_log,
 };
-use super::{CompletedBuildSummary, RunState, SchedulerEngine};
+use super::{AbortReason, CompletedBuildSummary, RunState, SchedulerEngine};
 
 const KERNEL_OOM_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -69,7 +69,7 @@ impl SchedulerEngine {
         mut outcome: BuildOutcome,
         state: &mut RunState,
         now_sec: f64,
-    ) -> Result<bool> {
+    ) -> Result<Option<AbortReason>> {
         self.probe.evict_drv_cgroup(&tracker.drv_hash);
         let now_unix = state.now_unix(now_sec);
         let finished_ms = state.now_unix_ms(now_sec).max(tracker.started_ms);
@@ -92,7 +92,7 @@ impl SchedulerEngine {
                     finished_ms,
                 )?;
                 drop(out_link_guard);
-                return Ok(false);
+                return Ok(None);
             }
         }
 
@@ -113,7 +113,7 @@ impl SchedulerEngine {
                 now_unix,
             );
             drop(out_link_guard);
-            return Ok(false);
+            return Ok(None);
         }
 
         let phase_timeline = tracker.resolve_phase_timeline(
@@ -137,7 +137,7 @@ impl SchedulerEngine {
                 snap.prev_failure_class,
                 out_link_guard,
             )?;
-            return Ok(false);
+            return Ok(None);
         }
 
         drop(out_link_guard);
@@ -353,7 +353,7 @@ impl SchedulerEngine {
         outcome: &mut BuildOutcome,
         prev_tail_hash: Option<&str>,
         max_retries: u8,
-    ) -> Result<bool> {
+    ) -> Result<Option<AbortReason>> {
         let drv_path = &ctx.active.drv_path;
         let pkg_key = &ctx.active.pkg_key;
         let host_threads = state.caps.host_threads.max(1);
@@ -433,9 +433,24 @@ impl SchedulerEngine {
         };
 
         match decision {
-            RetryDecision::AbortAll { .. } => {
-                // DiskFull is transient environmental exhaustion, not a broken derivation; persist
-                // `Interrupted` so re-running after freeing disk space resumes cleanly.
+            RetryDecision::AbortAll { reason } => {
+                let abort_reason = match report.class {
+                    FailureClass::StorePathMissing => AbortReason::StorePathMissing,
+                    _ => AbortReason::DiskFull,
+                };
+                let warning_message = match abort_reason {
+                    AbortReason::DiskFull => format!(
+                        "{reason} (triggered by {pkg_key}); halting scheduling — re-running `pacer` after freeing disk space will resume cleanly"
+                    ),
+                    AbortReason::StorePathMissing => format!(
+                        "derivation {drv_path} ({pkg_key}) vanished from /nix/store mid-run (likely removed by Nix garbage collection); halting scheduling — re-running `pacer` will re-instantiate it cleanly without `--retry-failed`"
+                    ),
+                };
+                self.ui.on_event(&UiEvent::Warning {
+                    message: warning_message,
+                });
+                // Environmental aborts (`DiskFull`, `StorePathMissing`) are not broken derivations;
+                // persist `Interrupted` so the next run resumes cleanly without `--retry-failed`.
                 self.finalize_terminal_failure(
                     state,
                     &ctx.active,
@@ -444,7 +459,7 @@ impl SchedulerEngine {
                     DrvStateStatus::Interrupted,
                     ctx.now_unix,
                 )?;
-                Ok(true)
+                Ok(Some(abort_reason))
             }
             RetryDecision::FailPermanent { .. } => {
                 self.finalize_terminal_failure(
@@ -455,7 +470,7 @@ impl SchedulerEngine {
                     DrvStateStatus::FailedPermanent,
                     ctx.now_unix,
                 )?;
-                Ok(false)
+                Ok(None)
             }
             RetryDecision::Retry {
                 next_cores,
@@ -487,7 +502,7 @@ impl SchedulerEngine {
                     .dag
                     .promote_retry_ready(drv_path)
                     .context("failed to promote RetryWait node to Ready")?;
-                Ok(false)
+                Ok(None)
             }
         }
     }
@@ -585,7 +600,11 @@ impl SchedulerEngine {
         let pkg_key = &active.pkg_key;
         let current_mode = active.mode;
         let host_threads = state.caps.host_threads.max(1);
-        let skip_profile = pkg_key.as_str().starts_with("fod:");
+        let skip_profile = pkg_key.as_str().starts_with("fod:")
+            || matches!(
+                sample.failure_class,
+                Some(FailureClass::DiskFull | FailureClass::StorePathMissing)
+            );
         let prev_profile = state.profiles.get(pkg_key).cloned();
         let fallback_parallel_fraction = state
             .dag

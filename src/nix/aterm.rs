@@ -1037,4 +1037,39 @@ mod tests {
             vec!["out".to_owned(), "drv".to_owned()]
         );
     }
+
+    #[test]
+    fn structured_attrs_wrapped_derivation_preserves_wrapped_pkg_key() {
+        let drv = DrvPath::from(
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-libreoffice-26.8.3.1-wrapped.drv",
+        );
+        let out_path = "/nix/store/11111111111111111111111111111111-libreoffice-26.8.3.1-wrapped";
+
+        for version in ["26.8.3.1", "26.8.3.1-wrapped"] {
+            let json = serde_json::json!({
+                "__structuredAttrs": true,
+                "name": "libreoffice-26.8.3.1-wrapped",
+                "pname": "libreoffice",
+                "version": version,
+                "outputs": { "out": out_path }
+            })
+            .to_string();
+            let raw = build_aterm(
+                &[("out", out_path, "", "")],
+                &[
+                    ("__json", &json),
+                    ("name", "libreoffice-26.8.3.1-wrapped"),
+                    ("out", out_path),
+                ],
+            );
+            let meta = parse_drv_str(drv.clone(), &raw).unwrap();
+            assert_eq!(meta.pname, "libreoffice");
+            assert_eq!(meta.version, version);
+            assert_eq!(
+                pkg_key(&meta).as_str(),
+                "libreoffice-wrapped",
+                "expected libreoffice-wrapped for structuredAttrs version={version:?}"
+            );
+        }
+    }
 }

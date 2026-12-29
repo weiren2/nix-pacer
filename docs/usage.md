@@ -270,11 +270,12 @@ Whenever a build attempt fails (whether permanently or before a retry), `pacer` 
 - **Filename format**: `run-<run_id>-<sanitized_pkg_key>-<drv_hash8>-a<attempt>.log`
 - **Contents**: structured metadata header (`drv`, `pkg_key`, `attempt`, `cores`, `phase`, `exit_code`, `failure_class`, `oom_source`, `timestamp`) followed by up to 256 KiB of the build's buffered log tail.
 - **Best-effort write**: if disk space is exhausted (`ENOSPC`) or the directory cannot be written, `pacer` continues cleanly and falls back to printing `nix log <drv>`.
+- **Durable active-run GC roots (`$XDG_STATE_HOME/pacer/gcroots/`)**: During `build`, `switch`, `test`, and `boot`, `pacer` holds indirect GC root symlinks (`gcroot-<pid>-<seq>`) under `<state_dir>/gcroots/` covering the evaluated top-level `.drv` (protecting all unbuilt transitive `.drv`s and `inputSrcs`), prefetched binary substitutes, realized intermediate build outputs, and the final closure through activation. Storing roots alongside `state.db` instead of `$XDG_RUNTIME_DIR` keeps detached builds protected even if an SSH session logs out without linger, and all active roots are unlinked cleanly when `pacer` exits. If a derivation still vanishes mid-run (for example due to manual store modification), `pacer` classifies it as `store_path_missing`, halts without pointless retries, and records `interrupted` rather than `failed_permanent` so re-running `pacer` recovers cleanly without `--retry-failed`.
 - **Automatic pruning on startup**: each new build run automatically prunes:
   - Failure `.log` files older than **30 days** or beyond the newest **100** files.
   - Per-run time-series rows (`run_telemetry`) for runs older than **30 days** or beyond the newest **20** runs.
   - Raw `build_samples` older than **180 days** while always preserving at least the newest **24** samples per `pkg_key`.
-  - Stale dead-PID GC-root symlinks (`gcroot-<pid>-*`) left behind by crashed processes.
+  - Stale dead-PID GC-root symlinks (`gcroot-<pid>-*`) left behind by crashed processes in `<state_dir>/gcroots/` (as well as legacy `$XDG_RUNTIME_DIR/pacer`).
 
 ---
 

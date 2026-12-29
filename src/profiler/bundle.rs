@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::profiler::aggregator::{ROLLING_WINDOW, aggregate_profile};
 use crate::store::db::Store;
-use crate::types::{BuildSample, EnumParseError, PkgKey, PkgProfile};
+use crate::types::{BuildSample, EnumParseError, FailureClass, PkgKey, PkgProfile};
 
 pub const PROFILE_BUNDLE_SCHEMA_VERSION: &str = "pacer-profile-bundle/v2";
 
@@ -266,6 +266,14 @@ struct GroupedBundlePackage<'a> {
     samples: Vec<BuildSample>,
 }
 
+fn is_profile_sample(sample: &BuildSample) -> bool {
+    !sample.preempted
+        && !matches!(
+            sample.failure_class,
+            Some(FailureClass::DiskFull | FailureClass::StorePathMissing)
+        )
+}
+
 fn group_bundle_by_pkg(bundle: &ProfileBundle) -> BTreeMap<PkgKey, GroupedBundlePackage<'_>> {
     let mut grouped: BTreeMap<PkgKey, GroupedBundlePackage<'_>> = BTreeMap::new();
 
@@ -280,7 +288,7 @@ fn group_bundle_by_pkg(bundle: &ProfileBundle) -> BTreeMap<PkgKey, GroupedBundle
     }
 
     for sample in &bundle.samples {
-        if sample.preempted {
+        if !is_profile_sample(sample) {
             continue;
         }
         let mut clean = sample.clone();
@@ -334,7 +342,7 @@ fn plan_package_import(
     existing_profile: Option<&PkgProfile>,
     existing_samples: &[BuildSample],
 ) -> PackageImportPlan {
-    let has_local = existing_profile.is_some() || !existing_samples.is_empty();
+    let has_local = existing_profile.is_some() || existing_samples.iter().any(is_profile_sample);
 
     match strategy {
         ImportStrategy::PreferLocal => {
@@ -889,6 +897,74 @@ mod tests {
                 live,
                 "preview and live import drifted for strategy={strategy}"
             );
+        }
+    }
+
+    #[test]
+    fn environmental_abort_samples_never_export_or_wipe_imported_profiles() {
+        let src = Store::open_in_memory().unwrap();
+        let good = sample_for("pkg-clean", 8, 6, 1000, "good");
+        seed_pkg(&src, "pkg-clean", std::slice::from_ref(&good), 1100);
+
+        let mut disk_full = sample_for("pkg-clean", 8, 1, 1200, "enospc");
+        disk_full.succeeded = false;
+        disk_full.exit_code = 1;
+        disk_full.failure_class = Some(FailureClass::DiskFull);
+        src.insert_build_sample(&disk_full).unwrap();
+
+        let mut missing = sample_for("pkg-clean", 8, 1, 1300, "missing");
+        missing.succeeded = false;
+        missing.exit_code = 1;
+        missing.failure_class = Some(FailureClass::StorePathMissing);
+        src.insert_build_sample(&missing).unwrap();
+
+        // Export excludes environmental abort rows from shared fleet bundles.
+        let mut bundle =
+            export_profile_bundle_for_target(&src, &[], "0.3.0-dev", "x86_64", "linux", 1500)
+                .unwrap();
+        assert_eq!(bundle.samples.len(), 1);
+        assert_eq!(bundle.samples[0].failure_class, None);
+
+        // Destination host has ONLY a local `StorePathMissing` sample (no profile row) for
+        // `pkg-env-only`; importing a profile-only calibrated entry via `--strategy merge` must
+        // preserve the imported profile instead of overwriting it with `sample_count = 0`.
+        let mut env_only_profile = bundle.profiles[0].clone();
+        env_only_profile.pkg_key = PkgKey::from("pkg-env-only");
+        env_only_profile.sample_count = 4;
+        env_only_profile.confidence = 0.80;
+        bundle.profiles.push(env_only_profile);
+
+        // Even if a bundle manually carries an environmental abort sample, import skips it.
+        let mut bundled_abort = missing;
+        bundled_abort.pkg_key = PkgKey::from("pkg-env-only");
+        scrub_sample_for_sharing(&mut bundled_abort);
+        bundle.samples.push(bundled_abort);
+
+        for strategy in [ImportStrategy::Merge, ImportStrategy::PreferLocal] {
+            let mut dst = Store::open_in_memory().unwrap();
+            let mut local_abort = sample_for("pkg-env-only", 8, 1, 1400, "local-missing");
+            local_abort.succeeded = false;
+            local_abort.exit_code = 1;
+            local_abort.failure_class = Some(FailureClass::StorePathMissing);
+            dst.insert_build_sample(&local_abort).unwrap();
+
+            let opts = ImportOptions {
+                strategy,
+                allow_cross_arch: false,
+                dry_run: false,
+                host_threads: 32,
+                target_arch: "x86_64".to_owned(),
+                target_os: "linux".to_owned(),
+                now_unix: 2000,
+            };
+            import_profile_bundle(&mut dst, &bundle, &opts).unwrap();
+
+            let imported = dst
+                .get_pkg_profile(&PkgKey::from("pkg-env-only"))
+                .unwrap()
+                .expect("imported profile must be persisted");
+            assert_eq!(imported.sample_count, 4);
+            assert!((imported.confidence - 0.80).abs() < 1e-9);
         }
     }
 }

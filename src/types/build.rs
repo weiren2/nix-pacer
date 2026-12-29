@@ -213,6 +213,7 @@ pub enum DeferReason {
 #[serde(rename_all = "snake_case")]
 pub enum FailureClass {
     DiskFull,
+    StorePathMissing,
     DeterministicCompile,
     OomOrResource,
     TransientFlaky,
@@ -221,6 +222,7 @@ pub enum FailureClass {
 
 string_enum!(FailureClass, "FailureClass" {
     DiskFull => "disk_full",
+    StorePathMissing => "store_path_missing",
     DeterministicCompile => "deterministic_compile",
     OomOrResource => "oom_or_resource",
     TransientFlaky => "transient_flaky",
@@ -686,5 +688,23 @@ mod tests {
         build.mode = ScheduleMode::Fetch;
         assert!(build.is_fast_lane());
         assert_eq!(build.active_core_footprint(), 0);
+    }
+
+    #[test]
+    fn failure_class_roundtrips_store_path_missing() {
+        use std::str::FromStr;
+
+        assert_eq!(
+            FailureClass::StorePathMissing.as_str(),
+            "store_path_missing"
+        );
+        assert_eq!(
+            FailureClass::from_str("store_path_missing").unwrap(),
+            FailureClass::StorePathMissing
+        );
+        assert_eq!(
+            FailureClass::StorePathMissing.to_string(),
+            "store_path_missing"
+        );
     }
 }

@@ -298,7 +298,22 @@ case "$subcmd" in
                 printf 'error: dry_run_plan missing local isolation flags (max_jobs=%s, builders=%s)\n' "$max_jobs" "$saw_builders_empty" >&2
                 exit 2
             fi
-            cat >&2 <<'EOF'
+            if [ -n "${FAKE_NIX_GCROOT_SNAPSHOT_LOG:-}" ] && [ -n "${FAKE_NIX_GCROOT_DIR:-}" ]; then
+                {
+                    printf 'stage=dry_run\n'
+                    if [ -d "$FAKE_NIX_GCROOT_DIR" ]; then
+                        for entry in "$FAKE_NIX_GCROOT_DIR"/gcroot-*; do
+                            if [ -L "$entry" ]; then
+                                printf 'link=%s -> %s\n' "$(basename "$entry")" "$(readlink "$entry")"
+                            fi
+                        done
+                    fi
+                } >> "$FAKE_NIX_GCROOT_SNAPSHOT_LOG"
+            fi
+            if [ "${FAKE_NIX_DRY_RUN_OUTPUT+SET}" = "SET" ]; then
+                printf '%s' "$FAKE_NIX_DRY_RUN_OUTPUT" >&2
+            else
+                cat >&2 <<'EOF'
 warning: Git tree is dirty
 these 3 derivations will be built:
   /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-libfoo-1.0.drv!out,dev
@@ -309,6 +324,7 @@ these 3 paths will be fetched (1.25 MiB download, 4.50 MiB unpacked):
   /nix/store/22222222222222222222222222222222-dep-b
   /nix/store/33333333333333333333333333333333-dep-c
 EOF
+            fi
             exit 0
         fi
 
@@ -318,10 +334,55 @@ EOF
                 printf 'error: resolve_out_path missing required flags\n' >&2
                 exit 2
             fi
+            if [ -n "${FAKE_NIX_GCROOT_SNAPSHOT_LOG:-}" ] && [ -n "${FAKE_NIX_GCROOT_DIR:-}" ]; then
+                {
+                    printf 'stage=resolve_out_path\n'
+                    if [ -d "$FAKE_NIX_GCROOT_DIR" ]; then
+                        for entry in "$FAKE_NIX_GCROOT_DIR"/gcroot-*; do
+                            if [ -L "$entry" ]; then
+                                printf 'link=%s -> %s\n' "$(basename "$entry")" "$(readlink "$entry")"
+                            fi
+                        done
+                    fi
+                } >> "$FAKE_NIX_GCROOT_SNAPSHOT_LOG"
+            fi
             resolved="${FAKE_NIX_RESOLVED_OUT:-/nix/store/99999999999999999999999999999999-nixos-system-resolved}"
             ln -s "$resolved" "$out_link"
             printf '%s\n' "$resolved"
             exit 0
+        fi
+
+        # `pin_drv_path`: bare `/nix/store/....drv` (no `^`/`!`) under `--max-jobs 0 --option builders "" --option substitute false --out-link <link>`
+        if [ "$max_jobs" = "0" ] && [ "$prefetch_count" -eq 1 ]; then
+            case "$target" in
+                *^*) ;;
+                *!*) ;;
+                *.drv)
+                    if [ "$saw_builders_empty" -ne 1 ] || [ "$saw_substitute_false" -ne 1 ] || [ -z "$out_link" ]; then
+                        printf 'error: pin_drv_path missing required hardening flags\n' >&2
+                        exit 2
+                    fi
+                    if [ -n "${FAKE_NIX_PIN_SLEEP:-}" ]; then
+                        sleep "$FAKE_NIX_PIN_SLEEP"
+                    fi
+                    if [ -n "${FAKE_NIX_PIN_FAIL_ONCE_MARKER:-}" ] && [ ! -e "$FAKE_NIX_PIN_FAIL_ONCE_MARKER" ]; then
+                        : > "$FAKE_NIX_PIN_FAIL_ONCE_MARKER"
+                        printf "error: path '%s' is not valid\n" "$target" >&2
+                        exit 1
+                    fi
+                    if [ -n "${FAKE_NIX_PIN_FAIL_DRV:-}" ] && [ "$target" = "$FAKE_NIX_PIN_FAIL_DRV" ]; then
+                        printf "error: path '%s' is not valid\n" "$target" >&2
+                        exit 1
+                    fi
+                    printf "warning: The interpretation of store paths arguments ending in '.drv' recently changed.\n" >&2
+                    if [ -n "${FAKE_NIX_PIN_WRONG_TARGET:-}" ]; then
+                        ln -s "$FAKE_NIX_PIN_WRONG_TARGET" "$out_link"
+                    else
+                        ln -s "$target" "$out_link"
+                    fi
+                    exit 0
+                    ;;
+            esac
         fi
 
         if [ "$max_jobs" = "0" ]; then
@@ -332,6 +393,28 @@ EOF
             if [ -n "${FAKE_NIX_PREFETCH_LOG:-}" ]; then
                 printf 'batch=%s %s\n' "$prefetch_count" "$prefetch_paths" >> "$FAKE_NIX_PREFETCH_LOG"
             fi
+            if [ -n "${FAKE_NIX_PREFETCH_FAIL_BATCH:-}" ] && [ -n "${FAKE_NIX_PREFETCH_LOG:-}" ]; then
+                cur_batch=$(wc -l < "$FAKE_NIX_PREFETCH_LOG" | tr -d ' ')
+                if [ "$cur_batch" = "$FAKE_NIX_PREFETCH_FAIL_BATCH" ]; then
+                    if [ -n "$out_link" ]; then
+                        first_path=$(printf '%s\n' "$prefetch_paths" | awk '{print $1}')
+                        ln -s "$first_path" "$out_link"
+                    fi
+                    printf 'error: simulated substitute download failure in batch %s\n' "$cur_batch" >&2
+                    exit 1
+                fi
+            fi
+            if [ -n "$out_link" ]; then
+                idx=0
+                for p in $prefetch_paths; do
+                    if [ "$idx" -eq 0 ]; then
+                        ln -s "$p" "$out_link"
+                    else
+                        ln -s "$p" "${out_link}-${idx}"
+                    fi
+                    idx=$((idx + 1))
+                done
+            fi
             if [ -n "${FAKE_NIX_PREFETCH_SLEEP:-}" ]; then
                 sleep "$FAKE_NIX_PREFETCH_SLEEP"
             fi
@@ -341,6 +424,18 @@ EOF
         if [ "$max_jobs" != "1" ] || [ "$saw_builders_empty" -ne 1 ]; then
             printf 'error: run_build missing worker isolation flags\n' >&2
             exit 2
+        fi
+        if [ -n "${FAKE_NIX_GCROOT_SNAPSHOT_LOG:-}" ] && [ -n "${FAKE_NIX_GCROOT_DIR:-}" ]; then
+            {
+                printf 'stage=run_build\n'
+                if [ -d "$FAKE_NIX_GCROOT_DIR" ]; then
+                    for entry in "$FAKE_NIX_GCROOT_DIR"/gcroot-*; do
+                        if [ -L "$entry" ]; then
+                            printf 'link=%s -> %s\n' "$(basename "$entry")" "$(readlink "$entry")"
+                        fi
+                    done
+                fi
+            } >> "$FAKE_NIX_GCROOT_SNAPSHOT_LOG"
         fi
 
         drv="${target%%^*}"

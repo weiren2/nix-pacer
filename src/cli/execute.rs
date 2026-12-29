@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -6,10 +7,11 @@ use anyhow::{Context, Result, bail};
 
 use crate::config::policy::PolicyConfig;
 use crate::nix::activate::{ActivationError, ActivationPlan, activate_with_gcroot_cancellable};
-use crate::nix::backend::RealNixBackend;
+use crate::nix::backend::{RealNixBackend, has_disable_eval_cache_flag, is_raw_drv_target};
 use crate::nix::cli::parse_nix_passthrough_args;
 use crate::nix::gcroot::{
-    GcRootGuard, allocate_link_path, default_runtime_dir, sweep_stale_gcroots,
+    GcRootGuard, allocate_link_path, default_gcroot_dir, legacy_runtime_gcroot_dir,
+    sweep_stale_gcroots,
 };
 use crate::probe::default_probe;
 use crate::scheduler::engine::{SchedulerConfig, SchedulerEngine, SchedulerResult};
@@ -17,7 +19,8 @@ use crate::store::Store;
 use crate::supervisor::lock::RunLock;
 use crate::supervisor::signal::spawn_signal_listener;
 use crate::types::{
-    ActivateAction, BuildCancel, NixBackend, RunOutcome, TrustStatus, unix_now_secs,
+    ActivateAction, BuildCancel, DrvPath, NixBackend, NixPassthroughArgs, RunOutcome, TrustStatus,
+    unix_now_secs,
 };
 use crate::ui::{UiMode, create_ui, format_bytes, format_duration, truncate_chars};
 
@@ -57,11 +60,12 @@ pub(crate) async fn cmd_execute(
     policy.validate_for_host(startup_caps.host_threads.max(1))?;
 
     let _run_lock = RunLock::acquire(&state_dir, &target.flake_ref)?;
-    let runtime_dir = default_runtime_dir();
-    let mut swept_gcroots = sweep_stale_gcroots(&runtime_dir);
-    let fallback_gcroot_dir = state_dir.join("gcroots");
-    if fallback_gcroot_dir != runtime_dir {
-        swept_gcroots += sweep_stale_gcroots(&fallback_gcroot_dir);
+    let gcroot_dir = default_gcroot_dir(&state_dir);
+    let mut swept_gcroots = sweep_stale_gcroots(&gcroot_dir);
+    if let Some(legacy_dir) = legacy_runtime_gcroot_dir()
+        && legacy_dir != gcroot_dir
+    {
+        swept_gcroots += sweep_stale_gcroots(&legacy_dir);
     }
     if swept_gcroots > 0 {
         eprintln!("pacer: removed {swept_gcroots} stale GC root symlink(s)");
@@ -81,11 +85,18 @@ pub(crate) async fn cmd_execute(
     let cancel = BuildCancel::new();
     let signal_handle = spawn_signal_listener(cancel.clone())?;
 
-    let top_drv = match backend
-        .eval_toplevel(&target.flake_ref, &extra_args, cancel.clone())
-        .await
+    // Pin `top_drv` (the `.drv` file itself) immediately after evaluation so concurrent Nix GC
+    // cannot reap unbuilt transitive `.drv` files or `inputSrcs` mid-run.
+    let (top_drv, _top_drv_gcroot) = match eval_and_pin_toplevel(
+        backend.as_ref(),
+        &target.flake_ref,
+        &gcroot_dir,
+        &extra_args,
+        cancel.clone(),
+    )
+    .await
     {
-        Ok(drv) => drv,
+        Ok(pinned) => pinned,
         Err(err) => {
             if let Some(code) = interrupted_exit_code(&signal_handle, &cancel) {
                 return Ok(code);
@@ -106,21 +117,34 @@ pub(crate) async fn cmd_execute(
         }
     };
 
-    if !dry_run.to_fetch.is_empty() {
+    let _prefetch_gcroots: Vec<GcRootGuard> = if !dry_run.to_fetch.is_empty() {
         eprintln!(
             "pacer: pre-fetching {} substitute path(s)...",
             dry_run.to_fetch.len()
         );
-        if let Err(err) = backend
-            .prefetch_substitutes(&dry_run.to_fetch, &extra_args, cancel.clone())
+        match backend
+            .prefetch_substitutes(
+                &dry_run.to_fetch,
+                Some(&gcroot_dir),
+                &extra_args,
+                cancel.clone(),
+            )
             .await
         {
-            if let Some(code) = interrupted_exit_code(&signal_handle, &cancel) {
-                return Ok(code);
+            Ok(links) => links
+                .into_iter()
+                .map(GcRootGuard::from_existing_link)
+                .collect(),
+            Err(err) => {
+                if let Some(code) = interrupted_exit_code(&signal_handle, &cancel) {
+                    return Ok(code);
+                }
+                return Err(err);
             }
-            return Err(err);
         }
-    }
+    } else {
+        Vec::new()
+    };
 
     if let Some(code) = interrupted_exit_code(&signal_handle, &cancel) {
         return Ok(code);
@@ -131,7 +155,7 @@ pub(crate) async fn cmd_execute(
     let mut sched_cfg = SchedulerConfig::new(policy, &target.flake_ref, action);
     sched_cfg.retry_failed = target.retry_failed;
     sched_cfg.target_host = target_host.clone();
-    sched_cfg.gcroot_dir = Some(runtime_dir.clone());
+    sched_cfg.gcroot_dir = Some(gcroot_dir.clone());
     sched_cfg.logs_dir = Some(state_dir.join("logs"));
     sched_cfg.preprobed_capabilities = Some(startup_caps);
     sched_cfg.extra_args = extra_args.clone();
@@ -183,13 +207,13 @@ pub(crate) async fn cmd_execute(
             (Some(guard), Some(path)) => (guard, path),
             (maybe_guard, _) => {
                 drop(maybe_guard);
-                std::fs::create_dir_all(&runtime_dir).with_context(|| {
+                std::fs::create_dir_all(&gcroot_dir).with_context(|| {
                     format!(
                         "failed to prepare GC root directory {}",
-                        runtime_dir.display()
+                        gcroot_dir.display()
                     )
                 })?;
-                let link_path = allocate_link_path(&runtime_dir);
+                let link_path = allocate_link_path(&gcroot_dir);
                 let gcroot = GcRootGuard::from_existing_link(link_path.clone());
                 let out_path = match backend
                     .resolve_out_path(&top_drv, &link_path, &extra_args, cancel.clone())
@@ -220,6 +244,63 @@ pub(crate) async fn cmd_execute(
     }
 
     Ok(ExitCode::SUCCESS)
+}
+
+async fn eval_and_pin_toplevel(
+    backend: &dyn NixBackend,
+    flake_ref: &str,
+    gcroot_dir: &Path,
+    extra_args: &NixPassthroughArgs,
+    cancel: BuildCancel,
+) -> Result<(DrvPath, GcRootGuard)> {
+    let top_drv = backend
+        .eval_toplevel(flake_ref, extra_args, cancel.clone())
+        .await?;
+
+    std::fs::create_dir_all(gcroot_dir).with_context(|| {
+        format!(
+            "failed to prepare GC root directory {}",
+            gcroot_dir.display()
+        )
+    })?;
+
+    let link_path = allocate_link_path(gcroot_dir);
+    let top_drv_gcroot = GcRootGuard::from_existing_link(link_path.clone());
+    match backend
+        .pin_drv_path(&top_drv, &link_path, extra_args, cancel.clone())
+        .await
+    {
+        Ok(()) => Ok((top_drv, top_drv_gcroot)),
+        Err(pin_err) => {
+            drop(top_drv_gcroot);
+            let cancelled = cancel.graceful.is_cancelled() || cancel.force.is_cancelled();
+            if cancelled
+                || is_raw_drv_target(flake_ref)
+                || has_disable_eval_cache_flag(&extra_args.eval_args)
+            {
+                return Err(pin_err);
+            }
+
+            // Guard against a GC race between `nix eval` exiting and `pin_drv_path` registering
+            // the indirect root by forcing one cache-bypassing re-evaluation and re-pin.
+            let mut no_cache_args = extra_args.clone();
+            no_cache_args.eval_args.extend([
+                "--option".to_owned(),
+                "eval-cache".to_owned(),
+                "false".to_owned(),
+            ]);
+            let refreshed_drv = backend
+                .eval_toplevel(flake_ref, &no_cache_args, cancel.clone())
+                .await?;
+
+            let retry_link = allocate_link_path(gcroot_dir);
+            let retry_gcroot = GcRootGuard::from_existing_link(retry_link.clone());
+            backend
+                .pin_drv_path(&refreshed_drv, &retry_link, extra_args, cancel)
+                .await?;
+            Ok((refreshed_drv, retry_gcroot))
+        }
+    }
 }
 
 pub fn format_run_summary(result: &SchedulerResult, cached_count: usize) -> String {
@@ -430,5 +511,221 @@ mod tests {
             )
         );
         assert!(summary.contains("trace   : pacer trace 19"));
+    }
+
+    #[tokio::test]
+    async fn eval_and_pin_toplevel_recovers_once_from_eval_to_pin_race_on_flake_refs() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        use anyhow::bail;
+        use async_trait::async_trait;
+        use tempfile::TempDir;
+        use tokio::sync::mpsc;
+
+        use crate::types::{
+            BuildOutcome, BuildRequest, DaemonConfig, DrvMeta, DryRunPlan, StorePath, WorkerEvent,
+        };
+
+        struct MockPinBackend {
+            eval_calls: Mutex<Vec<Vec<String>>>,
+            pin_calls: Mutex<Vec<DrvPath>>,
+            fail_first_pin: bool,
+            cancel_on_pin: Option<BuildCancel>,
+        }
+
+        #[async_trait]
+        impl NixBackend for MockPinBackend {
+            async fn check_trusted_user(&self) -> Result<TrustStatus> {
+                Ok(TrustStatus::Trusted)
+            }
+            async fn probe_daemon_config(&self, _cancel: BuildCancel) -> Result<DaemonConfig> {
+                Ok(DaemonConfig::default())
+            }
+            async fn eval_toplevel(
+                &self,
+                flake_ref: &str,
+                extra: &NixPassthroughArgs,
+                _cancel: BuildCancel,
+            ) -> Result<DrvPath> {
+                let mut calls = self.eval_calls.lock().unwrap();
+                calls.push(extra.eval_args.clone());
+                if is_raw_drv_target(flake_ref) {
+                    return Ok(DrvPath::from(flake_ref));
+                }
+                if has_disable_eval_cache_flag(&extra.eval_args) {
+                    Ok(DrvPath::from(
+                        "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-refreshed.drv",
+                    ))
+                } else {
+                    Ok(DrvPath::from(
+                        "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-stale.drv",
+                    ))
+                }
+            }
+            async fn pin_drv_path(
+                &self,
+                top_drv: &DrvPath,
+                out_link: &Path,
+                _extra: &NixPassthroughArgs,
+                _cancel: BuildCancel,
+            ) -> Result<()> {
+                let mut calls = self.pin_calls.lock().unwrap();
+                calls.push(top_drv.clone());
+                if let Some(cancel) = &self.cancel_on_pin {
+                    cancel.graceful.cancel();
+                    bail!("pin_drv_path cancelled");
+                }
+                if self.fail_first_pin && calls.len() == 1 {
+                    bail!("path '{}' is not valid", top_drv.as_str());
+                }
+                std::os::unix::fs::symlink(top_drv.as_str(), out_link)?;
+                Ok(())
+            }
+            async fn dry_run_plan(
+                &self,
+                _top_drv: &DrvPath,
+                _extra: &NixPassthroughArgs,
+                _cancel: BuildCancel,
+            ) -> Result<DryRunPlan> {
+                unreachable!()
+            }
+            async fn prefetch_substitutes(
+                &self,
+                _paths: &[StorePath],
+                _gcroot_dir: Option<&Path>,
+                _extra: &NixPassthroughArgs,
+                _cancel: BuildCancel,
+            ) -> Result<Vec<PathBuf>> {
+                Ok(Vec::new())
+            }
+            async fn load_derivations(
+                &self,
+                _drvs: &[DrvPath],
+            ) -> Result<BTreeMap<DrvPath, DrvMeta>> {
+                unreachable!()
+            }
+            async fn run_build(
+                &self,
+                _req: BuildRequest,
+                _tx: mpsc::Sender<WorkerEvent>,
+                _cancel: BuildCancel,
+            ) -> Result<BuildOutcome> {
+                unreachable!()
+            }
+            async fn resolve_out_path(
+                &self,
+                _top_drv: &DrvPath,
+                _out_link: &Path,
+                _extra: &NixPassthroughArgs,
+                _cancel: BuildCancel,
+            ) -> Result<StorePath> {
+                unreachable!()
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let gcroot_dir = dir.path().join("gcroots");
+
+        // 1. Flake ref whose `.drv` vanished between eval and pin recovers via `--option eval-cache false`.
+        let backend = MockPinBackend {
+            eval_calls: Mutex::new(Vec::new()),
+            pin_calls: Mutex::new(Vec::new()),
+            fail_first_pin: true,
+            cancel_on_pin: None,
+        };
+        let (drv, guard) = eval_and_pin_toplevel(
+            &backend,
+            ".#workstation",
+            &gcroot_dir,
+            &NixPassthroughArgs::default(),
+            BuildCancel::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            drv,
+            DrvPath::from("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-refreshed.drv")
+        );
+        assert_eq!(
+            std::fs::read_link(guard.link_path()).unwrap(),
+            Path::new("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-refreshed.drv")
+        );
+        let evals = backend.eval_calls.lock().unwrap().clone();
+        assert_eq!(evals.len(), 2);
+        assert!(evals[0].is_empty());
+        assert_eq!(evals[1], vec!["--option", "eval-cache", "false"]);
+        assert_eq!(backend.pin_calls.lock().unwrap().len(), 2);
+        let link = guard.link_path().to_path_buf();
+        drop(guard);
+        assert!(std::fs::symlink_metadata(&link).is_err());
+
+        // 2. Raw `.drv` target does NOT retry eval on pin failure.
+        let raw_backend = MockPinBackend {
+            eval_calls: Mutex::new(Vec::new()),
+            pin_calls: Mutex::new(Vec::new()),
+            fail_first_pin: true,
+            cancel_on_pin: None,
+        };
+        assert!(
+            eval_and_pin_toplevel(
+                &raw_backend,
+                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-raw.drv",
+                &gcroot_dir,
+                &NixPassthroughArgs::default(),
+                BuildCancel::new(),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(raw_backend.eval_calls.lock().unwrap().len(), 1);
+        assert_eq!(raw_backend.pin_calls.lock().unwrap().len(), 1);
+
+        // 3. Explicit `--no-eval-cache` does NOT re-eval redundantly on pin failure.
+        let nocache_backend = MockPinBackend {
+            eval_calls: Mutex::new(Vec::new()),
+            pin_calls: Mutex::new(Vec::new()),
+            fail_first_pin: true,
+            cancel_on_pin: None,
+        };
+        let nocache_args = NixPassthroughArgs {
+            eval_args: vec!["--no-eval-cache".to_owned()],
+            build_args: Vec::new(),
+        };
+        assert!(
+            eval_and_pin_toplevel(
+                &nocache_backend,
+                ".#workstation",
+                &gcroot_dir,
+                &nocache_args,
+                BuildCancel::new(),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(nocache_backend.eval_calls.lock().unwrap().len(), 1);
+        assert_eq!(nocache_backend.pin_calls.lock().unwrap().len(), 1);
+
+        // 4. Cancellation during `pin_drv_path` never triggers a retry eval.
+        let cancel = BuildCancel::new();
+        let cancelled_backend = MockPinBackend {
+            eval_calls: Mutex::new(Vec::new()),
+            pin_calls: Mutex::new(Vec::new()),
+            fail_first_pin: false,
+            cancel_on_pin: Some(cancel.clone()),
+        };
+        assert!(
+            eval_and_pin_toplevel(
+                &cancelled_backend,
+                ".#workstation",
+                &gcroot_dir,
+                &NixPassthroughArgs::default(),
+                cancel,
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(cancelled_backend.eval_calls.lock().unwrap().len(), 1);
+        assert_eq!(cancelled_backend.pin_calls.lock().unwrap().len(), 1);
     }
 }

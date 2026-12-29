@@ -25,8 +25,8 @@ pub use daemon_config::{
     resolve_multi_user_build_users_fallback,
 };
 pub use gcroot::{
-    GcRootError, GcRootGuard, allocate_link_path, default_runtime_dir, read_out_link_outputs,
-    sweep_stale_gcroots,
+    GcRootError, GcRootGuard, allocate_link_path, default_gcroot_dir, legacy_runtime_gcroot_dir,
+    read_out_link_outputs, sweep_stale_gcroots,
 };
 pub use log_stream::{
     ACT_BUILD, LOG_RING_MAX_BYTES, LogRingBuffer, LogStreamParser, LogStreamSummary,
@@ -41,4 +41,16 @@ pub(crate) fn is_valid_nix_store_path(path: &str) -> bool {
         && !path.ends_with(".drv")
         && !path.chars().any(|c| c.is_whitespace() || c.is_control())
         && !path.split('/').any(|seg| seg == "..")
+}
+
+/// Validates a `/nix/store/<entry>.drv` derivation path (direct child of `/nix/store/` ending
+/// in `.drv`, free of whitespace/control chars and nested path separators).
+pub(crate) fn is_valid_nix_drv_path(path: &str) -> bool {
+    let Some(entry) = path.strip_prefix("/nix/store/") else {
+        return false;
+    };
+    entry.len() > ".drv".len()
+        && entry.ends_with(".drv")
+        && !entry.contains('/')
+        && !entry.chars().any(|c| c.is_whitespace() || c.is_control())
 }

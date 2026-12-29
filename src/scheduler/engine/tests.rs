@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -389,10 +389,11 @@ fn phase_transitions_persist_safe_tail_across_post_fixup_hooks_and_restore_on_in
         async fn prefetch_substitutes(
             &self,
             _paths: &[StorePath],
+            _gcroot_dir: Option<&Path>,
             _extra: &NixPassthroughArgs,
             _cancel: BuildCancel,
-        ) -> Result<()> {
-            Ok(())
+        ) -> Result<Vec<PathBuf>> {
+            Ok(Vec::new())
         }
         async fn load_derivations(&self, _drvs: &[DrvPath]) -> Result<BTreeMap<DrvPath, DrvMeta>> {
             unreachable!()
@@ -577,7 +578,7 @@ fn phase_transitions_persist_safe_tail_across_post_fixup_hooks_and_restore_on_in
         preemptions: 0,
         completed_builds: Vec::new(),
         shutting_down: false,
-        disk_full_aborted: false,
+        abort_reason: None,
         probe_warned: false,
     };
 

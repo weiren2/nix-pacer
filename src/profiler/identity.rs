@@ -207,11 +207,6 @@ fn extract_structural_subdrv_suffix<'a>(
     let (_, ver_and_tail) = parse_drv_name(full_name);
 
     if !ver_and_tail.is_empty() {
-        // If `env["version"]` explicitly accounts for the entire post-pname portion of
-        // `full_name`, there is no distinct post-version sub-derivation suffix.
-        if explicit_version.is_some_and(|v| ver_and_tail == v) {
-            return None;
-        }
         // Walk backward across trailing `-<segment>` suffixes while every consumed segment is a
         // known structural sub-derivation tag and a non-empty version prefix remains before it.
         let mut split_at: Option<usize> = None;
@@ -225,7 +220,16 @@ fn extract_structural_subdrv_suffix<'a>(
                 break;
             }
         }
-        return split_at.map(|idx| &ver_and_tail[idx..]);
+        let suffix = split_at.map(|idx| &ver_and_tail[idx..])?;
+        // If `env["version"]` explicitly accounts for the entire post-pname portion of
+        // `full_name`, suppress ambiguous version tags (e.g. `1.0-init`), while still keeping
+        // unambiguous Nixpkgs packaging wrapper suffixes (`wrapped`, `wrapper`).
+        if explicit_version.is_some_and(|v| ver_and_tail == v)
+            && !matches!(suffix, "wrapped" | "wrapper")
+        {
+            return None;
+        }
+        return Some(suffix);
     }
 
     // No numeric version in `full_name` (e.g., `pname = "slack"`, `name = "slack-wrapper"`).
@@ -811,6 +815,19 @@ mod tests {
         let mut with_extra = meta("tool", "tool-1.0-init");
         with_extra.env.insert("version".into(), "1.0".into());
         assert_eq!(pkg_key(&with_extra).as_str(), "tool-init");
+
+        // Unambiguous Nixpkgs wrapper tags stay separated even when `env["version"]` includes them.
+        let mut wrapped_ver = meta("libreoffice", "libreoffice-26.8.3.1-wrapped");
+        wrapped_ver
+            .env
+            .insert("version".into(), "26.8.3.1-wrapped".into());
+        assert_eq!(pkg_key(&wrapped_ver).as_str(), "libreoffice-wrapped");
+
+        let mut wrapper_ver = meta("firefox", "firefox-135.0-wrapper");
+        wrapper_ver
+            .env
+            .insert("version".into(), "135.0-wrapper".into());
+        assert_eq!(pkg_key(&wrapper_ver).as_str(), "firefox-wrapper");
 
         // Packages whose own name is a structural word stay untouched.
         assert_eq!(pkg_key(&meta("bwrap", "bwrap-0.10.0")).as_str(), "bwrap");

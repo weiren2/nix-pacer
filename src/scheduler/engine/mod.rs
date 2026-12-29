@@ -176,6 +176,12 @@ pub struct CompletedBuildSummary {
     pub attempts: u8,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum AbortReason {
+    DiskFull,
+    StorePathMissing,
+}
+
 #[derive(Debug)]
 pub struct SchedulerResult {
     pub run_id: i64,
@@ -239,7 +245,7 @@ struct RunState {
     preemptions: usize,
     completed_builds: Vec<CompletedBuildSummary>,
     shutting_down: bool,
-    disk_full_aborted: bool,
+    abort_reason: Option<AbortReason>,
     probe_warned: bool,
 }
 
@@ -286,7 +292,7 @@ impl RunState {
             preemptions: 0,
             completed_builds: Vec::new(),
             shutting_down,
-            disk_full_aborted: false,
+            abort_reason: None,
             probe_warned: false,
         }
     }
@@ -502,8 +508,8 @@ impl SchedulerEngine {
 
         let (worker_tx, mut worker_rx) =
             mpsc::channel::<WorkerEvent>(WORKER_EVENT_CHANNEL_CAPACITY);
-        // Derive a run-scoped child cancel token so internal DiskFull aborts cancel active
-        // workers without mutating the caller's signal `BuildCancel`.
+        // Derive a run-scoped child cancel token so internal DiskFull/StorePathMissing aborts
+        // cancel active workers without mutating the caller's signal `BuildCancel`.
         let engine_cancel = cancel.child_token();
         let reprobe_keys = self.compute_initial_reprobe_keys(&planned.profiles);
 
@@ -642,12 +648,14 @@ impl SchedulerEngine {
             return Ok(());
         };
 
-        let is_disk_full = self
+        let abort_reason = self
             .handle_build_completion(tracker, outcome, state, now_sec)
             .await?;
 
-        if is_disk_full {
-            state.disk_full_aborted = true;
+        if let Some(reason) = abort_reason {
+            if state.abort_reason != Some(AbortReason::DiskFull) {
+                state.abort_reason = Some(reason);
+            }
             state.shutting_down = true;
             state.engine_cancel.graceful.cancel();
         }
@@ -823,14 +831,12 @@ impl SchedulerEngine {
         self.flush_telemetry(&mut state)?;
 
         let stats = state.dag.stats();
-        let outcome = if state.disk_full_aborted {
-            RunOutcome::AbortedDiskFull
-        } else if state.shutting_down && !stats.all_realized() {
-            RunOutcome::Interrupted
-        } else if stats.all_realized() {
-            RunOutcome::Succeeded
-        } else {
-            RunOutcome::PartialFailed
+        let outcome = match state.abort_reason {
+            Some(AbortReason::DiskFull) => RunOutcome::AbortedDiskFull,
+            Some(AbortReason::StorePathMissing) => RunOutcome::PartialFailed,
+            None if state.shutting_down && !stats.all_realized() => RunOutcome::Interrupted,
+            None if stats.all_realized() => RunOutcome::Succeeded,
+            None => RunOutcome::PartialFailed,
         };
 
         self.store

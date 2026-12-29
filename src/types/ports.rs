@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -152,18 +152,33 @@ pub trait NixBackend: Send + Sync {
         extra: &NixPassthroughArgs,
         cancel: BuildCancel,
     ) -> Result<DrvPath>;
+    /// Pins `top_drv` (the `.drv` file itself, protecting its transitive `.drv` and `inputSrcs`
+    /// closure from concurrent Nix GC) at `out_link` without building or substituting outputs.
+    async fn pin_drv_path(
+        &self,
+        _top_drv: &DrvPath,
+        _out_link: &Path,
+        _extra: &NixPassthroughArgs,
+        _cancel: BuildCancel,
+    ) -> Result<()> {
+        Ok(())
+    }
     async fn dry_run_plan(
         &self,
         top_drv: &DrvPath,
         extra: &NixPassthroughArgs,
         cancel: BuildCancel,
     ) -> Result<DryRunPlan>;
+    /// Pre-fetches binary substitutes without building. When `gcroot_dir` is `Some`, each batch
+    /// creates indirect GC root symlinks under `gcroot_dir` and returns the created link prefixes
+    /// so the caller can adopt them into `GcRootGuard`s.
     async fn prefetch_substitutes(
         &self,
         paths: &[StorePath],
+        gcroot_dir: Option<&Path>,
         extra: &NixPassthroughArgs,
         cancel: BuildCancel,
-    ) -> Result<()>;
+    ) -> Result<Vec<PathBuf>>;
     async fn load_derivations(&self, drvs: &[DrvPath]) -> Result<BTreeMap<DrvPath, DrvMeta>>;
     async fn run_build(
         &self,
