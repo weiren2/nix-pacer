@@ -60,31 +60,6 @@ jobs:
       - name: Run test suite
         run: cargo test --locked
 
-  rust-macos:
-    name: Rust (macOS)
-    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
-    runs-on: macos-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
-
-      - name: Run test suite
-        run: cargo test --locked
-
   nix:
     name: Nix Flake Check
     runs-on: ubuntu-24.04

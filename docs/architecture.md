@@ -342,5 +342,5 @@ erDiagram
 | `src/ui/` | Scrollback-friendly `AnsiUi` (`ansi.rs`), `PlainUi` (`plain.rs`), and `JsonUi` (`json.rs`) event stream. |
 | `nix/` | Nix package (`package.nix`), `programs.pacer` NixOS module (`module.nix`), and flake checks (`checks.nix`). |
 | `tests/` | Virtual-time multi-host scheduler simulations under `tests/sim_scheduler/` (`main`, `harness`, `lifecycle`, `multi_host`, `allocation`, `refinements`), modularized end-to-end subprocess Nix harness under `tests/subprocess_harness/` (`main`, `support`, `nix_backend`, `nix_config`, `supervisor`, `engine_cli`), and fake Nix CLI fixture (`fixtures/fake-nix.sh`). |
-| `.github/workflows/` | GitHub Actions CI (`ci.yml`: Rust Linux/macOS + Nix flake checks + fixture `shellcheck`) and tagged multi-arch Linux releases (`release.yml`). |
+| `.github/workflows/` | GitHub Actions CI (`ci.yml`: Rust Linux + Nix flake checks + fixture `shellcheck`) and tagged multi-arch Linux releases (`release.yml`). |
 | `docs/` | Usage guide, architecture overview, and algorithms/design decisions specification. |
