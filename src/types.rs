@@ -12,6 +12,10 @@ use tokio_util::sync::CancellationToken;
 
 pub const MIB: u64 = 1024 * 1024;
 pub const GIB: u64 = 1024 * 1024 * 1024;
+/// Minimum memory forecast held for an active build in a safe tail phase (`fixupPhase`,
+/// `stripPhase`, `distPhase`, `pythonOutputDistPhase`) so admission headroom and active-wait
+/// RAM recovery share a single source of truth.
+pub const SAFE_TAIL_MIN_HELD_RAM_BYTES: u64 = 512 * MIB;
 
 /// Current Unix wall-clock timestamp in whole seconds.
 pub fn unix_now_secs() -> i64 {
@@ -226,95 +230,327 @@ impl Accelerator {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ColdPriorSpec {
-    pub base_mem_bytes: u64,
-    pub mem_per_core_bytes: u64,
-    pub default_wall_sec: f64,
+/// Phases strictly after compilation, linking, testing, and installation where outputs are only
+/// patched, stripped, or archived. Explicitly excludes `installPhase`, which can run heavy
+/// parallel compilation or documentation generation.
+pub fn is_safe_tail_phase(phase: Option<&str>) -> bool {
+    matches!(
+        phase,
+        Some("fixupPhase" | "distPhase" | "stripPhase" | "pythonOutputDistPhase")
+    )
 }
 
-impl ColdPriorSpec {
+/// Phases that execute real compilation, testing, installation, or configuration work and
+/// therefore exit a previously entered safe tail phase.
+///
+/// Intentionally excludes `pre*`/`post*` sub-hooks (such as `postPatchMkspecs` or `postFixup`)
+/// and unrecognized packaging hooks so entering `fixupPhase` keeps `ActiveBuild::in_safe_tail`
+/// active across benign post-fixup hooks while still restoring full core/memory accounting if a
+/// derivation transitions into `installCheckPhase`, `pytestCheckPhase`, `buildPhase`, etc.
+pub fn is_compute_reentry_phase(phase: Option<&str>) -> bool {
+    let Some(name) = phase else {
+        return false;
+    };
+    if is_safe_tail_phase(Some(name)) {
+        return false;
+    }
+    let is_prefixed_hook = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|c| c.is_ascii_uppercase())
+    };
+    if is_prefixed_hook("pre") || is_prefixed_hook("post") {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "build"
+            | "compile"
+            | "check"
+            | "test"
+            | "tests"
+            | "install"
+            | "installcheck"
+            | "configure"
+            | "unpack"
+    ) || lower.ends_with("buildphase")
+        || lower.ends_with("buildhook")
+        || lower.ends_with("compilephase")
+        || lower.ends_with("checkphase")
+        || lower.ends_with("checkhook")
+        || lower.ends_with("testphase")
+        || lower.ends_with("testsphase")
+        || lower.ends_with("testhook")
+        || lower.ends_with("installphase")
+        || lower.ends_with("installhook")
+        || lower.ends_with("configurephase")
+        || lower.ends_with("configurehook")
+        || lower.ends_with("unpackphase")
+        || lower.ends_with("profilingphase")
+}
+
+/// Two-parameter per-build wall-time model:
+/// `T(c) = serial_sec + parallel_work_sec / min(c, max_useful_cores)`.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BuildTiming {
+    pub serial_sec: f64,
+    pub parallel_work_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_useful_cores: Option<u16>,
+}
+
+impl BuildTiming {
+    fn effective_cores(&self, cores: u16) -> u16 {
+        let c = cores.max(1);
+        match self.max_useful_cores {
+            Some(cap) => c.min(cap.max(1)),
+            None => c,
+        }
+    }
+
+    fn sanitized_serial(&self) -> f64 {
+        if self.serial_sec.is_finite() && self.serial_sec > 0.0 {
+            self.serial_sec
+        } else {
+            0.0
+        }
+    }
+
+    fn sanitized_parallel(&self) -> f64 {
+        if self.parallel_work_sec.is_finite() && self.parallel_work_sec > 0.0 {
+            self.parallel_work_sec
+        } else {
+            0.0
+        }
+    }
+
+    /// Predicted wall time in seconds when given `cores` threads.
+    pub fn wall_sec_at(&self, cores: u16) -> f64 {
+        let eff = self.effective_cores(cores);
+        self.sanitized_serial() + self.sanitized_parallel() / f64::from(eff)
+    }
+
+    /// Wall-time reduction (seconds) gained by adding one core beyond `cores`.
+    /// Returns `0.0` once `cores >= max_useful_cores`.
+    pub fn marginal_time_saved(&self, cores: u16) -> f64 {
+        let c = cores.max(1);
+        if self.max_useful_cores.is_some_and(|cap| c >= cap.max(1)) {
+            return 0.0;
+        }
+        (self.wall_sec_at(c) - self.wall_sec_at(c.saturating_add(1))).max(0.0)
+    }
+
+    /// Ratio of total 1-core work to serial work: `1 + parallel_work_sec / max(serial_sec, 1e-6)`.
+    pub fn parallel_ratio(&self) -> f64 {
+        let s = self.sanitized_serial().max(1e-6);
+        1.0 + self.sanitized_parallel() / s
+    }
+
+    /// Largest core count at which core efficiency `T(1) / (c * T(c))` stays at or above `min_eff`:
+    /// `floor((serial + parallel) / (min_eff * serial) - parallel / serial)`, clamped to
+    /// `1..=max_useful_cores`.
+    pub fn cores_at_min_efficiency(&self, min_eff: f64) -> u16 {
+        let w = self.sanitized_parallel();
+        if w <= 0.0 {
+            return 1;
+        }
+        if !min_eff.is_finite() || min_eff <= 0.0 {
+            return self.max_useful_cores.map_or(u16::MAX, |cap| cap.max(1));
+        }
+        if min_eff >= 1.0 {
+            return 1;
+        }
+        let s = self.sanitized_serial().max(1e-6);
+        let raw = ((s + w) / (min_eff * s) - w / s).floor();
+        let c = if !raw.is_finite() || raw <= 1.0 {
+            1
+        } else if raw >= f64::from(u16::MAX) {
+            u16::MAX
+        } else {
+            raw as u16
+        };
+        match self.max_useful_cores {
+            Some(cap) => c.clamp(1, cap.max(1)),
+            None => c.max(1),
+        }
+    }
+
+    /// Total core-seconds occupied by this build when assigned `cores` threads.
+    pub fn core_work_sec_at(&self, cores: u16) -> f64 {
+        let c = cores.max(1);
+        f64::from(c) * self.wall_sec_at(c)
+    }
+}
+
+/// Static initial memory and timing profile used when a package has no empirical history yet.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitialProfile {
+    pub base_mem_bytes: u64,
+    pub mem_per_core_bytes: u64,
+    pub serial_sec: f64,
+    pub parallel_work_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_useful_cores: Option<u16>,
+}
+
+impl InitialProfile {
     pub const fn predict_mem_bytes(&self, cores: u16) -> u64 {
         self.base_mem_bytes
             .saturating_add(self.mem_per_core_bytes.saturating_mul(cores as u64))
     }
+
+    pub const fn timing(&self) -> BuildTiming {
+        BuildTiming {
+            serial_sec: self.serial_sec,
+            parallel_work_sec: self.parallel_work_sec,
+            max_useful_cores: self.max_useful_cores,
+        }
+    }
 }
 
-/// Cold-start resource prior used strictly when `sample_count == 0`.
+/// Static derivation classification capturing initial memory, timing, scalability, and fast-lane
+/// eligibility before empirical samples exist.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
-pub enum ColdPrior {
+pub enum BuildKind {
     Fetch,
-    Trivial,
-    Serial,
+    Lightweight,
+    SingleCore,
+    LowParallel,
     #[default]
     Standard,
+    ParallelTooling,
     BigParallel,
     Cuda,
     Rocm,
     ExclusivePgo,
 }
 
-impl ColdPrior {
-    pub const ALL: [Self; 8] = [
+string_enum!(BuildKind, "BuildKind" {
+    Fetch => "fetch",
+    Lightweight => "lightweight",
+    SingleCore => "single-core",
+    LowParallel => "low-parallel",
+    Standard => "standard",
+    ParallelTooling => "parallel-tooling",
+    BigParallel => "big-parallel",
+    Cuda => "cuda",
+    Rocm => "rocm",
+    ExclusivePgo => "exclusive-pgo",
+});
+
+impl BuildKind {
+    pub const ALL: [Self; 10] = [
         Self::Fetch,
-        Self::Trivial,
-        Self::Serial,
+        Self::Lightweight,
+        Self::SingleCore,
+        Self::LowParallel,
         Self::Standard,
+        Self::ParallelTooling,
         Self::BigParallel,
         Self::Cuda,
         Self::Rocm,
         Self::ExclusivePgo,
     ];
 
-    pub const fn spec(self) -> ColdPriorSpec {
+    pub const fn initial_profile(self) -> InitialProfile {
         match self {
-            Self::Fetch => ColdPriorSpec {
+            Self::Fetch => InitialProfile {
                 base_mem_bytes: 128 * MIB,
                 mem_per_core_bytes: 0,
-                default_wall_sec: 10.0,
+                serial_sec: 10.0,
+                parallel_work_sec: 0.0,
+                max_useful_cores: Some(1),
             },
-            Self::Trivial => ColdPriorSpec {
+            Self::Lightweight => InitialProfile {
                 base_mem_bytes: 128 * MIB,
                 mem_per_core_bytes: 0,
-                default_wall_sec: 1.0,
+                serial_sec: 1.0,
+                parallel_work_sec: 0.0,
+                max_useful_cores: Some(1),
             },
-            Self::Serial => ColdPriorSpec {
+            Self::SingleCore => InitialProfile {
                 base_mem_bytes: 256 * MIB,
                 mem_per_core_bytes: 256 * MIB,
-                default_wall_sec: 30.0,
+                serial_sec: 30.0,
+                parallel_work_sec: 0.0,
+                max_useful_cores: Some(1),
             },
-            Self::Standard => ColdPriorSpec {
+            Self::LowParallel => InitialProfile {
+                base_mem_bytes: 256 * MIB,
+                mem_per_core_bytes: 256 * MIB,
+                serial_sec: 11.2,
+                parallel_work_sec: 3.8,
+                max_useful_cores: Some(2),
+            },
+            Self::Standard => InitialProfile {
                 base_mem_bytes: 512 * MIB,
                 mem_per_core_bytes: 600 * MIB,
-                default_wall_sec: 45.0,
+                serial_sec: 22.5,
+                parallel_work_sec: 90.0,
+                max_useful_cores: None,
             },
-            Self::BigParallel => ColdPriorSpec {
+            Self::ParallelTooling => InitialProfile {
+                base_mem_bytes: 512 * MIB,
+                mem_per_core_bytes: 600 * MIB,
+                serial_sec: 16.4,
+                parallel_work_sec: 114.5,
+                max_useful_cores: None,
+            },
+            Self::BigParallel => InitialProfile {
                 base_mem_bytes: GIB,
                 mem_per_core_bytes: GIB,
-                default_wall_sec: 180.0,
+                serial_sec: 60.8,
+                parallel_work_sec: 953.2,
+                max_useful_cores: None,
             },
-            Self::Cuda => ColdPriorSpec {
+            Self::Cuda => InitialProfile {
                 base_mem_bytes: 4 * GIB,
                 mem_per_core_bytes: 2253 * MIB,
-                default_wall_sec: 1200.0,
+                serial_sec: 405.6,
+                parallel_work_sec: 6354.9,
+                max_useful_cores: None,
             },
-            Self::Rocm => ColdPriorSpec {
+            Self::Rocm => InitialProfile {
                 base_mem_bytes: 4 * GIB,
                 mem_per_core_bytes: 3277 * MIB,
-                default_wall_sec: 900.0,
+                serial_sec: 304.2,
+                parallel_work_sec: 4766.2,
+                max_useful_cores: None,
             },
-            Self::ExclusivePgo => ColdPriorSpec {
+            Self::ExclusivePgo => InitialProfile {
                 base_mem_bytes: 6 * GIB,
                 mem_per_core_bytes: 1536 * MIB,
-                default_wall_sec: 1800.0,
+                serial_sec: 608.5,
+                parallel_work_sec: 9532.4,
+                max_useful_cores: None,
             },
         }
     }
 
+    pub const fn is_lightweight(self) -> bool {
+        matches!(self, Self::Lightweight)
+    }
+
+    /// Default scalable work fraction used to normalize `log_only` or single-core samples.
+    pub const fn default_parallel_fraction(self) -> f64 {
+        match self {
+            Self::Fetch | Self::Lightweight | Self::SingleCore => 0.0,
+            Self::LowParallel => 0.25,
+            Self::Standard => 0.80,
+            Self::ParallelTooling => 0.875,
+            Self::BigParallel | Self::Cuda | Self::Rocm | Self::ExclusivePgo => 0.94,
+        }
+    }
+
     pub const fn predict_mem_bytes(self, cores: u16) -> u64 {
-        self.spec().predict_mem_bytes(cores)
+        self.initial_profile().predict_mem_bytes(cores)
+    }
+
+    pub const fn initial_timing(self) -> BuildTiming {
+        self.initial_profile().timing()
     }
 }
 
@@ -626,6 +862,8 @@ impl DaemonConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostCapabilities {
     pub host_threads: u16,
+    #[serde(default)]
+    pub online_threads: u16,
     pub mem_total_bytes: u64,
     pub swap_kind: SwapKind,
     pub zfs_present: bool,
@@ -634,12 +872,34 @@ pub struct HostCapabilities {
     pub dedicated_build_slice: bool,
     pub cgroup_attribution_available: bool,
     pub daemon: DaemonConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_cpu_weight: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_slice_cpu_weight: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_nice: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_cpu_sched_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_io_weight: Option<u64>,
 }
 
 impl HostCapabilities {
     pub fn with_daemon(mut self, daemon: DaemonConfig) -> Self {
         self.daemon = daemon;
         self
+    }
+
+    /// Online host CPU thread count (unconstrained by build cpuset), falling back to
+    /// `host_threads` when unset/0.
+    pub const fn effective_online_threads(&self) -> u16 {
+        if self.online_threads > 0 {
+            self.online_threads
+        } else if self.host_threads > 0 {
+            self.host_threads
+        } else {
+            1
+        }
     }
 
     /// Static `nix-daemon` build-user pool cap; `None` when UIDs are dynamically allocated or
@@ -687,6 +947,10 @@ pub struct DrvMeta {
     pub pname: String,
     pub version: String,
     pub system: String,
+    #[serde(default)]
+    pub builder: String,
+    #[serde(default)]
+    pub builder_args: Vec<String>,
     pub outputs: BTreeMap<String, StorePath>,
     /// Required output names per input derivation so builds realize exact `^out,dev` sets.
     pub input_drvs: BTreeMap<DrvPath, Vec<String>>,
@@ -758,6 +1022,8 @@ pub struct CgroupSummary {
     pub cpu_user_sec: Option<f64>,
     pub cpu_sys_sec: Option<f64>,
     pub build_phase_cpu_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_active_cores: Option<f64>,
     pub peak_anon_commit_bytes: Option<u64>,
     pub peak_total_mem_bytes: Option<u64>,
     pub cgroup_memory_peak_bytes: Option<u64>,
@@ -880,7 +1146,13 @@ pub struct SystemSnapshot {
     #[serde(default)]
     pub build_io_psi: Option<PsiMetric>,
     pub psi_cpu: Option<PsiMetric>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_psi_cpu: Option<PsiMetric>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_psi_cpu: Option<PsiMetric>,
     pub host_cpu_busy_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_build_busy_cores: Option<f64>,
     pub zfs_arc: Option<ZfsArc>,
     pub loadavg_1m: f64,
     pub host_threads: u16,
@@ -1056,20 +1328,6 @@ pub enum DrainTarget {
     ReservedGiant(DrvPath),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AdmissionDecision {
-    Admit {
-        cores: u16,
-        estimated_commit_bytes: u64,
-        effective_core_footprint: u16,
-        uses_arc_reclaim: bool,
-        solo_with_swap: bool,
-        forced_progress: bool,
-        reason: &'static str,
-    },
-    Defer(DeferReason),
-}
-
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeferReason {
@@ -1087,6 +1345,7 @@ pub enum DeferReason {
     QuietHostBusy,
     ReservedGiantDraining,
     MemoryExhaustedHalt,
+    WaitingForCores,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1129,20 +1388,91 @@ pub struct ActiveBuild {
     pub quiet_host: bool,
     pub force_solo: bool,
     pub is_mem_heavy: bool,
+    #[serde(default)]
+    pub is_lightweight: bool,
     pub assigned_cores: u16,
     pub effective_core_footprint: u16,
     pub predicted_peak_bytes: u64,
     pub live_commit_bytes: u64,
     pub ram_commit_bytes: u64,
+    #[serde(default)]
+    pub est_wall_sec: f64,
     pub started_unix: i64,
     pub elapsed_sec: f64,
     pub current_phase: Option<String>,
+    #[serde(default)]
+    pub in_safe_tail: bool,
     pub attempt: u8,
     pub concurrent_jobs_start: u16,
     pub concurrent_jobs_max: u16,
     pub pressure_band_at_start: PressureBand,
     pub mem_avail_at_start: u64,
     pub preempting: bool,
+}
+
+impl ActiveBuild {
+    /// Returns `true` for fast-lane builds (`Fetch` or `is_lightweight`) that execute outside the
+    /// compute core and job-slot budgets.
+    pub const fn is_fast_lane(&self) -> bool {
+        matches!(self.mode, ScheduleMode::Fetch) || self.is_lightweight
+    }
+
+    /// Updates `current_phase` and tracks sticky safe-tail state: entering `is_safe_tail_phase`
+    /// latches `in_safe_tail = true`, custom post-fixup hooks (e.g. `postPatchMkspecs`) preserve
+    /// it, and entering an explicit compute/check phase resets it to `false`.
+    pub fn update_phase(&mut self, phase: Option<String>) {
+        if phase.is_none() {
+            self.in_safe_tail = false;
+        } else if is_safe_tail_phase(phase.as_deref()) {
+            self.in_safe_tail = true;
+        } else if is_compute_reentry_phase(phase.as_deref()) {
+            self.in_safe_tail = false;
+        }
+        self.current_phase = phase;
+    }
+
+    /// Returns `true` while the build is in a safe post-compile tail phase (including benign
+    /// post-fixup hooks reached after entering `fixupPhase`).
+    pub fn is_in_safe_tail(&self) -> bool {
+        self.in_safe_tail || is_safe_tail_phase(self.current_phase.as_deref())
+    }
+
+    /// Dynamic core footprint charged against the active core budget.
+    /// Drops to at most `1` during safe tail phases and restores full footprint if the build
+    /// re-enters a compute/check phase (such as `installCheckPhase`).
+    pub fn active_core_footprint(&self) -> u16 {
+        if self.is_fast_lane() {
+            0
+        } else if self.is_in_safe_tail() {
+            self.effective_core_footprint.min(1)
+        } else {
+            self.effective_core_footprint
+        }
+    }
+
+    /// Conservative remaining wall-time estimate (seconds) based on `self.elapsed_sec` and
+    /// `self.est_wall_sec`, used for batch makespan scoring and short-job backfill checks.
+    pub fn estimate_remaining_sec(&self) -> f64 {
+        if self.is_in_safe_tail() {
+            return 5.0;
+        }
+        let elapsed = if self.elapsed_sec.is_finite() && self.elapsed_sec > 0.0 {
+            self.elapsed_sec
+        } else {
+            0.0
+        };
+        let est = if self.est_wall_sec.is_finite() && self.est_wall_sec > 0.0 {
+            self.est_wall_sec
+        } else {
+            0.0
+        };
+        let raw = if est > 0.0 && elapsed <= est {
+            (est - elapsed).max(0.25 * est)
+        } else {
+            0.5 * elapsed
+        };
+        raw.max(1.0)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1301,21 +1631,26 @@ pub struct BuildSample {
     pub phase_timeline_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_active_cores: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PkgProfile {
     pub pkg_key: PkgKey,
     pub sample_count: u32,
-    pub ewma_wall_sec: f64,
+    pub serial_sec: f64,
+    pub parallel_work_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_active_cores: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_useful_cores: Option<u16>,
     pub peak_commit_bytes: Option<u64>,
     pub p95_peak_swap_bytes: Option<u64>,
     pub base_mem_bytes: Option<u64>,
     pub mem_per_core_bytes: Option<u64>,
     pub single_point_ref_cores: Option<u16>,
     pub is_calibrated: bool,
-    pub build_parallelism_p50: Option<f64>,
-    pub core_efficiency: Option<f64>,
     pub max_tested_cores: Option<u16>,
     pub oversubscription_max: Option<f64>,
     pub is_oversubscriber: bool,
@@ -1331,6 +1666,20 @@ pub struct PkgProfile {
     pub builds_since_mode_change: u32,
     pub last_mode_change_at: Option<i64>,
     pub updated_at: i64,
+}
+
+impl PkgProfile {
+    pub const fn timing(&self) -> BuildTiming {
+        BuildTiming {
+            serial_sec: self.serial_sec,
+            parallel_work_sec: self.parallel_work_sec,
+            max_useful_cores: self.max_useful_cores,
+        }
+    }
+
+    pub fn est_wall_sec_at(&self, cores: u16) -> f64 {
+        self.timing().wall_sec_at(cores)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1527,6 +1876,14 @@ pub struct RunTelemetrySample {
     pub psi_mem_full10: f64,
     pub psi_io_full10: f64,
     pub cpu_busy_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psi_cpu_some10: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_psi_cpu_some10: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_psi_cpu_some10: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_build_busy_cores: Option<f64>,
 }
 
 #[cfg(test)]
@@ -1784,12 +2141,20 @@ mod tests {
     }
 
     #[test]
-    fn sql_enum_roundtrips_and_cold_priors() {
+    fn sql_enum_roundtrips_and_build_kinds() {
         for mode in ScheduleMode::ALL {
             assert_eq!(ScheduleMode::from_str(mode.as_str()).unwrap(), mode);
         }
         for accel in Accelerator::ALL {
             assert_eq!(Accelerator::from_str(accel.as_str()).unwrap(), accel);
+        }
+        for kind in BuildKind::ALL {
+            assert_eq!(BuildKind::from_str(kind.as_str()).unwrap(), kind);
+            let prof = kind.initial_profile();
+            assert!(prof.base_mem_bytes > 0);
+            assert!(prof.serial_sec > 0.0);
+            assert!(prof.parallel_work_sec >= 0.0);
+            assert!((0.0..=1.0).contains(&kind.default_parallel_fraction()));
         }
         for src in [
             ModeSource::Manual,
@@ -1807,24 +2172,194 @@ mod tests {
         ] {
             assert_eq!(SwapKind::from_str(kind.as_str()).unwrap(), kind);
         }
-        for prior in ColdPrior::ALL {
-            let spec = prior.spec();
-            assert!(spec.base_mem_bytes > 0);
-            assert!(spec.default_wall_sec > 0.0);
-        }
+
+        assert!(BuildKind::Lightweight.is_lightweight());
+        assert!(!BuildKind::Fetch.is_lightweight());
+        assert!(!BuildKind::SingleCore.is_lightweight());
+        assert!(!BuildKind::Standard.is_lightweight());
+
         assert_eq!(
-            ColdPrior::Cuda.predict_mem_bytes(10),
+            BuildKind::Cuda.predict_mem_bytes(10),
             4 * GIB + 10 * 2253 * MIB
         );
-        assert_eq!(ColdPrior::Cuda.spec().default_wall_sec, 1200.0);
-        assert_eq!(ColdPrior::Trivial.predict_mem_bytes(1), 128 * MIB);
-        assert_eq!(ColdPrior::Trivial.predict_mem_bytes(16), 128 * MIB);
-        assert_eq!(ColdPrior::Trivial.spec().default_wall_sec, 1.0);
+        assert!((BuildKind::Cuda.initial_timing().wall_sec_at(8) - 1200.0).abs() < 0.1);
+        assert_eq!(BuildKind::Lightweight.predict_mem_bytes(1), 128 * MIB);
+        assert_eq!(BuildKind::Lightweight.predict_mem_bytes(16), 128 * MIB);
+        assert_eq!(BuildKind::Lightweight.initial_profile().serial_sec, 1.0);
+        assert_eq!(
+            BuildKind::LowParallel.initial_profile().max_useful_cores,
+            Some(2)
+        );
+        assert_eq!(BuildKind::Standard.default_parallel_fraction(), 0.80);
+        assert_eq!(
+            BuildKind::ParallelTooling.default_parallel_fraction(),
+            0.875
+        );
+        assert_eq!(BuildKind::BigParallel.default_parallel_fraction(), 0.94);
+
         assert_eq!(safe_retry_cap(1), 1);
         assert_eq!(safe_retry_cap(4), 2);
         assert_eq!(safe_retry_cap(8), 2);
         assert_eq!(safe_retry_cap(16), 4);
         assert_eq!(safe_retry_cap(32), 8);
         assert_eq!(safe_retry_cap(128), 8);
+    }
+
+    #[test]
+    fn build_timing_wall_marginal_efficiency_and_work() {
+        let standard = BuildKind::Standard.initial_timing();
+        assert!((standard.wall_sec_at(1) - 112.5).abs() < 1e-9);
+        assert!((standard.wall_sec_at(4) - 45.0).abs() < 1e-9);
+        assert!((standard.parallel_ratio() - 5.0).abs() < 1e-9);
+        assert!((standard.marginal_time_saved(1) - 45.0).abs() < 1e-9);
+        assert!((standard.marginal_time_saved(4) - (45.0 - 40.5)).abs() < 1e-9);
+        assert_eq!(standard.cores_at_min_efficiency(0.60), 4);
+        assert!((standard.core_work_sec_at(4) - 180.0).abs() < 1e-9);
+
+        let capped = BuildTiming {
+            serial_sec: 10.0,
+            parallel_work_sec: 120.0,
+            max_useful_cores: Some(4),
+        };
+        assert!((capped.wall_sec_at(4) - 40.0).abs() < 1e-9);
+        assert!((capped.wall_sec_at(16) - 40.0).abs() < 1e-9);
+        assert_eq!(capped.marginal_time_saved(4), 0.0);
+        assert_eq!(capped.marginal_time_saved(8), 0.0);
+        assert!(capped.marginal_time_saved(3) > 0.0);
+        assert_eq!(capped.cores_at_min_efficiency(0.60), 4);
+
+        let serial = BuildKind::SingleCore.initial_timing();
+        assert_eq!(serial.wall_sec_at(1), 30.0);
+        assert_eq!(serial.wall_sec_at(16), 30.0);
+        assert_eq!(serial.marginal_time_saved(1), 0.0);
+        assert_eq!(serial.parallel_ratio(), 1.0);
+        assert_eq!(serial.cores_at_min_efficiency(0.60), 1);
+        assert_eq!(serial.cores_at_min_efficiency(0.20), 1);
+    }
+
+    #[test]
+    fn active_build_fast_lane_tail_footprint_and_remaining_estimate() {
+        let mut build = ActiveBuild {
+            drv_path: DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-pkg-1.0.drv"),
+            pkg_key: PkgKey::from("pkg"),
+            mode: ScheduleMode::Parallel,
+            mode_source: ModeSource::Default,
+            accelerator: Accelerator::None,
+            quiet_host: false,
+            force_solo: false,
+            is_mem_heavy: false,
+            is_lightweight: false,
+            assigned_cores: 8,
+            effective_core_footprint: 8,
+            predicted_peak_bytes: 4 * GIB,
+            live_commit_bytes: 2 * GIB,
+            ram_commit_bytes: 2 * GIB,
+            est_wall_sec: 100.0,
+            started_unix: 1_700_000_000,
+            elapsed_sec: 40.0,
+            current_phase: Some("buildPhase".into()),
+            in_safe_tail: false,
+            attempt: 1,
+            concurrent_jobs_start: 1,
+            concurrent_jobs_max: 1,
+            pressure_band_at_start: PressureBand::Green,
+            mem_avail_at_start: 64 * GIB,
+            preempting: false,
+        };
+
+        assert!(!build.is_fast_lane());
+        assert!(!build.is_in_safe_tail());
+        assert_eq!(build.active_core_footprint(), 8);
+        assert!((build.estimate_remaining_sec() - 60.0).abs() < 1e-9);
+
+        // Near end of estimate clamps to 0.25 * est; overrun uses 0.5 * elapsed.
+        build.elapsed_sec = 90.0;
+        assert!((build.estimate_remaining_sec() - 25.0).abs() < 1e-9);
+        build.elapsed_sec = 120.0;
+        assert!((build.estimate_remaining_sec() - 60.0).abs() < 1e-9);
+
+        // Entering safe tail phase latches `in_safe_tail`, dropping footprint to 1 and remaining to 5s.
+        build.update_phase(Some("fixupPhase".into()));
+        assert!(is_safe_tail_phase(build.current_phase.as_deref()));
+        assert!(build.is_in_safe_tail());
+        assert_eq!(build.active_core_footprint(), 1);
+        assert_eq!(build.estimate_remaining_sec(), 5.0);
+
+        // Custom post-fixup hooks (e.g. `postPatchMkspecs`) preserve `in_safe_tail` without snapping back!
+        build.update_phase(Some("postPatchMkspecs".into()));
+        assert!(!is_compute_reentry_phase(build.current_phase.as_deref()));
+        assert!(build.is_in_safe_tail());
+        assert_eq!(build.active_core_footprint(), 1);
+        assert_eq!(build.estimate_remaining_sec(), 5.0);
+
+        // Transitioning into an explicit compute/check phase after fixupPhase restores full footprint.
+        build.update_phase(Some("installCheckPhase".into()));
+        assert!(is_compute_reentry_phase(build.current_phase.as_deref()));
+        assert!(!build.is_in_safe_tail());
+        assert_eq!(build.active_core_footprint(), 8);
+        assert!((build.estimate_remaining_sec() - 60.0).abs() < 1e-9);
+
+        // Re-entering another safe tail phase latches again; explicit compute phases reset cleanly.
+        build.update_phase(Some("distPhase".into()));
+        assert!(build.is_in_safe_tail());
+        build.update_phase(Some("pytestCheckPhase".into()));
+        assert!(!build.is_in_safe_tail());
+        build.update_phase(Some("stripPhase".into()));
+        assert!(build.is_in_safe_tail());
+        build.update_phase(Some("cargoBuildHook".into()));
+        assert!(!build.is_in_safe_tail());
+
+        // Fast-lane builds (lightweight and Fetch) always report 0 core footprint.
+        build.is_lightweight = true;
+        assert!(build.is_fast_lane());
+        assert_eq!(build.active_core_footprint(), 0);
+
+        build.is_lightweight = false;
+        build.mode = ScheduleMode::Fetch;
+        assert!(build.is_fast_lane());
+        assert_eq!(build.active_core_footprint(), 0);
+    }
+
+    #[test]
+    fn compute_reentry_phase_matches_compute_and_skips_post_fixup_hooks() {
+        for reentry in [
+            "buildPhase",
+            "build",
+            "compilePhase",
+            "ninjaBuildPhase",
+            "cargoBuildHook",
+            "checkPhase",
+            "installCheckPhase",
+            "pytestCheckPhase",
+            "mesonCheckPhase",
+            "cargoCheckHook",
+            "installPhase",
+            "configurePhase",
+            "cmakeConfigurePhase",
+            "mesonConfigurePhase",
+            "unpackPhase",
+        ] {
+            assert!(
+                is_compute_reentry_phase(Some(reentry)),
+                "expected compute reentry for {reentry}"
+            );
+        }
+        for non_reentry in [
+            "fixupPhase",
+            "distPhase",
+            "stripPhase",
+            "pythonOutputDistPhase",
+            "postPatchMkspecs",
+            "postFixup",
+            "preDist",
+            "wrapQtAppsHook",
+            "autoPatchelfHook",
+        ] {
+            assert!(
+                !is_compute_reentry_phase(Some(non_reentry)),
+                "expected non-reentry for {non_reentry}"
+            );
+        }
+        assert!(!is_compute_reentry_phase(None));
     }
 }

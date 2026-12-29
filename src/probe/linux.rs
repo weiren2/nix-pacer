@@ -11,16 +11,18 @@ use async_trait::async_trait;
 use tokio::process::Command;
 
 use crate::probe::{
-    CpuBusyWindow, ProbeDiagnostics, SystemdDaemonUnitInfo, collect_cgroup_tree_pids_depth,
-    evaluate_cgroup_delegation, find_drv_cgroup_dir, find_effective_cpuset_threads,
-    has_core_cgroup_controllers, host_thread_count, is_cached_cgroup_live, is_dedicated_nix_slice,
-    is_dedicated_nix_slice_name, journal_line_matches_drv_oom, parse_arcstats,
-    parse_cgroup_memory_events, parse_cgroup_memory_stat, parse_cgroup_u64, parse_controller_list,
-    parse_loadavg, parse_meminfo, parse_nixbld_uids, parse_proc_self_cgroup_v2_path,
-    parse_proc_stat_cpu_ticks, parse_proc_stat_host_cpu, parse_proc_status,
-    parse_proc_swaps_with_zram, parse_psi, parse_systemctl_show, parse_zram_mm_stat_mem_used_total,
-    parse_zswap_enabled, read_build_cgroup_io_psi, read_cgroup_dir_stats,
-    systemd_slice_cgroup_rel_path,
+    CgroupCpuBusyWindow, CpuBusyWindow, ProbeDiagnostics, SystemdDaemonUnitInfo,
+    collect_cgroup_tree_pids_depth, compute_non_build_busy_cores, evaluate_cgroup_delegation,
+    find_drv_cgroup_dir, find_effective_cpuset_threads, has_core_cgroup_controllers,
+    host_thread_count, is_cached_cgroup_live, is_dedicated_nix_slice, journal_line_matches_drv_oom,
+    parse_arcstats, parse_cgroup_memory_events, parse_cgroup_memory_stat, parse_cgroup_u64,
+    parse_controller_list, parse_cpulist, parse_loadavg, parse_meminfo, parse_nixbld_uids,
+    parse_proc_self_cgroup_v2_path, parse_proc_stat_cpu_ticks, parse_proc_stat_host_cpu,
+    parse_proc_stat_online_cpus, parse_proc_status, parse_proc_swaps_with_zram, parse_psi,
+    parse_systemctl_show, parse_zram_mm_stat_mem_used_total, parse_zswap_enabled,
+    read_build_cgroup_io_psi, read_cgroup_cpu_psi, read_cgroup_cpu_usage_usec,
+    read_cgroup_cpu_weight, read_cgroup_dir_stats, read_effective_daemon_weights,
+    resolve_nix_build_slice_in_root,
 };
 use crate::types::{
     AttributionSource, CgroupSample, CgroupStats, CgroupTarget, DaemonConfig, HostCapabilities,
@@ -28,6 +30,9 @@ use crate::types::{
 };
 
 const CGROUP_FS_ROOT: &str = "/sys/fs/cgroup";
+const CGROUP_USER_SLICE: &str = "/sys/fs/cgroup/user.slice";
+const CGROUP_SYSTEM_SLICE: &str = "/sys/fs/cgroup/system.slice";
+const SYS_CPU_ONLINE: &str = "/sys/devices/system/cpu/online";
 const PROC_MEMINFO: &str = "/proc/meminfo";
 const PROC_SWAPS: &str = "/proc/swaps";
 const PROC_STAT: &str = "/proc/stat";
@@ -50,8 +55,11 @@ struct LinuxProbeState {
     daemon_cgroup_root: Option<PathBuf>,
     slice_cgroup_root: Option<PathBuf>,
     effective_threads: u16,
+    online_threads: u16,
     drv_cgroup_cache: HashMap<String, PathBuf>,
     cpu_busy_window: CpuBusyWindow,
+    build_cpu_scope_root: Option<PathBuf>,
+    build_cpu_window: CgroupCpuBusyWindow,
     origin: Instant,
     last_fs_refresh: Option<Instant>,
     last_systemctl_refresh: Option<Instant>,
@@ -81,17 +89,28 @@ impl LinuxProbe {
             daemon_cgroup_root.as_deref(),
             slice_cgroup_root.as_deref(),
         );
+        let online_threads = resolve_online_threads(effective_threads);
         let nixbld_uids = fs::read_to_string("/etc/passwd")
             .map(|raw| parse_nixbld_uids(&raw))
             .unwrap_or_default();
 
-        // Seed the rolling CPU busy window immediately so tick-0 polls after startup/eval
-        // already have a baseline `/proc/stat` anchor.
+        // Seed both rolling CPU windows immediately so tick-0 polls after startup/eval
+        // already have baseline `/proc/stat` and build cgroup `cpu.stat` anchors.
         let mut cpu_busy_window = CpuBusyWindow::new();
         if let Ok(raw) = fs::read_to_string(PROC_STAT)
             && let Some(ticks) = parse_proc_stat_host_cpu(&raw)
         {
             let _ = cpu_busy_window.push_and_compute(0.0, ticks);
+        }
+        let build_cpu_scope_root = slice_cgroup_root
+            .clone()
+            .or_else(|| daemon_cgroup_root.clone());
+        let mut build_cpu_window = CgroupCpuBusyWindow::new();
+        if let Some(usage_usec) = build_cpu_scope_root
+            .as_deref()
+            .and_then(read_cgroup_cpu_usage_usec)
+        {
+            let _ = build_cpu_window.push_and_compute(0.0, usage_usec);
         }
 
         // SAFETY: `sysconf(_SC_CLK_TCK)` is thread-safe and takes no pointers.
@@ -103,8 +122,11 @@ impl LinuxProbe {
                 daemon_cgroup_root,
                 slice_cgroup_root,
                 effective_threads,
+                online_threads,
                 drv_cgroup_cache: HashMap::new(),
                 cpu_busy_window,
+                build_cpu_scope_root,
+                build_cpu_window,
                 origin: now,
                 // Leave `last_fs_refresh = None` so cold-start socket-activated daemons pick up
                 // cgroup activation immediately on the first poll with zero 5s blind window.
@@ -122,12 +144,13 @@ impl LinuxProbe {
     /// unavailable or removed (e.g. socket-activated late or restarted). Keeps filesystem checks
     /// fast on cold start (250ms, then 2s) and only spawns `systemctl show` with exponential
     /// backoff when `daemon_root` itself is missing from sysfs.
-    fn refresh_cgroup_state_if_needed(&self) -> (Option<PathBuf>, Option<PathBuf>, bool, u16) {
+    fn refresh_cgroup_state_if_needed(&self) -> (Option<PathBuf>, Option<PathBuf>, bool, u16, u16) {
         let (
             cached_daemon,
             cached_slice,
             cached_avail,
             cached_threads,
+            cached_online,
             fs_due,
             systemctl_due,
             root_live,
@@ -144,6 +167,7 @@ impl LinuxProbe {
                     guard.slice_cgroup_root.clone(),
                     true,
                     guard.effective_threads,
+                    guard.online_threads,
                 );
             }
             let fs_interval = if guard.origin.elapsed() < COLD_START_WINDOW {
@@ -163,6 +187,7 @@ impl LinuxProbe {
                 guard.slice_cgroup_root.clone(),
                 avail,
                 guard.effective_threads,
+                guard.online_threads,
                 fs_due,
                 systemctl_due,
                 root_live,
@@ -170,7 +195,13 @@ impl LinuxProbe {
         };
 
         if !fs_due {
-            return (cached_daemon, cached_slice, cached_avail, cached_threads);
+            return (
+                cached_daemon,
+                cached_slice,
+                cached_avail,
+                cached_threads,
+                cached_online,
+            );
         }
 
         let (daemon, slice, avail, used_systemctl) = if root_live {
@@ -191,6 +222,7 @@ impl LinuxProbe {
         };
 
         let threads = resolve_effective_build_threads(daemon.as_deref(), slice.as_deref());
+        let online = resolve_online_threads(threads);
         self.cgroup_available.store(avail, Ordering::Relaxed);
         let now = Instant::now();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -200,6 +232,7 @@ impl LinuxProbe {
         guard.daemon_cgroup_root = daemon.clone();
         guard.slice_cgroup_root = slice.clone();
         guard.effective_threads = threads;
+        guard.online_threads = online;
         guard.last_fs_refresh = Some(now);
         if used_systemctl {
             guard.last_systemctl_refresh = Some(now);
@@ -212,11 +245,11 @@ impl LinuxProbe {
                     .min(SYSTEMCTL_MAX_BACKOFF);
             }
         }
-        (daemon, slice, avail, threads)
+        (daemon, slice, avail, threads, online)
     }
 
     fn host_capabilities_blocking(&self) -> HostCapabilities {
-        let (daemon_root, slice_root, cgroup_avail, host_threads) =
+        let (daemon_root, slice_root, cgroup_avail, host_threads, online_threads) =
             self.refresh_cgroup_state_if_needed();
         let mem = fs::read_to_string(PROC_MEMINFO)
             .ok()
@@ -249,9 +282,12 @@ impl LinuxProbe {
             || unit
                 .as_ref()
                 .is_some_and(SystemdDaemonUnitInfo::has_dedicated_slice);
+        let prio =
+            read_daemon_priority_info(slice_root.as_deref(), daemon_root.as_deref(), unit.as_ref());
 
         HostCapabilities {
             host_threads,
+            online_threads,
             mem_total_bytes,
             swap_kind: swap_info.kind(),
             zfs_present,
@@ -260,11 +296,17 @@ impl LinuxProbe {
             dedicated_build_slice,
             cgroup_attribution_available: cgroup_avail,
             daemon: DaemonConfig::default(),
+            daemon_cpu_weight: prio.daemon_cpu_weight,
+            user_slice_cpu_weight: prio.user_slice_cpu_weight,
+            daemon_nice: prio.daemon_nice,
+            daemon_cpu_sched_policy: prio.daemon_cpu_sched_policy,
+            daemon_io_weight: prio.daemon_io_weight,
         }
     }
 
     fn sample_system_blocking(&self) -> Result<SystemSnapshot> {
-        let (daemon_root, slice_root, _, host_threads) = self.refresh_cgroup_state_if_needed();
+        let (daemon_root, slice_root, _, host_threads, online_threads) =
+            self.refresh_cgroup_state_if_needed();
         let mem_raw =
             fs::read_to_string(PROC_MEMINFO).with_context(|| format!("reading {PROC_MEMINFO}"))?;
         let mut mem = parse_meminfo(&mem_raw)?;
@@ -282,14 +324,46 @@ impl LinuxProbe {
             .ok()
             .and_then(|raw| parse_psi(&raw).ok());
 
-        let host_cpu_busy_ratio = fs::read_to_string(PROC_STAT)
+        let dedicated_build_slice = slice_root.as_deref().is_some_and(is_dedicated_nix_slice)
+            || daemon_root
+                .as_deref()
+                .and_then(Path::parent)
+                .is_some_and(is_dedicated_nix_slice);
+        let user_psi_cpu = read_cgroup_cpu_psi(Path::new(CGROUP_USER_SLICE));
+        // Only read `system.slice/cpu.pressure` when `nix-daemon` runs in a dedicated slice;
+        // otherwise `nix-daemon.service` itself pollutes `system.slice`.
+        let system_psi_cpu = dedicated_build_slice
+            .then(|| read_cgroup_cpu_psi(Path::new(CGROUP_SYSTEM_SLICE)))
+            .flatten();
+
+        let scope_root = slice_root.as_deref().or(daemon_root.as_deref());
+        let host_ticks = fs::read_to_string(PROC_STAT)
             .ok()
-            .and_then(|raw| parse_proc_stat_host_cpu(&raw))
-            .and_then(|ticks| {
-                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let elapsed = guard.origin.elapsed().as_secs_f64();
-                guard.cpu_busy_window.push_and_compute(elapsed, ticks)
-            });
+            .and_then(|raw| parse_proc_stat_host_cpu(&raw));
+        let build_usage_usec = scope_root.and_then(read_cgroup_cpu_usage_usec);
+
+        let (host_cpu_busy_ratio, non_build_busy_cores) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let elapsed = guard.origin.elapsed().as_secs_f64();
+            let host_ratio =
+                host_ticks.and_then(|ticks| guard.cpu_busy_window.push_and_compute(elapsed, ticks));
+
+            let scope_owned = scope_root.map(Path::to_path_buf);
+            if guard.build_cpu_scope_root != scope_owned {
+                guard.build_cpu_scope_root = scope_owned;
+                guard.build_cpu_window = CgroupCpuBusyWindow::new();
+            }
+            let build_busy_cores = build_usage_usec
+                .and_then(|usage| guard.build_cpu_window.push_and_compute(elapsed, usage));
+
+            let non_build = match (host_ratio, build_busy_cores) {
+                (Some(ratio), Some(build_cores)) => {
+                    compute_non_build_busy_cores(ratio, online_threads, build_cores)
+                }
+                _ => None,
+            };
+            (host_ratio, non_build)
+        };
 
         // Non-ZFS hosts simply omit `/proc/spl/kstat/zfs/arcstats`.
         let zfs_arc = fs::read_to_string(PROC_ZFS_ARCSTATS)
@@ -305,7 +379,6 @@ impl LinuxProbe {
         let timestamp_unix = unix_now_secs();
 
         let zram_factor = mem.swap.zram_ram_factor();
-        let scope_root = slice_root.as_deref().or(daemon_root.as_deref());
         let build_io_psi = read_build_cgroup_io_psi(slice_root.as_deref(), daemon_root.as_deref());
         let nix_build_slice_ram_commit_bytes =
             scope_root.and_then(|dir| read_cgroup_ram_commit(dir, zram_factor));
@@ -318,7 +391,10 @@ impl LinuxProbe {
             psi_io,
             build_io_psi,
             psi_cpu,
+            user_psi_cpu,
+            system_psi_cpu,
             host_cpu_busy_ratio,
+            non_build_busy_cores,
             zfs_arc,
             loadavg_1m,
             host_threads,
@@ -328,7 +404,7 @@ impl LinuxProbe {
     }
 
     fn sample_cgroup_blocking(&self, target: &CgroupTarget) -> Result<Option<CgroupSample>> {
-        let (daemon_root, _, cgroup_avail, _) = self.refresh_cgroup_state_if_needed();
+        let (daemon_root, _, cgroup_avail, _, _) = self.refresh_cgroup_state_if_needed();
 
         if cgroup_avail
             && !target.drv_hash.is_empty()
@@ -473,9 +549,13 @@ impl SystemProbe for LinuxProbe {
         let probe = self.clone();
         tokio::task::spawn_blocking(move || probe.host_capabilities_blocking())
             .await
-            .unwrap_or_else(|_| HostCapabilities {
-                host_threads: host_thread_count(),
-                ..Default::default()
+            .unwrap_or_else(|_| {
+                let threads = host_thread_count();
+                HostCapabilities {
+                    host_threads: threads,
+                    online_threads: threads,
+                    ..Default::default()
+                }
             })
     }
 
@@ -658,6 +738,12 @@ pub fn collect_diagnostics() -> ProbeDiagnostics {
         daemon_cgroup_root.as_deref(),
         slice_cgroup_root.as_deref(),
     );
+    let online_threads = resolve_online_threads(host_threads);
+    let prio = read_daemon_priority_info(
+        slice_cgroup_root.as_deref(),
+        daemon_cgroup_root.as_deref(),
+        unit.as_ref(),
+    );
 
     ProbeDiagnostics {
         platform: std::env::consts::OS.to_owned(),
@@ -684,7 +770,13 @@ pub fn collect_diagnostics() -> ProbeDiagnostics {
         journalctl_kernel_readable,
         swap_info,
         host_threads,
+        online_threads,
         mem_total_bytes,
+        daemon_cpu_weight: prio.daemon_cpu_weight,
+        user_slice_cpu_weight: prio.user_slice_cpu_weight,
+        daemon_nice: prio.daemon_nice,
+        daemon_cpu_sched_policy: prio.daemon_cpu_sched_policy,
+        daemon_io_weight: prio.daemon_io_weight,
         warnings,
     }
 }
@@ -741,7 +833,7 @@ fn query_nix_daemon_unit() -> Option<SystemdDaemonUnitInfo> {
         .args([
             "show",
             "-p",
-            "ActiveState,SubState,Slice,ControlGroup,Delegate,CPUAccounting,MemoryAccounting,IOAccounting,TasksAccounting",
+            "ActiveState,SubState,Slice,ControlGroup,Delegate,CPUAccounting,MemoryAccounting,IOAccounting,TasksAccounting,CPUWeight,Nice,CPUSchedulingPolicy,IOWeight",
             "nix-daemon.service",
         ])
         .output()
@@ -751,6 +843,31 @@ fn query_nix_daemon_unit() -> Option<SystemdDaemonUnitInfo> {
     }
     let raw = String::from_utf8_lossy(&output.stdout);
     Some(parse_systemctl_show(&raw))
+}
+
+#[derive(Default)]
+struct DaemonPriorityInfo {
+    daemon_cpu_weight: Option<u64>,
+    user_slice_cpu_weight: Option<u64>,
+    daemon_nice: Option<i32>,
+    daemon_cpu_sched_policy: Option<String>,
+    daemon_io_weight: Option<u64>,
+}
+
+fn read_daemon_priority_info(
+    slice_root: Option<&Path>,
+    daemon_root: Option<&Path>,
+    unit: Option<&SystemdDaemonUnitInfo>,
+) -> DaemonPriorityInfo {
+    let (daemon_cpu_weight, daemon_io_weight) =
+        read_effective_daemon_weights(Path::new(CGROUP_FS_ROOT), slice_root, daemon_root, unit);
+    DaemonPriorityInfo {
+        daemon_cpu_weight,
+        user_slice_cpu_weight: read_cgroup_cpu_weight(Path::new(CGROUP_USER_SLICE)),
+        daemon_nice: unit.and_then(|u| u.nice),
+        daemon_cpu_sched_policy: unit.and_then(|u| u.cpu_sched_policy.clone()),
+        daemon_io_weight,
+    }
 }
 
 fn query_nix_daemon_socket_state() -> Option<String> {
@@ -779,37 +896,7 @@ fn resolve_nix_build_slice(
     daemon_root: Option<&Path>,
     unit: Option<&SystemdDaemonUnitInfo>,
 ) -> Option<PathBuf> {
-    if let Some(parent) = daemon_root
-        .and_then(Path::parent)
-        .filter(|p| is_dedicated_nix_slice(p))
-    {
-        return Some(parent.to_path_buf());
-    }
-    if let Some(slice_name) = unit
-        .and_then(|u| u.slice.as_deref())
-        .filter(|s| is_dedicated_nix_slice_name(s))
-    {
-        if let Some(rel) = systemd_slice_cgroup_rel_path(slice_name) {
-            let nested = Path::new(CGROUP_FS_ROOT).join(rel);
-            if nested.is_dir() {
-                return Some(nested);
-            }
-        }
-        let flat = Path::new(CGROUP_FS_ROOT).join(slice_name);
-        if flat.is_dir() {
-            return Some(flat);
-        }
-    }
-    for candidate in [
-        "/sys/fs/cgroup/nix.slice/nix-build.slice",
-        "/sys/fs/cgroup/nix-build.slice",
-    ] {
-        let path = PathBuf::from(candidate);
-        if path.is_dir() {
-            return Some(path);
-        }
-    }
-    None
+    resolve_nix_build_slice_in_root(Path::new(CGROUP_FS_ROOT), daemon_root, unit)
 }
 
 /// Resolves effective build threads `T` from `cpuset.cpus.effective`, walking `nix-daemon.service`
@@ -834,6 +921,23 @@ fn resolve_effective_build_threads(daemon_root: Option<&Path>, slice_root: Optio
         self_cg.as_deref(),
     )
     .unwrap_or_else(host_thread_count)
+}
+
+/// Resolves total online host CPUs (unconstrained by build cpuset) from
+/// `/sys/devices/system/cpu/online`, falling back to `/proc/stat` `cpu<N>` count and
+/// `effective_threads`.
+fn resolve_online_threads(effective_threads: u16) -> u16 {
+    if let Ok(raw) = fs::read_to_string(SYS_CPU_ONLINE)
+        && let Some(count) = parse_cpulist(&raw)
+    {
+        return count.max(1);
+    }
+    if let Ok(raw) = fs::read_to_string(PROC_STAT)
+        && let Some(count) = parse_proc_stat_online_cpus(&raw)
+    {
+        return count.max(1);
+    }
+    effective_threads.max(1)
 }
 
 fn read_swap_info(meminfo_fallback: Option<SwapInfo>) -> SwapInfo {

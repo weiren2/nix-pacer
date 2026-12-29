@@ -17,8 +17,9 @@ struct NormalizedBuild<'a> {
 /// Builds a Chrome Trace Event / Perfetto-compatible JSON object from a run's metadata,
 /// build samples, and periodic system telemetry samples.
 ///
-/// Supports both Schema v2 runs (sub-second timestamps, nested phase spans, and system counters)
-/// and legacy Schema v1 runs (synthesizing `[finished_at - wall_sec, finished_at]` build spans).
+/// Supports full-telemetry runs (sub-second timestamps, nested phase spans, peak active cores,
+/// and system counters) as well as legacy Schema v1 runs (synthesizing
+/// `[finished_at - wall_sec, finished_at]` build spans).
 pub fn build_trace_json(
     run: &RunRecord,
     samples: &[BuildSample],
@@ -203,6 +204,33 @@ fn append_build_events(
         let (status, color_name) = build_status_and_color(sample);
         let peak_ram_mib = sample.peak_total_mem_bytes.map(bytes_to_mib_rounded);
 
+        let mut args = json!({
+            "pkg_key": sample.pkg_key.as_str(),
+            "drv": sample.drv_path.as_str(),
+            "cores": sample.assigned_cores,
+            "mode": sample.assigned_mode.as_str(),
+            "mode_source": sample.mode_source.as_str(),
+            "peak_ram_bytes": sample.peak_total_mem_bytes,
+            "peak_ram_mib": peak_ram_mib,
+            "peak_swap_bytes": sample.peak_swap_bytes,
+            "wall_sec": clean_f64(sample.wall_sec),
+            "status": status,
+            "exit_code": sample.exit_code,
+            "retry_count": sample.retry_count,
+            "flaky_pass": sample.flaky_pass,
+            "failure_class": sample.failure_class.map(|c| c.as_str()),
+            "failed_phase": sample.failed_phase.as_deref(),
+            "oom_source": sample.oom_attribution_source.as_str(),
+            "log_path": sample.log_path.as_deref(),
+        });
+        if let Some(peak_cores) = sample
+            .peak_active_cores
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.insert("peak_active_cores".to_owned(), json!(clean_f64(peak_cores)));
+        }
+
         events.push(json!({
             "ph": "X",
             "pid": BUILDS_PID,
@@ -212,25 +240,7 @@ fn append_build_events(
             "ts": start_us,
             "dur": build.dur_us,
             "cname": color_name,
-            "args": {
-                "pkg_key": sample.pkg_key.as_str(),
-                "drv": sample.drv_path.as_str(),
-                "cores": sample.assigned_cores,
-                "mode": sample.assigned_mode.as_str(),
-                "mode_source": sample.mode_source.as_str(),
-                "peak_ram_bytes": sample.peak_total_mem_bytes,
-                "peak_ram_mib": peak_ram_mib,
-                "peak_swap_bytes": sample.peak_swap_bytes,
-                "wall_sec": clean_f64(sample.wall_sec),
-                "status": status,
-                "exit_code": sample.exit_code,
-                "retry_count": sample.retry_count,
-                "flaky_pass": sample.flaky_pass,
-                "failure_class": sample.failure_class.map(|c| c.as_str()),
-                "failed_phase": sample.failed_phase.as_deref(),
-                "oom_source": sample.oom_attribution_source.as_str(),
-                "log_path": sample.log_path.as_deref(),
-            }
+            "args": args,
         }));
 
         append_phase_slices(events, build, tid, origin_ms);
@@ -367,7 +377,6 @@ fn append_telemetry_events(
     let has_arc = telemetry
         .iter()
         .any(|t| t.arc_size_bytes.is_some() || t.arc_reclaim_bytes.is_some());
-    let has_cpu_busy = telemetry.iter().any(|t| t.cpu_busy_ratio.is_some());
     let mut prev_band: Option<PressureBand> = None;
 
     for sample in telemetry {
@@ -442,7 +451,7 @@ fn append_telemetry_events(
             }
         }));
 
-        if has_cpu_busy && let Some(ratio) = sample.cpu_busy_ratio {
+        if let Some(ratio) = sample.cpu_busy_ratio.filter(|v| v.is_finite()) {
             events.push(json!({
                 "ph": "C",
                 "pid": TELEMETRY_PID,
@@ -450,6 +459,47 @@ fn append_telemetry_events(
                 "ts": ts,
                 "args": {
                     "cpu_busy_pct": clean_f64((ratio * 100.0).clamp(0.0, 100.0)),
+                }
+            }));
+        }
+
+        let mut cpu_psi_args = serde_json::Map::new();
+        if let Some(v) = sample.psi_cpu_some10.filter(|v| v.is_finite()) {
+            cpu_psi_args.insert(
+                "psi_cpu_some10".to_owned(),
+                json!(clean_f64(v.clamp(0.0, 100.0))),
+            );
+        }
+        if let Some(v) = sample.user_psi_cpu_some10.filter(|v| v.is_finite()) {
+            cpu_psi_args.insert(
+                "user_psi_cpu_some10".to_owned(),
+                json!(clean_f64(v.clamp(0.0, 100.0))),
+            );
+        }
+        if let Some(v) = sample.system_psi_cpu_some10.filter(|v| v.is_finite()) {
+            cpu_psi_args.insert(
+                "system_psi_cpu_some10".to_owned(),
+                json!(clean_f64(v.clamp(0.0, 100.0))),
+            );
+        }
+        if !cpu_psi_args.is_empty() {
+            events.push(json!({
+                "ph": "C",
+                "pid": TELEMETRY_PID,
+                "name": "CPU PSI (%)",
+                "ts": ts,
+                "args": Value::Object(cpu_psi_args),
+            }));
+        }
+
+        if let Some(cores) = sample.non_build_busy_cores.filter(|v| v.is_finite()) {
+            events.push(json!({
+                "ph": "C",
+                "pid": TELEMETRY_PID,
+                "name": "Non-Build Busy Cores",
+                "ts": ts,
+                "args": {
+                    "non_build_busy_cores": clean_f64(cores.max(0.0)),
                 }
             }));
         }
@@ -571,6 +621,7 @@ mod tests {
             finished_ms: None,
             phase_timeline_json: None,
             log_path: None,
+            peak_active_cores: None,
         }
     }
 
@@ -583,6 +634,7 @@ mod tests {
         build_a.sample_id = Some(1);
         build_a.started_ms = Some(origin_ms);
         build_a.finished_ms = Some(origin_ms + 10_000);
+        build_a.peak_active_cores = Some(6.75);
         build_a.phase_timeline_json = Some(
             serde_json::to_string(&vec![
                 PhaseSpan {
@@ -639,6 +691,10 @@ mod tests {
                 psi_mem_full10: 0.0,
                 psi_io_full10: 1.0,
                 cpu_busy_ratio: Some(0.45),
+                psi_cpu_some10: Some(1.25),
+                user_psi_cpu_some10: Some(0.15),
+                system_psi_cpu_some10: Some(0.4),
+                non_build_busy_cores: Some(0.85),
             },
             RunTelemetrySample {
                 run_id: 7,
@@ -658,6 +714,10 @@ mod tests {
                 psi_mem_full10: 12.0,
                 psi_io_full10: 15.0,
                 cpu_busy_ratio: Some(0.95),
+                psi_cpu_some10: Some(8.5),
+                user_psi_cpu_some10: Some(1.2),
+                system_psi_cpu_some10: None,
+                non_build_busy_cores: Some(2.4),
             },
         ];
 
@@ -673,7 +733,9 @@ mod tests {
             .collect();
         assert_eq!(build_spans.len(), 3);
         assert_eq!(build_spans[0]["tid"], 1);
+        assert_eq!(build_spans[0]["args"]["peak_active_cores"], 6.75);
         assert_eq!(build_spans[1]["tid"], 2);
+        assert!(build_spans[1]["args"].get("peak_active_cores").is_none());
         assert_eq!(build_spans[2]["tid"], 2);
         assert_eq!(build_spans[1]["args"]["status"], "oom");
         assert_eq!(build_spans[1]["args"]["log_path"], "/tmp/run-7-pkg-b.log");
@@ -703,6 +765,8 @@ mod tests {
             "Swap (MiB)",
             "PSI (%)",
             "CPU Busy (%)",
+            "CPU PSI (%)",
+            "Non-Build Busy Cores",
         ] {
             assert!(
                 counter_names.contains(&expected),
@@ -739,5 +803,86 @@ mod tests {
         assert_eq!(build_spans[0]["ts"], 20_000_000);
         assert_eq!(build_spans[0]["dur"], 30_000_000);
         assert!(events.iter().all(|e| e["ph"] != "C"));
+    }
+
+    #[test]
+    fn exports_cpu_contention_tracks_only_when_populated_and_finite() {
+        let run = test_run(3000, 3030);
+        let origin_ms = 3_000_000_i64;
+        let base_tel = |offset_ms: i64| RunTelemetrySample {
+            run_id: 7,
+            timestamp_ms: origin_ms + offset_ms,
+            pressure_band: PressureBand::Green,
+            active_jobs: 2,
+            cores_used: 30,
+            core_budget: 30,
+            mem_avail_bytes: 64 * GIB,
+            effective_ram_bytes: 64 * GIB,
+            admit_budget_bytes: 48 * GIB,
+            arc_size_bytes: None,
+            arc_reclaim_bytes: None,
+            disk_swap_used_bytes: 0,
+            zram_used_bytes: 0,
+            psi_mem_some10: 0.0,
+            psi_mem_full10: 0.0,
+            psi_io_full10: 0.0,
+            cpu_busy_ratio: Some(0.92),
+            psi_cpu_some10: None,
+            user_psi_cpu_some10: None,
+            system_psi_cpu_some10: None,
+            non_build_busy_cores: None,
+        };
+
+        // 1. All 4 fields None or non-finite -> CPU PSI & Non-Build Busy Cores tracks omitted.
+        let mut non_finite = base_tel(1_000);
+        non_finite.psi_cpu_some10 = Some(f64::NAN);
+        non_finite.user_psi_cpu_some10 = Some(f64::INFINITY);
+        non_finite.system_psi_cpu_some10 = Some(f64::NEG_INFINITY);
+        non_finite.non_build_busy_cores = Some(f64::NAN);
+
+        let trace_empty = build_trace_json(&run, &[], &[base_tel(0), non_finite]);
+        let empty_events = trace_empty["traceEvents"].as_array().unwrap();
+        assert!(
+            empty_events
+                .iter()
+                .all(|e| e["name"] != "CPU PSI (%)" && e["name"] != "Non-Build Busy Cores"),
+            "expected CPU contention tracks to be omitted when None/non-finite"
+        );
+
+        // 2. Populated & partial points -> emits exact tracks and omits None series cleanly.
+        let mut full = base_tel(0);
+        full.psi_cpu_some10 = Some(4.567);
+        full.user_psi_cpu_some10 = Some(0.42);
+        full.system_psi_cpu_some10 = Some(1.1);
+        full.non_build_busy_cores = Some(2.345);
+
+        let mut partial = base_tel(2_000);
+        partial.psi_cpu_some10 = Some(3.0);
+        partial.user_psi_cpu_some10 = Some(0.25);
+        partial.system_psi_cpu_some10 = None;
+        partial.non_build_busy_cores = None;
+
+        let trace = build_trace_json(&run, &[], &[full, partial]);
+        let events = trace["traceEvents"].as_array().unwrap();
+
+        let cpu_psi: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["ph"] == "C" && e["name"] == "CPU PSI (%)")
+            .collect();
+        assert_eq!(cpu_psi.len(), 2);
+        assert_eq!(cpu_psi[0]["args"]["psi_cpu_some10"], 4.57);
+        assert_eq!(cpu_psi[0]["args"]["user_psi_cpu_some10"], 0.42);
+        assert_eq!(cpu_psi[0]["args"]["system_psi_cpu_some10"], 1.1);
+        assert_eq!(cpu_psi[1]["args"]["psi_cpu_some10"], 3.0);
+        assert_eq!(cpu_psi[1]["args"]["user_psi_cpu_some10"], 0.25);
+        assert!(cpu_psi[1]["args"].get("system_psi_cpu_some10").is_none());
+
+        let non_build: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["ph"] == "C" && e["name"] == "Non-Build Busy Cores")
+            .collect();
+        assert_eq!(non_build.len(), 1);
+        assert_eq!(non_build[0]["ts"], 0);
+        assert_eq!(non_build[0]["args"]["non_build_busy_cores"], 2.35);
     }
 }

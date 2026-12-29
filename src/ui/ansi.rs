@@ -641,4 +641,30 @@ mod tests {
         assert!(!fixed_ui.dynamic_width);
         assert_eq!(fixed_ui.width, 80);
     }
+
+    #[test]
+    fn ansi_footer_renders_oversubscribed_cores_cleanly() {
+        let overlap_snap = UiSnapshot {
+            total_nodes: 10,
+            realized: 2,
+            pressure_band: PressureBand::Green,
+            mem_avail_bytes: 80 * GIB,
+            cores_used: 36,
+            core_budget: 30,
+            elapsed_sec: 55.0,
+            ..Default::default()
+        };
+        let overlap_lines = render_footer_lines(&overlap_snap, 140);
+        assert!(overlap_lines[0].contains("Cores 36/30"));
+
+        let yellow_snap = UiSnapshot {
+            pressure_band: PressureBand::Yellow,
+            cores_used: 32,
+            core_budget: 16,
+            ..overlap_snap
+        };
+        let yellow_lines = render_footer_lines(&yellow_snap, 140);
+        assert!(yellow_lines[0].contains("[YELLOW]"));
+        assert!(yellow_lines[0].contains("Cores 32/16"));
+    }
 }

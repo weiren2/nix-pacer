@@ -449,4 +449,39 @@ mod tests {
         );
         assert_eq!(drain.allows_launch(&retry_drv, ScheduleMode::Flaky), Ok(()));
     }
+
+    #[test]
+    fn reserved_giant_at_min_parallel_cores_drains_siblings_and_blocks_lightweight_parallel() {
+        let giant_cuda =
+            DrvPath::from("/nix/store/66666666666666666666666666666666-cuda-giant.drv");
+        let lightweight = DrvPath::from("/nix/store/77777777777777777777777777777777-wrapper.drv");
+        let fetch = DrvPath::from("/nix/store/88888888888888888888888888888888-src.drv");
+        let mut drain = DrainController::new(QuietGateConfig::default());
+
+        // Min-parallel RAM (e.g. 7c -> 20 GiB) exceeds live admit_budget (14 GiB) while fitting
+        // host effective RAM (40 GiB), so ReservedGiant triggers after 60s even though 1c (6 GiB)
+        // would have fit.
+        let giant_job = TopReadyJob {
+            drv_path: &giant_cuda,
+            min_mem_bytes: 20 * GIB,
+            force_solo: false,
+        };
+        assert!(!drain.update_reservation(Some(giant_job), 40 * GIB, 14 * GIB, 2, 0.0));
+        assert!(drain.update_reservation(Some(giant_job), 40 * GIB, 14 * GIB, 2, 60.0));
+        assert_eq!(
+            drain.target(),
+            &DrainTarget::ReservedGiant(giant_cuda.clone())
+        );
+        // Lightweight fast-lane builds carry Parallel mode and are blocked by ReservedGiant.
+        assert_eq!(
+            drain.allows_launch(&lightweight, ScheduleMode::Parallel),
+            Err(DeferReason::ReservedGiantDraining)
+        );
+        // Normal (non-force_solo) ReservedGiant keeps Fetch fast-laned.
+        assert_eq!(drain.allows_launch(&fetch, ScheduleMode::Fetch), Ok(()));
+        assert_eq!(
+            drain.allows_launch(&giant_cuda, ScheduleMode::Parallel),
+            Ok(())
+        );
+    }
 }

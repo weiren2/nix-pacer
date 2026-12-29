@@ -2,47 +2,86 @@ use std::sync::LazyLock;
 
 use regex::{Regex, RegexSet};
 
-use crate::config::matcher::{PolicyMatcher, ResolvedNodePolicy, detect_accelerator};
+use crate::config::matcher::{PolicyMatcher, ResolvedNodePolicy};
 use crate::config::policy::ConfigError;
+use crate::control::sizer::nominal_cores_for_node;
 use crate::dag::graph::DagNodeSpec;
 use crate::profiler::aggregator::predict_admit_mem_bytes;
 use crate::types::{
-    Accelerator, BuildOutcome, ColdPrior, DetectedFlags, DrvMeta, FailureClass, FailureReport,
-    HostCapabilities, ModeSource, OomAttributionSource, PkgKey, PkgProfile, ScheduleMode,
-    safe_retry_cap,
+    Accelerator, BuildKind, BuildOutcome, BuildTiming, DetectedFlags, DrvMeta, FailureClass,
+    FailureReport, HostCapabilities, ModeSource, OomAttributionSource, PkgKey, PkgProfile,
+    ScheduleMode,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ClassifiedNode {
     pub mode: ScheduleMode,
     pub mode_source: ModeSource,
     pub accelerator: Accelerator,
     pub quiet_host: bool,
-    pub cold_prior: ColdPrior,
-    pub min_cores: u16,
-    pub max_cores: u16,
+    pub build_kind: BuildKind,
+    pub is_lightweight: bool,
+    pub manual_min_cores: Option<u16>,
+    pub manual_max_cores: Option<u16>,
+    pub timing: BuildTiming,
+    pub est_wall_sec: f64,
     pub max_retries: u8,
     pub nominal_cores: u16,
     pub predicted_mem_bytes: u64,
     pub is_mem_heavy: bool,
     pub matched_rule_index: Option<usize>,
+    pub matched_rule: Option<String>,
 }
 
-/// Picks the nominal core count used to evaluate cold/empirical `is_mem_heavy` prior to
-/// dynamic water-filling allocation.
-pub fn nominal_cores_for_policy(policy: &ResolvedNodePolicy, host_threads: u16) -> u16 {
-    let lo = policy.min_cores.max(1);
-    let hi = policy.max_cores.max(lo);
-    match policy.mode {
-        ScheduleMode::Fetch | ScheduleMode::Serial => 1,
-        ScheduleMode::Exclusive | ScheduleMode::Flaky => hi,
-        ScheduleMode::Parallel => safe_retry_cap(host_threads).clamp(lo, hi),
+/// Resolves per-build timing parameters from an empirical `PkgProfile` (when `sample_count > 0`)
+/// or falls back to `build_kind.initial_timing()`.
+///
+/// When `auto_apply_profiles` is `false` (`--no-auto-profile`), empirical `max_useful_cores`
+/// capping is reset to `build_kind.initial_profile().max_useful_cores`.
+pub fn resolve_node_timing(
+    build_kind: BuildKind,
+    profile: Option<&PkgProfile>,
+    auto_apply_profiles: bool,
+) -> BuildTiming {
+    let initial = build_kind.initial_timing();
+    if let Some(prof) = profile
+        && prof.sample_count > 0
+        && prof.est_wall_sec_at(1) > 0.0
+    {
+        let mut timing = prof.timing();
+        if !auto_apply_profiles {
+            timing.max_useful_cores = initial.max_useful_cores;
+        }
+        timing
+    } else {
+        initial
     }
 }
 
-/// Resolves orthogonal node policy via `PolicyMatcher::resolve` and evaluates host-relative
-/// memory heaviness via `predict_admit_mem_bytes` + `HostCapabilities::is_mem_heavy` so
-/// `pacer plan` and live admission agree on `[heavy]` badges.
+/// Picks the nominal core count used to evaluate `est_wall_sec` and host-relative `is_mem_heavy`
+/// before runtime batch core allocation.
+pub fn nominal_cores_for_policy(
+    policy: &ResolvedNodePolicy,
+    timing: &BuildTiming,
+    green_budget: u16,
+    solo_budget: u16,
+    host_threads: u16,
+) -> u16 {
+    nominal_cores_for_node(
+        policy.mode,
+        policy.is_lightweight,
+        policy.manual_min_cores,
+        policy.manual_max_cores,
+        timing,
+        green_budget,
+        solo_budget,
+        host_threads,
+    )
+}
+
+/// Resolves orthogonal node policy via `PolicyMatcher::resolve`, builds per-node timing, and
+/// evaluates host-relative memory heaviness via `predict_admit_mem_bytes` +
+/// `HostCapabilities::is_mem_heavy` so `pacer plan` and live admission agree on `[heavy]` badges.
 pub fn classify_node(
     matcher: &PolicyMatcher,
     pkg_key: &PkgKey,
@@ -50,15 +89,16 @@ pub fn classify_node(
     profile: Option<&PkgProfile>,
     caps: &HostCapabilities,
 ) -> Result<ClassifiedNode, ConfigError> {
-    let resolved = matcher.resolve(pkg_key, meta, profile, caps.host_threads)?;
-    let drv_accel = detect_accelerator(meta);
-    let accelerator = if drv_accel != Accelerator::None {
-        drv_accel
-    } else {
-        profile.map_or(Accelerator::None, |p| p.accelerator)
-    };
-    let nominal_cores = nominal_cores_for_policy(&resolved, caps.host_threads);
-    let predicted_mem_bytes = predict_admit_mem_bytes(profile, resolved.cold_prior, nominal_cores);
+    let threads = caps.host_threads.max(1);
+    let resolved = matcher.resolve(pkg_key, meta, profile, threads)?;
+    let accelerator = resolved.accelerator.unwrap_or(Accelerator::None);
+    let timing = resolve_node_timing(resolved.build_kind, profile, matcher.auto_apply_profiles());
+    let green_budget = matcher.budgets().resolved_green_cores(threads);
+    let solo_budget = matcher.budgets().resolved_solo_cores(threads);
+    let nominal_cores =
+        nominal_cores_for_policy(&resolved, &timing, green_budget, solo_budget, threads);
+    let est_wall_sec = timing.wall_sec_at(nominal_cores);
+    let predicted_mem_bytes = predict_admit_mem_bytes(profile, resolved.build_kind, nominal_cores);
     let is_mem_heavy = caps.is_mem_heavy(predicted_mem_bytes, profile);
 
     Ok(ClassifiedNode {
@@ -66,14 +106,18 @@ pub fn classify_node(
         mode_source: resolved.mode_source,
         accelerator,
         quiet_host: resolved.quiet_host,
-        cold_prior: resolved.cold_prior,
-        min_cores: resolved.min_cores,
-        max_cores: resolved.max_cores,
+        build_kind: resolved.build_kind,
+        is_lightweight: resolved.is_lightweight,
+        manual_min_cores: resolved.manual_min_cores,
+        manual_max_cores: resolved.manual_max_cores,
+        timing,
+        est_wall_sec,
         max_retries: resolved.max_retries,
         nominal_cores,
         predicted_mem_bytes,
         is_mem_heavy,
         matched_rule_index: resolved.matched_rule_index,
+        matched_rule: resolved.matched_rule,
     })
 }
 
@@ -87,9 +131,8 @@ pub fn classify_to_dag_spec(
     explicit_outputs: Vec<String>,
 ) -> Result<DagNodeSpec, ConfigError> {
     let classified = classify_node(matcher, &pkg_key, meta, profile, caps)?;
-    let est_wall_sec = profile
-        .map(|p| p.ewma_wall_sec)
-        .filter(|w| w.is_finite() && *w > 0.0);
+    let est_wall_sec = (classified.est_wall_sec.is_finite() && classified.est_wall_sec > 0.0)
+        .then_some(classified.est_wall_sec);
 
     Ok(DagNodeSpec {
         drv_path: meta.drv_path.clone(),
@@ -98,11 +141,14 @@ pub fn classify_to_dag_spec(
         mode_source: classified.mode_source,
         accelerator: classified.accelerator,
         quiet_host: classified.quiet_host,
-        cold_prior: classified.cold_prior,
-        min_cores: classified.min_cores,
-        max_cores: classified.max_cores,
+        build_kind: classified.build_kind,
+        is_lightweight: classified.is_lightweight,
+        manual_min_cores: classified.manual_min_cores,
+        manual_max_cores: classified.manual_max_cores,
+        timing: classified.timing,
         max_retries: classified.max_retries,
         is_mem_heavy: classified.is_mem_heavy,
+        matched_rule: classified.matched_rule,
         est_wall_sec,
         explicit_outputs,
     })
@@ -909,6 +955,11 @@ mod tests {
             pname: pname.to_owned(),
             version: "1.0".to_owned(),
             system: "x86_64-linux".to_owned(),
+            builder: "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-bash-5.2/bin/bash".to_owned(),
+            builder_args: vec![
+                "-e".to_owned(),
+                "/nix/store/dddddddddddddddddddddddddddddddd-default-builder.sh".to_owned(),
+            ],
             outputs: BTreeMap::new(),
             input_drvs: BTreeMap::new(),
             input_srcs: Vec::new(),
@@ -940,15 +991,16 @@ mod tests {
         PkgProfile {
             pkg_key: PkgKey::from(pkg_key),
             sample_count,
-            ewma_wall_sec: 120.0,
+            serial_sec: 24.0,
+            parallel_work_sec: 96.0,
+            peak_active_cores: None,
+            max_useful_cores: None,
             peak_commit_bytes,
             p95_peak_swap_bytes: None,
             base_mem_bytes: None,
             mem_per_core_bytes: None,
             single_point_ref_cores: None,
             is_calibrated: false,
-            build_parallelism_p50: None,
-            core_efficiency: None,
             max_tested_cores: None,
             oversubscription_max: None,
             is_oversubscriber: false,
@@ -1020,9 +1072,10 @@ mod tests {
         .unwrap();
         assert_eq!(fod_cls.mode, ScheduleMode::Fetch);
         assert_eq!(fod_cls.mode_source, ModeSource::Heuristic);
-        assert_eq!(fod_cls.cold_prior, ColdPrior::Fetch);
-        assert_eq!(fod_cls.min_cores, 1);
-        assert_eq!(fod_cls.max_cores, 1);
+        assert_eq!(fod_cls.build_kind, BuildKind::Fetch);
+        assert!(!fod_cls.is_lightweight);
+        assert_eq!(fod_cls.nominal_cores, 1);
+        assert_eq!(fod_cls.est_wall_sec, 10.0);
         assert!(!fod_cls.quiet_host);
         assert!(!fod_cls.is_mem_heavy);
 
@@ -1038,8 +1091,10 @@ mod tests {
         .unwrap();
         assert_eq!(serial_cls.mode, ScheduleMode::Serial);
         assert_eq!(serial_cls.mode_source, ModeSource::Empirical);
-        assert_eq!(serial_cls.min_cores, 1);
-        assert_eq!(serial_cls.max_cores, 1);
+        assert_eq!(serial_cls.build_kind, BuildKind::SingleCore);
+        assert_eq!(serial_cls.nominal_cores, 1);
+        assert_eq!(serial_cls.manual_min_cores, None);
+        assert_eq!(serial_cls.manual_max_cores, None);
 
         // Parallel default + CUDA compiler & ROCm accelerators.
         let mut cuda_meta = test_meta("torch");
@@ -1061,10 +1116,11 @@ mod tests {
         assert_eq!(cuda_cls.mode, ScheduleMode::Parallel);
         assert_eq!(cuda_cls.mode_source, ModeSource::Default);
         assert_eq!(cuda_cls.accelerator, Accelerator::Cuda);
-        assert_eq!(cuda_cls.cold_prior, ColdPrior::Cuda);
+        assert_eq!(cuda_cls.build_kind, BuildKind::Cuda);
+        assert_eq!(cuda_cls.nominal_cores, 7);
         assert!(cuda_cls.is_mem_heavy);
 
-        // CUDA runtime-only wrapper (no cuda_nvcc) keeps Accelerator::Cuda but uses Standard prior.
+        // CUDA runtime-only wrapper (no cuda_nvcc) keeps Accelerator::Cuda but uses Standard profile.
         let mut cuda_runtime_only = test_meta("onnxruntime-py");
         cuda_runtime_only.input_drvs.insert(
             crate::types::DrvPath::from(
@@ -1081,7 +1137,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(runtime_cls.accelerator, Accelerator::Cuda);
-        assert_eq!(runtime_cls.cold_prior, ColdPrior::Standard);
+        assert_eq!(runtime_cls.build_kind, BuildKind::Standard);
         assert!(!runtime_cls.is_mem_heavy);
 
         let mut rocm_meta = test_meta("llama-cpp");
@@ -1096,7 +1152,7 @@ mod tests {
         .unwrap();
         assert_eq!(rocm_cls.mode, ScheduleMode::Parallel);
         assert_eq!(rocm_cls.accelerator, Accelerator::Rocm);
-        assert_eq!(rocm_cls.cold_prior, ColdPrior::Rocm);
+        assert_eq!(rocm_cls.build_kind, BuildKind::Rocm);
         assert!(rocm_cls.is_mem_heavy);
 
         // Flaky empirical safety upgrade applies at n == 1, even with low confidence.
@@ -1111,7 +1167,7 @@ mod tests {
         .unwrap();
         assert_eq!(flaky_cls.mode, ScheduleMode::Flaky);
         assert_eq!(flaky_cls.mode_source, ModeSource::Empirical);
-        assert_eq!(flaky_cls.max_cores, 8);
+        assert_eq!(flaky_cls.manual_max_cores, None);
 
         // Manual override beats empirical safety upgrade.
         let pinned_flaky =
@@ -1126,7 +1182,11 @@ mod tests {
         .unwrap();
         assert_eq!(pinned_cls.mode, ScheduleMode::Parallel);
         assert_eq!(pinned_cls.mode_source, ModeSource::Manual);
-        assert_eq!(pinned_cls.max_cores, 16);
+        assert_eq!(pinned_cls.manual_max_cores, Some(16));
+        assert_eq!(
+            pinned_cls.matched_rule.as_deref(),
+            Some("pkgKey:pinned-parallel")
+        );
 
         // PGO default sets Exclusive + quiet_host = true.
         let mut pgo_meta = test_meta("firefox-unwrapped");
@@ -1142,7 +1202,7 @@ mod tests {
         assert_eq!(pgo_cls.mode, ScheduleMode::Exclusive);
         assert_eq!(pgo_cls.mode_source, ModeSource::Heuristic);
         assert!(pgo_cls.quiet_host);
-        assert_eq!(pgo_cls.cold_prior, ColdPrior::ExclusivePgo);
+        assert_eq!(pgo_cls.build_kind, BuildKind::ExclusivePgo);
         assert!(pgo_cls.is_mem_heavy);
 
         // PGO opt-out of quiet_host preserves Exclusive mode without waiting on quietGate.
@@ -1174,6 +1234,68 @@ mod tests {
         assert!(!chrom_spec.quiet_host);
         assert_eq!(chrom_spec.max_retries, 1);
         assert_eq!(chrom_spec.explicit_outputs, vec!["out"]);
+        assert_eq!(chrom_spec.matched_rule.as_deref(), Some("pkgKey:chromium"));
+    }
+
+    #[test]
+    fn timing_respects_auto_apply_profiles_and_nominal_core_clamping() {
+        use crate::config::policy::PolicyConfig;
+
+        let caps_32t = test_caps(32, 128);
+        let mut prof = test_profile("capped-pkg", Some(ScheduleMode::Parallel), 4, 0.80, None);
+        prof.serial_sec = 20.0;
+        prof.parallel_work_sec = 80.0;
+        prof.max_useful_cores = Some(3);
+
+        // With auto_apply_profiles = true: empirical max_useful_cores = Some(3) applies.
+        let auto_matcher = PolicyMatcher::new(&PolicyConfig::default()).unwrap();
+        let auto_cls = classify_node(
+            &auto_matcher,
+            &PkgKey::from("capped-pkg"),
+            &test_meta("capped-pkg"),
+            Some(&prof),
+            &caps_32t,
+        )
+        .unwrap();
+        assert_eq!(auto_cls.timing.max_useful_cores, Some(3));
+        assert_eq!(auto_cls.nominal_cores, 3);
+        assert!((auto_cls.est_wall_sec - (20.0 + 80.0 / 3.0)).abs() < 1e-9);
+
+        // With auto_apply_profiles = false (--no-auto-profile): empirical max_useful_cores is
+        // reset to build_kind.initial_profile().max_useful_cores (None for Standard).
+        let no_auto_cfg = PolicyConfig {
+            auto_apply_profiles: false,
+            ..Default::default()
+        };
+        let no_auto_matcher = PolicyMatcher::new(&no_auto_cfg).unwrap();
+        let no_auto_cls = classify_node(
+            &no_auto_matcher,
+            &PkgKey::from("capped-pkg"),
+            &test_meta("capped-pkg"),
+            Some(&prof),
+            &caps_32t,
+        )
+        .unwrap();
+        assert_eq!(no_auto_cls.timing.max_useful_cores, None);
+        assert_eq!(no_auto_cls.nominal_cores, 7);
+        assert!((no_auto_cls.est_wall_sec - (20.0 + 80.0 / 7.0)).abs() < 1e-9);
+
+        // Lightweight derivation uses 1 nominal core and 1.0s cold est_wall_sec.
+        let mut lw = test_meta("etc-hosts");
+        lw.env.insert("preferLocalBuild".into(), "1".into());
+        lw.env.insert("allowSubstitutes".into(), String::new());
+        let lw_cls = classify_node(
+            &auto_matcher,
+            &PkgKey::from("etc-hosts"),
+            &lw,
+            None,
+            &caps_32t,
+        )
+        .unwrap();
+        assert_eq!(lw_cls.build_kind, BuildKind::Lightweight);
+        assert!(lw_cls.is_lightweight);
+        assert_eq!(lw_cls.nominal_cores, 1);
+        assert_eq!(lw_cls.est_wall_sec, 1.0);
     }
 
     #[test]
@@ -1257,10 +1379,10 @@ mod tests {
             .is_mem_heavy
         );
 
-        // Cold-start CUDA compiler build (`4 GiB + 2.2 GiB/c`):
+        // Cold-start CUDA compiler build (`4 GiB + 2253 MiB/c`):
         //   8 GiB (4T, nominal 2c -> 8.4 GiB >= 2.0 GiB): heavy
-        //   128 GiB (32T, nominal 8c -> 21.6 GiB >= 16.0 GiB): heavy
-        //   256 GiB (32T, nominal 8c -> 21.6 GiB < 32.0 GiB): not heavy
+        //   128 GiB (32T, nominal 7c -> 19.4 GiB >= 16.0 GiB): heavy
+        //   256 GiB (32T, nominal 7c -> 19.4 GiB < 32.0 GiB): not heavy
         let mut cuda_meta = test_meta("torch");
         cuda_meta.accelerator = Accelerator::Cuda;
         cuda_meta.input_drvs.insert(
@@ -1307,7 +1429,7 @@ mod tests {
             .is_mem_heavy
         );
 
-        // Borderline empirical package (14.5 GiB raw peak at 8c, n=4 -> 1.15x admission margin =
+        // Borderline empirical package (14.5 GiB raw peak at 7c, n=4 -> 1.15x admission margin =
         // 16.675 GiB >= 16.0 GiB on 128 GiB host) uses `predict_admit_mem_bytes` directly so
         // `pacer plan` and live admission agree on `is_mem_heavy`.
         let mut borderline = test_profile(
@@ -1317,7 +1439,7 @@ mod tests {
             0.80,
             Some(14 * GIB + 512 * crate::types::MIB),
         );
-        borderline.single_point_ref_cores = Some(8);
+        borderline.single_point_ref_cores = Some(7);
         let borderline_cls = classify_node(
             &matcher,
             &PkgKey::from("borderline"),
@@ -1330,10 +1452,44 @@ mod tests {
             borderline_cls.predicted_mem_bytes,
             predict_admit_mem_bytes(
                 Some(&borderline),
-                borderline_cls.cold_prior,
+                borderline_cls.build_kind,
                 borderline_cls.nominal_cores,
             )
         );
         assert!(borderline_cls.is_mem_heavy);
+
+        // Exclusive PGO evaluates at `solo_budget` (64c on 64T/256G -> 102 GiB >= 32 GiB heavy
+        // threshold; previously at min_par=10c it would predict 21 GiB and miss `[heavy]`!).
+        let host_64t_256g = test_caps(64, 256);
+        let mut pgo_meta = test_meta("firefox-unwrapped");
+        pgo_meta.has_pgo_markers = true;
+        let pgo_cls = classify_node(
+            &matcher,
+            &PkgKey::from("firefox-unwrapped"),
+            &pgo_meta,
+            None,
+            &host_64t_256g,
+        )
+        .unwrap();
+        assert_eq!(pgo_cls.nominal_cores, 64);
+        assert!(pgo_cls.is_mem_heavy);
+
+        // Flaky build caps nominal cores at `safe_retry_cap(host_threads)` (8c on 64T, < min_par=10c).
+        let flaky_prof = test_profile(
+            "flaky-pkg",
+            Some(ScheduleMode::Flaky),
+            4,
+            0.85,
+            Some(2 * GIB),
+        );
+        let flaky_cls = classify_node(
+            &matcher,
+            &PkgKey::from("flaky-pkg"),
+            &test_meta("flaky-pkg"),
+            Some(&flaky_prof),
+            &host_64t_256g,
+        )
+        .unwrap();
+        assert_eq!(flaky_cls.nominal_cores, 8);
     }
 }

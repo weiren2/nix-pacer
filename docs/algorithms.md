@@ -1,6 +1,6 @@
 # Design Decisions & Algorithms
 
-This document records the rationale behind `pacer`'s architectural choices and gives the exact mathematical specification of the scheduling, memory-conservation, pressure-control, and profiling algorithms implemented in the codebase.
+This document records the rationale behind `pacer`'s architectural choices and gives the exact mathematical specification of the scheduling, batch core allocation, memory-conservation, pressure-control, and profiling algorithms implemented in the codebase.
 
 For system structure and data flow, see [Architecture & Design](architecture.md). For operator workflows and CLI flags, see [Usage & Configuration Guide](usage.md).
 
@@ -14,7 +14,7 @@ Grouping packages into coarse buckets like `small`, `heavy-mem`, or `heavy-cuda`
 
 `pacer` separates:
 1. **Behavioral mode** (`fetch`, `serial`, `parallel`, `flaky`, `exclusive`) — an intrinsic property of the derivation.
-2. **Physical profile** (peak working-set commit, memory-per-core slope, effective parallelism, OOM/flaky rates) — host-independent measurements persisted in SQLite.
+2. **Physical profile** (serial and parallel timing, peak active cores, useful core ceiling, peak working-set commit, memory-per-core slope, OOM/flaky rates) — host-independent measurements persisted in SQLite.
 3. **Live host capabilities** (effective `cpuset` build threads $T$, total RAM $M$, swap topology, ZFS ARC, PSI, static build UID pool $`J_{\text{uid}}`$) — discovered at runtime.
 
 Memory heaviness is computed live against the current host's $M$ at planning and admission time rather than baked into a static package class.
@@ -25,11 +25,11 @@ Capping ZFS ARC or placing hard `MemoryMax` limits on `nix-daemon.service` waste
 
 ### Why No Manual Core / CCD Pinning
 
-Manually pinning builds to specific CPU subsets on hybrid or multi-CCD processors requires elevated privileges and forfeits compile throughput. Linux EEVDF scheduling paired with low `CPUWeight`/`IOWeight` on a dedicated `nix-build.slice` keeps interactive workloads responsive automatically. Operators who *do* wish to restrict Nix builds to a CPU subset can configure `AllowedCPUs=` on `nix-build.slice` or `nix-daemon.service`; `pacer` reads `cpuset.cpus.effective` at startup and treats that count as $T$.
+Manually pinning builds to specific CPU subsets on hybrid or multi-CCD processors requires elevated privileges and forfeits compile throughput. Linux EEVDF scheduling paired with low `CPUWeight`/`IOWeight` on the top-level `nix.slice` (sibling of `user.slice`) and `Slice = "nix-build.slice"` keeps interactive workloads responsive automatically. Operators who *do* wish to restrict Nix builds to a CPU subset can configure `AllowedCPUs=` on `nix-build.slice` or `nix-daemon.service`; `pacer` reads `cpuset.cpus.effective` at startup and treats that count as $T$.
 
 ### Why `match.pkgKey` Over Bare `pname` or Regex Rules
 
-Normalized package keys distinguish fundamentally different builds of the same upstream package (such as `python3-torch` vs. `python3-torch+cuda`, or `linux-cachyos-lto` vs. `linux-cachyos-lto-modules-shrunk`) while surviving version bumps and interpreter minor-version upgrades. That lets `pacer profile suggest --format nix` emit exact, low-maintenance rules without fragile regexes.
+Normalized package keys distinguish fundamentally different builds of the same upstream package (such as `python3-torch` vs. `python3-torch+cuda`, `linux-cachyos-lto` vs. `linux-cachyos-lto-modules-shrunk`, or `app` vs. `app-wrapper` / `app-fhsenv-rootfs`) while surviving version bumps and interpreter minor-version upgrades. That lets `pacer profile suggest --format nix` emit exact, low-maintenance rules without fragile regexes or wrapper-profile collisions.
 
 ---
 
@@ -37,27 +37,33 @@ Normalized package keys distinguish fundamentally different builds of the same u
 
 At startup, `pacer` discovers:
 - **Effective build threads $T$**: parsed from `cpuset.cpus.effective` walking `nix-daemon.service` and its slice ancestors up to `/sys/fs/cgroup`, falling back to `available_parallelism()`.
+- **Online host threads $`T_{\text{online}}`$**: total online CPUs from `/sys/devices/system/cpu/online` (falling back to `/proc/stat` `cpu<N>` lines and $T$), used to compute host-wide non-build CPU usage even when builds are `cpuset`-constrained.
 - **Total RAM $M$**: from `/proc/meminfo` (`MemTotal`).
 - **Build UID cap $`J_{\text{uid}}`$**: unconstrained ($\infty$) when `auto-allocate-uids = true` or `build-users-group = ""` (single-user store); otherwise the member count of `build-users-group` (resolved via `nix config show`, `/etc/nix/nix.conf` fallback, and `/etc/group` + `/etc/passwd`).
+- **Daemon scheduling priority**: `nix-daemon` `CPUWeight` (compared against `user.slice/cpu.weight`), `Nice`, `CPUSchedulingPolicy`, and `IOWeight`, surfaced by `pacer doctor`.
 
-When overrides in `/etc/pacer/policy.json` are `null`, default budgets are derived from $`(T, M, J_{\text{uid}})`$:
+When overrides in `/etc/pacer/policy.json` are `null`, default budgets are derived deterministically from $`(T, M, J_{\text{uid}})`$:
 
 ```math
 \begin{aligned}
 B_{\text{solo}}(T) &= T \\[4pt]
 B_{\text{green}}(T) &= \begin{cases}
   T & \text{if } T \le 4, \\
-  \max\!\Big(1,\; T - \mathrm{clamp}\big(\lfloor T / 8 \rfloor,\; 1,\; 4\big)\Big) & \text{if } T > 4,
+  \max\!\Big(1,\; T - \mathrm{clamp}\big(\lfloor T / 16 \rfloor,\; 1,\; 4\big)\Big) & \text{if } T > 4,
 \end{cases} \\[4pt]
-B_{\text{yellow}}(T) &= \max\!\left(1,\; \left\lfloor \frac{4\,B_{\text{green}}(T)}{7} \right\rfloor\right) \\[4pt]
+B_{\text{yellow}}(T) &= \min\!\Big(B_{\text{green}}(T),\; \max\!\big(1,\; \lfloor T / 2 \rfloor\big)\Big) \\[4pt]
+g_{\text{host}}(B) &= \begin{cases}
+  1 & \text{if } B < 4, \\
+  \mathrm{clamp}\!\big(\lfloor B / 4 \rfloor,\; 2,\; 10\big) & \text{if } B \ge 4,
+\end{cases} \\[4pt]
 J_{\max}(T, M, J_{\text{uid}}) &= \max\!\Bigg(1,\; \min\!\Bigg(T,\; \max\!\big(4, \lfloor T/4 \rfloor\big),\; \max\!\left(2, \left\lfloor \frac{M + 2\text{ GiB}}{4\text{ GiB}} \right\rfloor\right),\; 32,\; J_{\text{uid}}\Bigg)\Bigg) \\[4pt]
-\text{fetch\_cap} &= \max\!\big(1,\; \min(4,\; J_{\max},\; J_{\text{uid}})\big) \\[4pt]
+\text{fetch\_cap} &= \text{lightweight\_cap} = \max\!\big(1,\; \min(4,\; J_{\max},\; J_{\text{uid}})\big) \\[4pt]
 R_{\text{reserve}}(M) &= \mathrm{clamp}\Big(\lfloor 0.05\,M \rfloor,\; \min\!\big(1.5\text{ GiB},\; \lfloor 0.10\,M \rfloor\big),\; 8\text{ GiB}\Big) \\[4pt]
 \text{safe\_retry\_cap}(T) &= \min\!\Big(T,\; \mathrm{clamp}\big(\lfloor T/4 \rfloor,\; 2,\; 8\big)\Big)
 \end{aligned}
 ```
 
-Adding $+2\text{ GiB}$ inside the RAM term of $`J_{\max}`$ rounds usable kernel-reported memory (for example $15.4\text{ GiB}$ on a $16\text{ GiB}$ host) to its nearest $4\text{ GiB}$ bucket instead of truncating downward.
+The concurrent green reserve (`~6.25%` from 16T through 64T, bounded to `1..4` threads) cushions kernel/ZFS/`nix-daemon` overhead, mild unflagged build overshoot, zero-footprint fast-lane jobs, and concurrent host services while leaving `pacer plan` deterministic from $T$. Using pure integer floor $\lfloor B / 4 \rfloor$ for $`g_{\text{host}}(B)`$ guarantees at least 4-way concurrent high-parallel execution across every pool in `8..=43`, and decoupling $`B_{\text{yellow}}(T)`$ directly to $\lfloor T / 2 \rfloor$ keeps Yellow memory/I/O throttling consistent regardless of reserve tuning. Adding $+2\text{ GiB}$ inside the RAM term of $`J_{\max}`$ rounds usable kernel-reported memory (for example $15.4\text{ GiB}$ on a $16\text{ GiB}$ host) to its nearest $4\text{ GiB}$ bucket instead of truncating downward.
 
 A derivation with safety-margined predicted memory $\hat{P}$ is classified as memory-heavy on the current host iff:
 
@@ -69,14 +75,14 @@ A derivation with safety-margined predicted memory $\hat{P}$ is classified as me
 
 ### Auto-Budget Scaling Examples
 
-| Effective $T$ | Total $M$ | $`B_{\text{green}}`$ | $`B_{\text{solo}}`$ | $`B_{\text{yellow}}`$ | $`J_{\max}`$ | $`R_{\text{reserve}}`$ | `is_mem_heavy` |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4 | 4 GiB | 4 | 4 | 2 | 2 | 0.4 GiB | $\ge 1.0\text{ GiB}$ |
-| 4 | 8 GiB | 4 | 4 | 2 | 2 | 0.8 GiB | $\ge 2.0\text{ GiB}$ |
-| 8 | 16 GiB | 7 | 8 | 4 | 4 | 1.5 GiB | $\ge 2.0\text{ GiB}$ |
-| 32 | 128 GiB | 28 | 32 | 16 | 8 | 6.4 GiB | $\ge 16.0\text{ GiB}$ |
-| 64 | 256 GiB | 60 | 64 | 34 | 16 | 8.0 GiB | $\ge 32.0\text{ GiB}$ |
-| 128 | 512 GiB | 124 | 128 | 70 | 32 | 8.0 GiB | $\ge 64.0\text{ GiB}$ |
+| Effective $T$ | Total $M$ | $`B_{\text{green}}`$ | $`B_{\text{solo}}`$ | $`B_{\text{yellow}}`$ | $`g_{\text{host}}(B_{\text{green}})`$ | $`J_{\max}`$ | $`R_{\text{reserve}}`$ | `is_mem_heavy` |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 8 GiB | 4 | 4 | 2 | 2 | 2 | 0.8 GiB | $\ge 2.0\text{ GiB}$ |
+| 8 | 16 GiB | 7 | 8 | 4 | 2 | 4 | 1.5 GiB | $\ge 2.0\text{ GiB}$ |
+| 16 | 32 GiB | 15 | 16 | 8 | 3 | 4 | 1.6 GiB | $\ge 4.0\text{ GiB}$ |
+| 32 | 128 GiB | 30 | 32 | 16 | 7 | 8 | 6.4 GiB | $\ge 16.0\text{ GiB}$ |
+| 64 | 256 GiB | 60 | 64 | 32 | 10 | 16 | 8.0 GiB | $\ge 32.0\text{ GiB}$ |
+| 128 | 512 GiB | 124 | 128 | 64 | 10 | 32 | 8.0 GiB | $\ge 64.0\text{ GiB}$ |
 
 ### Budget Precedence
 
@@ -88,66 +94,185 @@ Percentage `CoreSpec` values (`"<pct>%"` in $(0, 100]$) resolve as $\mathrm{clam
 
 ---
 
-## 3. Critical-Path Priority & Elastic Core Allocation
+## 3. Build Timing Model, Critical-Path Priority & Batch Core Allocation
 
-### DAG Critical-Path Priority Ordering
+### Two-Parameter Per-Build Timing Model (`BuildTiming`)
 
-For each unbuilt derivation $u$ with estimated wall time $\hat{d}(u)$ (empirical EWMA wall time when available, otherwise its cold prior's default wall time), `BuildDag` computes bottom-up critical-path length in reverse topological order in $O(|V| + |E|)$:
-
-```math
-CP(u) = \hat{d}(u) + \max_{v \in \text{dependents}(u)} CP(v)
-```
-
-Ready candidates are ordered by `compare_by_critical_path`: descending $CP(u)$, tie-breaking by descending $\hat{d}(u)$, then lexicographically ascending `drv_path`.
-
-### Strict Solo Bottleneck vs. Bilateral Water-Filling
-
-Because Nix fixes `--cores` at process launch, `pacer` chooses core counts dynamically across two regimes:
-
-1. **Strict Solo Bottleneck**: When zero compute builds are active and only one compute derivation is ready (or the candidate has `mode = Exclusive`), no sibling can make progress until it finishes. The active core pool switches from $`B_{\text{green}}`$ to $`B_{\text{solo}}`$ (under `Green`; `Yellow`/`Red`/`Critical` remain bounded by $`B_{\text{yellow}}`$). `Fetch`, `Serial`, and `Flaky` never trigger solo saturation.
-2. **Queue-Aware Bilateral Water-Filling**: When multiple compute builds are ready, `allocate_ready_queue` forms a feasible lookahead batch $`Q_k`$ bounded by remaining compute job slots (accounting for static build UIDs already occupied by active fetches), live admission budget $`B_{\text{admit}}`$, and a minimum parallel grain:
+Because Nix fixes `--cores` at worker process launch, predicting how much faster a derivation finishes when given additional cores is essential for choosing how many builds to run concurrently. `pacer` models every derivation's wall time as the sum of a non-parallel serial portion and a parallel work term bounded by the package's useful core ceiling:
 
 ```math
-g_{\min} = \mathrm{clamp}\left(\left\lfloor \frac{B_{\text{pool}}}{J_{\max}} \right\rfloor,\; 1,\; 4\right), \qquad
-k_{\text{grain}} = \max\!\left(1,\; \left\lfloor \frac{C_{\text{avail}}}{g_{\min}} \right\rfloor\right)
+T_i(c) = t_{\mathrm{serial},i} + \frac{w_{\mathrm{par},i}}{\min(c,\; c_{\max,i})}
 ```
 
-One-core `Serial` and `Trivial` builds ($`u_i = 1`$) are exempted from $`k_{\text{grain}}`$ so they reserve their single core immediately alongside long parallel peers instead of starving behind them.
-
-For each job $`i \in Q_k`$, `pacer` resolves bounds $`[l_i, u_i]`$ (respecting manual rules, `safe_retry_cap`, right-censored parallelism caps, OOM core caps, and retry caps). When $`|Q_k| > 1`$, each job's water-filling ceiling is further clamped to the maximum core count fitting within $`B_{\text{admit}}`$ so cores that a memory-heavy build cannot safely use flow automatically to ready siblings.
-
-Given critical-path weights:
+Here $`c_{\max,i} = \infty`$ when `max_useful_cores` is `None`. Three derived quantities drive scheduling decisions:
 
 ```math
-w_i = \mathrm{clamp}\left(\sqrt{\frac{CP_i}{\overline{CP}}},\; 0.75,\; 2.0\right), \qquad
-\overline{CP} = \frac{1}{|Q_k|} \sum_{j \in Q_k} CP_j
+\begin{aligned}
+\Delta T_i(c) &= \begin{cases}
+  0 & \text{if } c \ge c_{\max,i}, \\
+  \max\!\big(0,\; T_i(c) - T_i(c + 1)\big) & \text{otherwise} \quad (\text{marginal wall-time saved by core } c+1),
+\end{cases} \\[4pt]
+R_i &= 1 + \frac{w_{\mathrm{par},i}}{\max(t_{\mathrm{serial},i},\; 10^{-6})} \qquad (\text{ratio of 1-core work to serial time}), \\[4pt]
+c_{\mathrm{eff}}(i,\; \eta_{\min}) &= \mathrm{clamp}\!\left(\left\lfloor \frac{t_{\mathrm{serial},i} + w_{\mathrm{par},i}}{\eta_{\min}\, t_{\mathrm{serial},i}} - \frac{w_{\mathrm{par},i}}{t_{\mathrm{serial},i}} \right\rfloor,\; 1,\; c_{\max,i}\right) \qquad (\text{largest } c \text{ with } \tfrac{T_i(1)}{c\,T_i(c)} \ge \eta_{\min}).
+\end{aligned}
 ```
 
-`water_fill` solves iteratively for the unique monotone water level $\lambda > 0$ satisfying:
+### DAG Critical-Path & Downstream Blocked-Work Priority
+
+For each unbuilt derivation $u$, `BuildDag` evaluates its nominal wall duration $`\hat{d}(u) = T_u(c_{\mathrm{nom},u})`$ using `1` core for `Fetch`, `Serial`, and `Lightweight` nodes and $`g_{\text{host}}(B_{\text{green}})`$ (clamped by any manual core bounds and `max_useful_cores`) for parallel compute nodes. In one reverse-topological pass (`BuildDag::compute_critical_paths`, run at construction and after failure pruning) using transient descendant bitsets in $O(|E|\cdot|V|/64)$ so diamond subgraphs are never double-counted and failed, pruned, and fast-lane nodes are excluded, `pacer` computes three exact downstream quantities:
+
+- **Chain critical path** $`CP_{\mathrm{down}}(u)`$: longest single-chain duration downstream of $u$.
+- **Downstream compute count** $`N_{\mathrm{down}}(u)`$: exact count of transitive non-fast-lane compute descendants blocked behind $u$.
+- **Downstream compute work** $`W_{\mathrm{down}}(u)`$: exact sum of 1-core minimum work $`T_v(1) = t_{\mathrm{serial},v} + w_{\mathrm{par},v}`$ across those transitive compute descendants.
+
+Combining chain depth with the physical work lower bound across a $B$-core pool yields each node's downstream lower bound and scheduling priority:
 
 ```math
-\sum_{i \in Q_k} \mathrm{clamp}(\lambda\,w_i,\; l_i,\; u_i) = C_{\text{avail}}
+\begin{aligned}
+CP(u) &= \hat{d}(u) + \max_{v \in \mathrm{dependents}(u)} CP(v), \qquad
+CP_{\mathrm{down}}(u) = \max\!\big(0,\; CP(u) - \hat{d}(u)\big), \\[4pt]
+W_{\mathrm{down}}(u) &= \sum_{v \in \mathrm{desc\_compute}(u)} T_v(1), \\[4pt]
+L_{\mathrm{down}}(u, B) &= \max\!\left(CP_{\mathrm{down}}(u),\; \frac{W_{\mathrm{down}}(u)}{\max(1,\; B)}\right), \\[4pt]
+\mathrm{Priority}(u, B) &= \hat{d}(u) + L_{\mathrm{down}}(u, B).
+\end{aligned}
 ```
 
-Because the sum is monotonically non-decreasing in $\lambda$, each iteration pins strictly the provably binding side (floors when the clamped sum exceeds remaining cores, ceilings when it falls short), guaranteeing exact convergence without oscillation even under simultaneous floor and ceiling constraints. Interior fractional values are rounded to integers via largest-remainder allocation so allocated cores sum exactly to $`C_{\text{avail}}`$.
+Ready compute candidates are ordered by descending $`\mathrm{Priority}(u, B_{\text{green}})`$, tie-breaking by descending $\hat{d}(u)$, then lexicographically ascending `drv_path`. High-fan-out prerequisites (compilers, standard libraries, core toolkits) therefore sort ahead of shallow leaves even before profiling data exists. During live dispatch, `SchedulerEngine` resolves each candidate's `BuildTiming` from the latest in-memory `PkgProfile` (`resolve_node_timing`) so packages profiled earlier in the same run inform later stages sharing the same `pkg_key` immediately.
 
-**Illustrative traces on a 32-thread host ($`B_{\text{green}} = 28`$, $`B_{\text{solo}} = 32`$, $`J_{\max} = 8`$):**
-- 8 equal ready parallel builds $\rightarrow$ `[4, 4, 4, 4, 3, 3, 3, 3]` (all 8 overlap serial phases).
-- 1 critical-path build ($CP = 600\text{s}$) + 5 short builds ($CP = 45\text{s}$) $\rightarrow$ `[10, 4, 4, 4, 3, 3]`.
-- 1 parallel build + 3 ready `serial` builds $\rightarrow$ `[25, 1, 1, 1]`.
-- Lone straggler or drained `exclusive` build $\rightarrow$ `32` cores.
+### Fast Lane for `Fetch` and `Lightweight` Derivations
 
-### Right-Censored Parallelism Cap & Decaying OOM Core Cap
+Sub-second packaging scripts, config generators, and wrappers (`BuildKind::Lightweight`, `is_lightweight = true`) share a dedicated fast lane with fixed-output downloads (`Fetch`):
 
-- **Right-censored empirical parallelism cap**: To avoid trapping a linearly scaling package that merely happened to run on few cores earlier, `empirical_parallelism_cap` caps cores at $`\lceil 1.5 \cdot P_{50} \rceil`$ **only** when the package was demonstrably non-saturated:
+- **Zero compute core footprint**: Both run as `--cores 1` workers with `effective_core_footprint = 0` and separate concurrency caps (`fetch_cap` and `lightweight_cap`). This prevents tiny wrappers from waiting behind long C++ builds when the core pool is full and stops them from fragmenting core budgets during large parallel waves.
+- **Safety invariants**: Fast-lane dispatches are always gated by `DrainController` (`Exclusive` and `ReservedGiant` barriers block them), active `Exclusive`/`force_solo` builds, `Red`/`Critical` pressure when any build is active, `MemoryExhaustedHalt`, `uid_cap`, `lightweight_cap`/`fetch_cap`, and live `admit_budget_bytes` ($128\text{ MiB}$). They are exempt from `YellowPacing` and `ArcRampPacing`.
+- **Isolation from compute logic**: `ActiveBuild::is_fast_lane()` excludes fast-lane workers from `active_compute`, `Strict Solo` checks, and `Critical` preemption (so one heavy build plus one lightweight wrapper never triggers preemption). All active builds—including fast-lane builds—remain counted in `concurrent_jobs_max` so fallback `ProcSolo` attribution stays uncontaminated.
+- **Automatic demotion**: A derivation leaves the lightweight fast lane (`is_lightweight = false`) whenever a manual rule sets `mode`, `minCores > 1`, `maxCores > 1`, or `quietHost`; whenever `mode != Parallel` or a retry constraint is active; or whenever empirical history shows $`T(1) \ge 5\text{s}`$, peak commit $\ge 512\text{ MiB}$, or `peak_active_cores` $\ge 1.5$.
+
+### Core Bounds, Host-Scaled Floor & Cold-Start Choke-Point Floor
+
+For every compute candidate $i$, `resolve_core_bounds` computes $`[l_i, u_i]`$ from the active core pool $`B_{\text{pool}}`$, manual `minCores`/`maxCores`, static `BuildKind` `max_useful_cores`, empirical `max_useful_cores` (when `autoApplyProfiles = true` and not re-probing), `Serial` (`1c`, except a one-off `4c` re-probe on empirical `Serial`—never on manual `mode = "serial"`), `Flaky` (`safe_retry_cap(T)`), host-contextualized OOM cap, and retry core cap.
+
+To prevent multi-core builds from being launched crippled at `1..3` cores just because a few cores happen to be free between siblings, `min_parallel_cores` establishes a hard launch floor $`c_{\min,i}`$. If $`u_i \le 1`$, `mode = Serial`, $`w_{\mathrm{par},i} < 12\text{s}`$, or $`R_i < 2.2`$, the floor is simply $`\mathrm{clamp}(l_i, 1, u_i)`$. Otherwise, `pacer` computes a base floor bounded by both the build's 60%-efficiency core count and the maximum core count fitting in total effective host RAM $`E_{\text{ram}}`$:
 
 ```math
-C_{\text{par}} = \left\lceil 1.5 \cdot P_{50} \right\rceil
-\quad \text{iff} \quad
-n \ge 3 \;\land\; C_{\max} \ge 4 \;\land\; P_{50} < 0.70 \cdot C_{\max}
+\begin{aligned}
+c_{\mathrm{ram},i} &= \max\!\big\{c \in [1, u_i] : \hat{P}_i(c) \le E_{\text{ram}}\big\} \quad (\text{or } 1 \text{ if none fits}), \\[4pt]
+c_{\min,i}^{\text{base}} &= \mathrm{clamp}\!\Big(\max\!\big(\min(2, u_i, c_{\mathrm{ram},i}),\; \min(u_i,\; g_{\text{host}}(B_{\text{pool}}),\; c_{\mathrm{eff}}(i, 0.60),\; c_{\mathrm{ram},i})\big),\; l_i,\; u_i\Big).
+\end{aligned}
 ```
 
-- **Host-contextualized OOM core cap with clean-streak decay**: After a recorded OOM at $`c_{\text{oom}}`$ cores on a host with $`M_{\text{oom}}`$ RAM, `effective_oom_cores_cap` limits cores to:
+When a parallelizable build is **unprofiled** (`profile` absent) and is a major DAG choke point—$`c_{\min,i}^{\text{base}} \ge 2`$, $`N_{\mathrm{down}}(i) \ge 4`$, and $`L_{\mathrm{down}}(i, B_{\text{pool}}) \ge 2.0 \cdot T_i(c_{\min,i}^{\text{base}})`$—its launch floor rises to half the core pool (capped by $`u_i`$ and $`c_{\mathrm{ram},i}`$):
+
+```math
+c_{\min,i} = \mathrm{clamp}\!\Big(\min\!\big(u_i,\; c_{\mathrm{ram},i},\; \max\!\big(c_{\min,i}^{\text{base}},\; \lfloor B_{\text{pool}} / 2 \rfloor\big)\big),\; l_i,\; u_i\Big).
+```
+
+This prevents unprofiled high-fan-out prerequisites (such as a compiler or base library blocking dozens of downstream builds) from being diluted into narrow 6–7 core waves on Run 1 while still allowing two equal cold-start choke points to split evenly (`[15, 15]` on $`B_{\text{green}} = 30`$). Capping by $`c_{\mathrm{ram},i}`$ against full effective host RAM guarantees a memory-heavy build on a smaller-RAM machine never waits for a core count that could not fit even on an empty host.
+
+### Stateless Batch Core Allocation (`plan_ready_batch`)
+
+`AdmissionController::plan_next_launches` dispatches fast-lane (`Fetch`, `Lightweight`) and solo-gated (`Exclusive`, `force_solo`) builds first, then passes eligible ready compute builds to the pure stateless `sizer::plan_ready_batch` function.
+
+#### Strict Solo Bottleneck
+
+When zero compute builds are active and only one compute build is ready (or the build is `Exclusive`), it receives $`\min(B_{\text{solo}}, u_i, c_{\mathrm{ram}})`$ cores—saturating the host while respecting `max_useful_cores` so a lone low-parallel package does not claim unused threads.
+
+#### Under-Floor Core Hold & Active-Host Core-Concentration Wait (`WaitForCores`)
+
+Every active compute build $a$ exposes a conservative remaining wall-time estimate (`ActiveBuild::estimate_remaining_sec`):
+
+```math
+\hat{r}_a = \begin{cases}
+  5.0\text{s} & \text{if } \mathrm{is\_in\_safe\_tail}(a), \\
+  \max\!\big(1.0\text{s},\; \max(\hat{d}_a - t_{\text{elapsed},a},\; 0.25\,\hat{d}_a)\big) & \text{if } \hat{d}_a > 0 \;\land\; t_{\text{elapsed},a} \le \hat{d}_a, \\
+  \max\!\big(1.0\text{s},\; 0.5\,t_{\text{elapsed},a}\big) & \text{otherwise.}
+\end{cases}
+```
+
+When active compute builds are running, `plan_ready_batch` avoids locking the highest-priority ready build `top` into a starved core sliver in two complementary cases.
+
+**Under-floor core hold**: If $`C_{\text{avail}} < c_{\min,\mathrm{top}}`$ (for $`c_{\min,\mathrm{top}} > 1`$), `pacer` holds those free cores rather than launching `top` below its floor. Before returning `WaitForCores`, it scans the remaining ready queue for a backfill build fitting both $`C_{\text{avail}}`$ and $`B_{\text{admit}}`$ at its own $`c_{\min}`$ that either has $`c_{\min} = 1`$ or is predicted to finish within $`1.05 \times t_{\text{next\_done}}`$ of the earliest active compute build.
+
+**Active-host core-concentration wait**: Even when $`C_{\text{avail}} \ge c_{\min,\mathrm{top}}`$ and `top` fits RAM right now at $`c_{\mathrm{now}}`$, `pacer` sorts active compute builds by ascending $\hat{r}_a$ up to a hard cap $`\mathrm{MAX\_CORE\_WAIT} = 90\text{s}`$. For each prefix of $m$ active builds finishing within $`w_m = \hat{r}_m \le 90\text{s}`$, it predicts the core count $`c_{\mathrm{later}}`$ that `top` will actually receive once those $m$ builds release their cores and memory: when `top` is the lone ready build it expands directly up to $`B_{\text{solo}}`$ (when $m$ clears all active compute builds) or $`B_{\text{pool}}`$, bounded by `top`'s upper core limit and combined RAM headroom; when ready siblings exist, it queries the non-recursive batch selector on the hypothetical post-wait state so `top` never waits for cores that will immediately be shared with ready peers. If $`c_{\mathrm{later}} > c_{\mathrm{now}}`$ and waiting wins decisively under a $1.5\times$ wait-overrun safety margin:
+
+```math
+1.5\,w_m + T_{\mathrm{top}}(c_{\mathrm{later}}) \le 0.90\,T_{\mathrm{top}}(c_{\mathrm{now}})
+\;\land\;
+T_{\mathrm{top}}(c_{\mathrm{now}}) - \big(w_m + T_{\mathrm{top}}(c_{\mathrm{later}})\big) \ge 15.0\text{s},
+```
+
+`pacer` holds for core concentration instead of locking `top` into a small leftover sliver. Before returning `WaitForCores`, it allows **strictly duration-bounded backfill** ($`T_j(c_j) \le 1.05\,w_m`$—never an unbounded `1c` job that could delay concentrated or solo execution). Because overrun estimates grow as $`0.5\,t_{\text{elapsed}}`$ alongside the $`90\text{s}`$ cap, active-host waiting is completely stateless and starvation-free.
+
+#### RAM-Blocked Skipping
+
+When $`C_{\text{avail}} \ge c_{\min,\mathrm{top}}`$ but current admission headroom $`B_{\text{admit}}`$ cannot fit `top` at $`c_{\min,\mathrm{top}}`$, `pacer` does not crush `top` below $`c_{\min,\mathrm{top}}`$ and does not stall smaller ready peers: it skips `top` in this batch so lower-RAM peers that fit cleanly can run immediately, while `DrainController::ReservedGiant` drains siblings for `top` after $60\text{s}$ using `top`'s predicted RAM at $`c_{\min,\mathrm{top}}`$.
+
+#### Joint-RAM Batch Width Search, Idle-Core Tail Accounting & Idle-Host Solo Concentration
+
+Eligible packable builds $`Q`$ (in descending priority order, bounded by remaining cores, $`B_{\text{admit}}`$, job slots, oversubscriber footprints, and at most one heavy build under `Yellow`) are evaluated across every feasible batch width $`k \in \{1, \dots, |Q|\}`$.
+
+For each width $`k`$, `pacer` seeds every job $`i \in \{1, \dots, k\}`$ at $`c_i = c_{\min,i}`$ (subtracting its core footprint and predicted RAM $`\hat{P}_i(c_{\min,i})`$ from remaining cores and RAM), then assigns remaining cores one by one up to each build's full resolved upper bound $`u_i`$ (subject to remaining cores and joint RAM headroom) to the build maximizing priority-weighted marginal wall-time reduction:
+
+```math
+i^* = \arg\max_{i \in \{1,\dots,k\}} \left[ \mathrm{clamp}\!\left(\frac{\mathrm{Priority}_i}{\mathrm{Priority}_{\max}},\; 0.10,\; 1.0\right) \cdot \Delta T_i(c_i) \right]
+```
+
+Allocating up to full $`u_i`$ ensures pool cores are never stranded idle and prevents bimodal builds (parallel compiles with serial configure/link/check phases) from being artificially throttled when shorter siblings wait.
+
+Each candidate width $`k`$ is scored by estimated total remaining makespan—combining the batch critical path $`M_{\mathrm{cp}}(k)`$, the deferred ready-wave lower bound $`M_{\mathrm{def}}(k)`$, the longest active build $`M_{\mathrm{act}}`$, and the work bound **with idle-core tail accounting**—breaking ties lexicographically by mean batch wall time $`\overline{T}(k)`$.
+
+For eligible ready builds $`D_k = \{j \in \text{ready} \setminus Q_k : \hat{P}_j(c_{\min,j}) \le B_{\text{admit}}\}`$ ordered by descending downstream lower bound $`q_j = L_{\mathrm{down}}(j, B_{\text{pool}})`$, no deferred build can start before $`t_{\text{next}}(k) = \min(\min_{i \le k} T_i(c_i),\; \min_{a \in \mathrm{active}} \hat{r}_a)`$, and every prefix $`D_k^{(m)} = \{d_1, \dots, d_m\}`$ sharing tail $`q_m`$ must clear its work across the core pool $`B_{\text{pool}}`$ and effective concurrent slot limit $`S_m = \min(S_{\text{total}}, m)`$ before $`q_m`$ can execute. Furthermore, if the slowest job $`m^* = \arg\max_{i \le k} T_i(c_i)`$ finishes at $`T_{\max}(k)`$ while shorter batch siblings finish early, any freed core-seconds $`G_{\text{gap}}(k)`$ that cannot be filled by independent unstarted work (excluding work blocked behind $`m^*`$) contribute directly as idle tail work $`W_{\text{tail\_idle}}(k)`$:
+
+```math
+\begin{aligned}
+M_{\mathrm{cp}}(k) &= \max_{i \le k}\Big(T_i(c_i) + L_{\mathrm{down}}(i, B_{\text{pool}})\Big), \qquad
+M_{\mathrm{act}} = \max_{a \in \mathrm{active}} \hat{r}_a, \\[4pt]
+t_{\text{wave}}(m) &= \max\!\left(
+  \frac{\sum_{j \le m} c_{\min,j}\, T_j(c_{\min,j})}{B_{\text{pool}}},\;
+  \frac{\sum_{j \le m} T_j(\min(u_j, B_{\text{pool}}))}{S_m},\;
+  \frac{1}{2}\sum_{j \le m}\!\left(\sqrt{\frac{t_{\mathrm{serial},j}}{S_m}} + \sqrt{\frac{w_{\mathrm{par},j}}{B_{\text{pool}}}}\right)^2
+\right), \\[4pt]
+M_{\mathrm{def}}(k) &= \max_{1 \le m \le |D_k|} \Big(t_{\text{next}}(k) + \max\big(T_{d_m}(\min(u_{d_m}, B_{\text{pool}})),\; t_{\text{wave}}(m)\big) + q_m\Big), \\[4pt]
+W_{\mathrm{batch}}(k) &= \sum_{i \le k} f_i\, T_i(c_i), \qquad
+W_{\mathrm{idle}}(k) = C_{\mathrm{rem}}(k) \cdot \min_{i \le k} T_i(c_i), \\[4pt]
+W_{\text{act,in}}(k) &= \sum_{a \in \mathrm{active}} f_a \cdot \min(\hat{r}_a,\; T_{\max}(k)), \\[4pt]
+G_{\text{gap}}(k) &= \max\!\big(0,\; B_{\text{pool}}\,T_{\max}(k) - W_{\mathrm{batch}}(k) - W_{\mathrm{idle}}(k) - W_{\text{act,in}}(k)\big), \\[4pt]
+W_{\text{unstarted}}(k) &= \sum_{j \in \mathrm{unstarted} \setminus Q_k} c_{\min,j}\, T_j(c_{\min,j}), \qquad
+W_{\text{unstarted},1}(k) = \sum_{j \in \mathrm{unstarted} \setminus Q_k} T_j(1), \\[4pt]
+W_{\text{blocked}}(k) &= W_{\text{unstarted}}(k) \cdot \mathrm{clamp}\!\left(\frac{W_{\mathrm{down}}(m^*)}{\max(W_{\text{unstarted},1}(k),\; 10^{-6})},\; 0,\; 1\right), \\[4pt]
+W_{\text{tail\_idle}}(k) &= \max\!\Big(0,\; G_{\text{gap}}(k) - \max\big(0,\; W_{\text{unstarted}}(k) - W_{\text{blocked}}(k)\big)\Big), \\[4pt]
+W_{\mathrm{rest}}(k) &= W_{\text{unstarted}}(k) + \sum_{a \in \mathrm{active}} f_a\, \hat{r}_a, \\[4pt]
+\mathrm{Makespan}(k) &= \max\!\left(M_{\mathrm{cp}}(k),\; M_{\mathrm{def}}(k),\; M_{\mathrm{act}},\; \frac{W_{\mathrm{batch}}(k) + W_{\mathrm{idle}}(k) + W_{\text{tail\_idle}}(k) + W_{\mathrm{rest}}(k)}{B_{\text{pool}}}\right), \qquad
+\overline{T}(k) = \frac{1}{k}\sum_{i \le k} T_i(c_i).
+\end{aligned}
+```
+
+**Idle-host $k = 1$ Solo scoring & Solo-margin guard**: When zero compute builds are active (`active_compute == 0`), the $k = 1$ candidate is evaluated against the full solo budget $`B_{\text{solo}}`$ (bounded by `resolve_core_bounds` under $`B_{\text{solo}}`$ and `admit_budget_bytes`, tagged `AllocationReason::Solo`, with work bound $`T_1(c_1) + W_{\text{unstarted}}(1) / B_{\text{pool}}`$ because the solo job occupies the entire machine for $`T_1(c_1)`$). Whenever $`k = 1 < |Q|`$ assigns cores above $`c_{\mathrm{eff}}(1, 0.35)`$ while ready siblings exist, `pacer` selects Solo over the best multi-job width $`k_{\text{multi}}^* \ge 2`$ only when Solo saves meaningfully:
+
+```math
+\Delta M = \mathrm{Makespan}(k_{\text{multi}}^*) - \mathrm{Makespan}(\text{solo}), \qquad
+\Delta M \ge 10.0\text{s} \;\lor\; \Delta M \ge 0.05\,\mathrm{Makespan}(k_{\text{multi}}^*).
+```
+
+This eliminates the sharp cliff between 1 and 2 ready jobs: a 20-minute build paired with a 10-second `1c` leaf sibling runs `Solo` at `32c` instead of locking into `[29c, 1c]` for 20 minutes, while balanced concurrent pairs (such as two 15-minute builds) still split cleanly at `[15c, 15c]`.
+
+#### Atomic Batch Commit
+
+`AdmissionController` walks the winning batch in order against running virtual headroom (`rem_admit_bytes`, `rem_direct_bytes`, `rem_cores` using `solo_cores` when `AllocationReason::Solo` and `pool_cores` otherwise, and pacing gates), committing each build at `sizer`'s exact core count. If item $`i > 0`$ triggers `YellowPacing` or `ArcRampPacing`, item `0` still launches with its balanced batch width so the remaining cores stay reserved for item `1` once the short pacing window clears.
+
+**Illustrative behavior on a 32-thread host ($`B_{\text{green}} = 30`$, $`B_{\text{solo}} = 32`$, $`g_{\text{host}} = 7`$):**
+- 2 long heavy builds alongside 6 short builds $\rightarrow$ `[15, 15]` (batch width selection concentrates cores on the heavy builds instead of diluting them beside short peers).
+- 1 long parallel build alongside 1 tiny 1-core leaf sibling on an idle host $\rightarrow$ `Solo [32]` (idle-host Solo concentration avoids leaving 3 cores idle for the entire build after the 1-core sibling finishes).
+- 4 ready C++ builds of equal weight $\rightarrow$ `[8, 8, 7, 7]` (each clears its `7c` floor, overlapping serial phases cleanly).
+- 1 unprofiled choke-point prerequisite blocking 20+ packages plus 2 ready parallel siblings $\rightarrow$ `[16, 8, 6]` (cold-start choke-point floor protects the prerequisite on Run 1).
+- 1 large profiled build arriving with `10c` free while 2 active builds have `~30s` remaining $\rightarrow$ holds briefly and launches concentrated at `32c` once active builds exit rather than locking into `10c`.
+- 3 active builds occupying `24c` (`6c` free) with a big parallel build next in line (`min = 7c`) plus a ready `SingleCore` tool $\rightarrow$ holds the `6c` against launching the big build starved, and backfills the `SingleCore` tool (`1c`) immediately.
+- 6 ready sub-second wrappers alongside 4 C++ builds $\rightarrow$ wrappers launch immediately on the `0c` fast lane without reducing the C++ wave below `[8, 8, 7, 7]`.
+- Lone straggler or drained `exclusive` build $\rightarrow$ up to `32` cores (clamped by `max_useful_cores` and RAM).
+
+### Host-Contextualized OOM Core Cap with Clean-Streak Decay
+
+After a recorded OOM at $`c_{\text{oom}}`$ cores on a host with $`M_{\text{oom}}`$ RAM, `effective_oom_cores_cap` limits cores to:
 
 ```math
 C_{\text{oom}} = \begin{cases}
@@ -199,9 +324,9 @@ f_{\text{zram}} &= \mathrm{clamp}\left(\frac{\text{zram\_mem\_used}}{\text{zram\
 
 When `/sys/block/zram*/mm_stat` is hidden by container sysfs, `zram_mem_used` conservatively defaults to $`0.5 \cdot \text{zram\_used}`$. Because `zram` lives inside physical RAM while disk swap does not, $`\text{ram\_commit}`$ counts compressed `zram` pages at their real RAM cost and counts disk swap as $0$ physical RAM.
 
-### Unmaterialized Commit & Safe Tail-Phase Reserve Release
+### Unmaterialized Commit & Safe Tail-Phase Resource Release
 
-To prevent rapid-fire launches from overcommitting RAM before compiles warm up, `compute_headroom` subtracts the unmaterialized forecast of all active builds:
+To prevent rapid-fire launches from overcommitting RAM before compiles warm up, `compute_headroom` subtracts the unmaterialized forecast of all active builds. Once a build enters a strictly post-compile packaging/stripping phase (`is_safe_tail_phase`: `fixupPhase`, `distPhase`, `stripPhase`, `pythonOutputDistPhase`), `ActiveBuild::update_phase` latches `in_safe_tail = true`, releasing **both** its unmaterialized RAM forecast and its excess core footprint:
 
 ```math
 \begin{aligned}
@@ -210,15 +335,22 @@ To prevent rapid-fire launches from overcommitting RAM before compiles warm up, 
   \text{ram\_commit}_j & \text{otherwise (with slice-proportional fallback only if per-drv cgroups are unavailable)},
 \end{cases} \\[4pt]
 F_j &= \begin{cases}
-  \min\!\big(\hat{P}_j,\; \max(\text{ram\_used}_j,\; 512\text{ MiB})\big) & \text{if } \text{phase}_j \in \{\texttt{fixupPhase}, \texttt{distPhase}, \texttt{stripPhase}, \texttt{pythonOutputDistPhase}\}, \\
+  \min\!\big(\hat{P}_j,\; \max(\text{ram\_used}_j,\; 512\text{ MiB})\big) & \text{if } \mathrm{is\_in\_safe\_tail}(j), \\
   \hat{P}_j & \text{otherwise},
+\end{cases} \\[4pt]
+f_j &= \begin{cases}
+  0 & \text{if } \text{build } j \text{ is fast-lane}, \\
+  \min(1,\; \text{effective\_core\_footprint}_j) & \text{if } \mathrm{is\_in\_safe\_tail}(j), \\
+  \text{effective\_core\_footprint}_j & \text{otherwise},
 \end{cases} \\[4pt]
 \text{Unmat} &= \sum_{j \in \text{active}} \max(0,\; F_j - \text{ram\_used}_j), \qquad
 B_{\text{admit}} = \max\!\big(0,\; E_{\text{ram}}(b) - \text{Unmat}\big).
 \end{aligned}
 ```
 
-> **Why `installPhase` is excluded from tail-phase release:** Real builds (such as `eigen` running parallel Doxygen documentation builds inside `installPhase`) can spawn heavy parallel work during `installPhase`. Releasing unmaterialized reserves strictly in post-install packaging/stripping phases unblocks queued heavy builds immediately without risking memory collisions.
+Once latched, `in_safe_tail` persists across benign custom post-fixup hooks (such as `postPatchMkspecs`, `postFixup`, `wrapQtAppsHook`, or `autoPatchelfHook`) so custom packaging hooks never cause the build to snap back to full core/RAM reservation mid-tail. If a derivation subsequently enters an explicit compute or check phase (`is_compute_reentry_phase`, such as `installCheckPhase`, `checkPhase`, `pytestCheckPhase`, `buildPhase`, `installPhase`, or `configurePhase`), `in_safe_tail` resets to `false` and restores the full core and RAM footprint automatically. Entering a safe tail phase also triggers an immediate dispatch pass so released cores are put to work without waiting for the next timer tick.
+
+> **Why `installPhase` is excluded from tail-phase release:** Real builds (such as `eigen` running parallel Doxygen documentation builds inside `installPhase`) can spawn heavy parallel work during `installPhase`. Releasing cores and unmaterialized RAM strictly in post-install packaging/stripping phases unblocks queued builds immediately without risking CPU or memory collisions.
 
 ### Warm-ARC Ramp Pacing
 
@@ -233,13 +365,13 @@ R_{\text{pace}}(M) = \min\!\big(4\text{ GiB},\; \lfloor 0.10\,M \rfloor\big).
 A candidate requires ARC reclaim pacing iff:
 
 ```math
-\text{mode} \ne \text{Fetch}
+\neg\text{is\_fast\_lane}
 \;\land\; \hat{P} \ge 1\text{ GiB}
 \;\land\; \hat{P} > D_{\text{rem}}
 \;\land\; R_{\text{arc}} > R_{\text{pace}}(M).
 ```
 
-Consecutive ARC-reclaim launches are paced by $9\text{s}$ (`ArcRampPacing`). Exempting `Fetch` and sub-$1\text{ GiB}$ builds guarantees warm ARC never stalls downloads or lightweight derivations.
+Consecutive ARC-reclaim launches are paced by $9\text{s}$ (`ArcRampPacing`). Exempting fast-lane (`Fetch` and `Lightweight`) and sub-$1\text{ GiB}$ builds guarantees warm ARC never stalls downloads or lightweight derivations.
 
 ### Solo Progress, Disk-Only Swap Headroom & Anti-Starvation
 
@@ -254,7 +386,7 @@ S_{\text{solo}} = \begin{cases}
 
 - **Solo swap admission**: When zero compute builds are active and no other ready job fits directly in RAM, a large build may spill into $`B_{\text{admit}} + S_{\text{solo}}`$ at up to $`\max(2, \lfloor c_{\text{target}}/2 \rfloor)`$ cores (waiting up to $60\text{s}$ if pressure is `Red`/`Critical`).
 - **Per-derivation starvation guard**: If the same lone candidate still cannot fit for $120\text{s}$ while swap is below its safety limit ($< 85\%$ disk swap, $< 90\%$ zram, or not memory-exhausted on swapless hosts), `pacer` admits it solo with forced progress capped at $2$ cores (swapless/`ZramOnly`) or $4$ cores (`DiskOnly`/`Hybrid`).
-- **Reserved-giant / `force_solo` drain**: If the highest-priority ready compute job is blocked by running siblings for $60\text{s}$ (either `force_solo`, or $`E_{\text{ram}} \ge \hat{P}_{\min} > B_{\text{admit}}`$), `DrainController` transitions to `ReservedGiant` and pauses competing launches until siblings drain (`Fetch` stays fast-laned unless the reservation is `force_solo`).
+- **Reserved-giant / `force_solo` drain**: If the highest-priority ready compute job is blocked by running siblings for $60\text{s}$ (either `force_solo`, or $`E_{\text{ram}} \ge \hat{P}(c_{\min}) > B_{\text{admit}}`$), `DrainController` transitions to `ReservedGiant` using the build's predicted RAM at $`c_{\min}`$ (`min_parallel_cores`) and pauses competing launches until siblings drain enough memory for the giant build to launch cleanly.
 
 ---
 
@@ -307,7 +439,7 @@ Exit thresholds require calm PSI (`Yellow`: $`\text{mem}_{\text{some10}} < 4`$, 
 
 ### Preemption & Memory Exhaustion Halt
 
-- **Critical preemption**: If `Critical` persists continuously for $15\text{s}$ with $\ge 2$ active compute builds and no preemption in flight or in its $30\text{s}$ post-preemption cooldown, `select_preemption_victim` cancels and re-queues the youngest (`min elapsed_sec`, tie-broken by largest `live_commit`) non-exclusive, non-`force_solo`, non-fetch active build holding at least $1\text{ GiB}$ commit (falling back to largest `live_commit` if none reaches $1\text{ GiB}$). Preemption does not consume a retry attempt.
+- **Critical preemption**: If `Critical` persists continuously for $15\text{s}$ with $\ge 2$ active compute builds (excluding fast-lane builds) and no preemption in flight or in its $30\text{s}$ post-preemption cooldown, `select_preemption_victim` cancels and re-queues the youngest (`min elapsed_sec`, tie-broken by largest `live_commit`) non-exclusive, non-`force_solo`, non-fast-lane active build holding at least $1\text{ GiB}$ commit (falling back to largest `live_commit` if none reaches $1\text{ GiB}$). Preemption does not consume a retry attempt.
 - **Memory exhaustion halt (`is_memory_exhausted`)**: When zero builds are active, launches pause if $`\text{MemAvailable} + R_{\text{arc}} < \theta_{\text{red}}`$ (on `DiskOnly`/`Hybrid` when $`s_{\text{disk}} \ge 0.90`$; on `ZramOnly` unconditionally or when $`s_{\text{zram}} \ge 0.95`$ and below $`\theta_{\text{low}}`$; on swapless hosts unconditionally).
 
 ---
@@ -326,28 +458,30 @@ Total waiting is bounded by `maxWaitSeconds` (default $180\text{s}$) so an activ
 
 ---
 
-## 7. Empirical Profiling, Cold-Start Priors & Regression
+## 7. Static Classification (`BuildKind`), Empirical Timing & Memory Regression
 
-### Cold-Start Priors ($n = 0$)
+### Static Derivation Classification (`BuildKind` & `InitialProfile`)
 
-When a package has no recorded memory samples (`sample_count == 0` or `peak_commit_bytes == None`), `pacer` predicts memory $`\hat{P}_{\text{cold}}(c) = b_0 + m_0 \cdot c`$ and initial wall time from `.drv` metadata (`ColdPrior` in `src/types.rs` and `PolicyMatcher` in `src/config/matcher.rs`):
+Before empirical samples exist (and as fallback parallel-fraction hints on hosts without cgroups), `classify_build_kind` in `src/config/matcher.rs` inspects each `.drv` file's `builder`, `builder_args`, `env`, `input_drvs`, and `requiredSystemFeatures` to assign a `BuildKind` with an initial memory and timing profile:
 
-| Cold Prior | Trigger | Base + Per-Core Memory | Default Wall | Notes |
-| --- | --- | --- | ---: | --- |
-| `Fetch` | Fixed-output derivation (`outputHash`) | $128\text{ MiB} + 0/\text{core}$ | $10\text{s}$ | 0 compute cores |
-| `Trivial` | `preferLocalBuild=1` with `allowSubstitutes` disabled/empty/unset (and not FOD/PGO/`big-parallel`/CUDA-compiler/ROCm) | $128\text{ MiB} + 0/\text{core}$ | $1\text{s}$ | Auto-capped to 1 core in `Parallel` unless overridden or proven parallel ($`P_{50} \ge 1.5`$ or wall $\ge 15\text{s}$) |
-| `Serial` | `mode = Serial` | $256\text{ MiB} + 256\text{ MiB}/\text{core}$ | $30\text{s}$ | 1 core |
-| `Standard` | Default `Parallel` / `Flaky` | $512\text{ MiB} + 600\text{ MiB}/\text{core}$ | $45\text{s}$ | General-purpose compile prior |
-| `BigParallel` | `big-parallel` in `requiredSystemFeatures` | $1\text{ GiB} + 1\text{ GiB}/\text{core}$ | $180\text{s}$ | Heavy multi-core packages |
-| `Cuda` | **CUDA compiler-gated**: `cuda_nvcc` or `cudatoolkit` in inputs/env | $4\text{ GiB} + 2253\text{ MiB}/\text{core}$ ($\approx 2.2\text{ GiB/c}$) | $1200\text{s}$ | Runtime-only wrappers linking `cuda_cudart`/`libcublas` keep `+cuda` identity without receiving `ColdPrior::Cuda` |
-| `Rocm` | ROCm/HIP toolchain inputs or env (`hipcc`, `rocm-core`, `rocblas`, etc.) | $4\text{ GiB} + 3277\text{ MiB}/\text{core}$ ($\approx 3.2\text{ GiB/c}$) | $900\text{s}$ | Separate from `Cuda` |
-| `ExclusivePgo` | PGO markers (`profilingPhase`, `enablePgo`, `profileserver.py`) | $6\text{ GiB} + 1536\text{ MiB}/\text{core}$ ($1.5\text{ GiB/c}$) | $1800\text{s}$ | Exclusive + `quietHost` by default |
+| `BuildKind` | Static `.drv` Signals | Base + Per-Core Memory | Initial `serial_sec` | Initial `parallel_work_sec` | Initial `max_useful_cores` | Default Parallel Fraction |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `fetch` | Fixed-output derivation (`outputHash`) or `builtin:fetch*` | $128\text{ MiB} + 0/\text{c}$ | $10.0\text{s}$ | $0.0\text{s}$ | `1` | $0.00$ |
+| `lightweight` | Non-fetch `builtin:*`; non-`default-builder.sh` scripts, `stdenv-no-cc`, or `buildCommand` without compilers/compressors/`NIX_BUILD_CORES`; `preferLocalBuild=1` with **explicitly false** `allowSubstitutes` (`""`/`"0"`/`"false"`) and no `NIX_BUILD_CORES`/`zstd`/`mksquashfs`/`pigz` | $128\text{ MiB} + 0/\text{c}$ | $1.0\text{s}$ | $0.0\text{s}$ | `1` | $0.00$ |
+| `single-core` | `mode = Serial`; `dontBuild=1` without parallel build/install/compressors/`pytest-xdist`; `format="wheel"` or `wheel-unpack-hook` (including `+cuda` wheels); explicit `enableParallelBuilding` falsy without parallel build-system hooks | $256\text{ MiB} + 256\text{ MiB}/\text{c}$ | $30.0\text{s}$ | $0.0\text{s}$ | `1` | $0.00$ |
+| `low-parallel` | Pure-Python packaging hooks (`pypa-build-hook`, `setuptools-build-hook`, `flit`, `hatch`, `poetry-core`, `pip-install-hook`) without native parallel toolchains (`cmake`, `meson`, `ninja`, `cargo`, `rustc`, `maturin`, `cython`, `cuda_nvcc`, `hipcc`, etc.) | $256\text{ MiB} + 256\text{ MiB}/\text{c}$ | $11.2\text{s}$ | $3.8\text{s}$ | `2` | $0.25$ |
+| `standard` | Default for general `Parallel`/`Flaky` derivations | $512\text{ MiB} + 600\text{ MiB}/\text{c}$ | $22.5\text{s}$ | $90.0\text{s}$ | uncapped | $0.80$ |
+| `parallel-tooling` | `enableParallelBuilding` truthy, or `cmake`, `meson`, `ninja`, `cargo`, `rustc`, `go`, `zig`, `qmake`, `ghc`, `dune` in inputs | $512\text{ MiB} + 600\text{ MiB}/\text{c}$ | $16.4\text{s}$ | $114.5\text{s}$ | uncapped | $0.875$ |
+| `big-parallel` | `big-parallel` in `requiredSystemFeatures` | $1\text{ GiB} + 1\text{ GiB}/\text{c}$ | $60.8\text{s}$ | $953.2\text{s}$ | uncapped | $0.94$ |
+| `cuda` | Compiler-gated CUDA inputs/env (`cuda_nvcc`, `cudatoolkit`; runtime-only wrappers keep `+cuda` identity without receiving `BuildKind::Cuda`) | $4\text{ GiB} + 2253\text{ MiB}/\text{c}$ | $405.6\text{s}$ | $6354.9\text{s}$ | uncapped | $0.94$ |
+| `rocm` | Compiler-gated ROCm/HIP toolchain inputs or build env (`hipcc`, `clr`, `rocm-comgr`, `rocm-device-libs`, `rocm-core`, or ROCm build env; runtime-only wrappers retain `+rocm` identity without receiving `BuildKind::Rocm`) | $4\text{ GiB} + 3277\text{ MiB}/\text{c}$ | $304.2\text{s}$ | $4766.2\text{s}$ | uncapped | $0.94$ |
+| `exclusive-pgo` | Static or empirical PGO markers (`profilingPhase`, `enablePgo`, `profileserver.py`, or `observed_pgo`); manual non-PGO `exclusive` rules retain their underlying compiler/toolchain `BuildKind` | $6\text{ GiB} + 1536\text{ MiB}/\text{c}$ | $608.5\text{s}$ | $9532.4\text{s}$ | uncapped | $0.94$ |
 
 ### Rolling-Window Upper-Envelope Theil-Sen Memory Model
 
 Over the latest $W = 12$ non-preempted samples for a `pkg_key`:
 
-1. **OOM right-censoring**: An OOM-killed sample was terminated before finishing allocation; its effective memory observation is inflated by $1.25\times$ (non-OOM samples contribute `peak_total_mem_bytes` only when `telemetry_completeness == Full`):
+1. **OOM memory inflation**: An OOM-killed sample terminated before finishing allocation, so its effective memory observation is inflated by $1.25\times$ (non-OOM samples contribute `peak_total_mem_bytes` only when `telemetry_completeness == Full`):
 
 ```math
 m_i^{\text{eff}} = \mathrm{round}\Big(1.25 \cdot \max(\text{peak\_total\_mem}_i,\; \text{cgroup\_memory\_peak}_i)\Big)
@@ -376,31 +510,61 @@ b &= \max\!\Bigg(0,\; Q_q(\{r_i\}),\; \max_{k \in \text{OOM}} \big(m_k^{\text{ef
 ```
 
 5. **Admission safety margin with OOM clean-streak decay**: $`\hat{P}(c) = \mathrm{round}(\hat{P}_{\text{raw}}(c) \cdot \mu)`$ where:
-   - Base margin: $`\mu_0 = 1.00`$ (cold prior), $1.25$ ($n < 3$), $1.15$ ($n \ge 3$), or $1.35$ (`is_oversubscriber`).
+   - Base margin: $`\mu_0 = 1.00`$ (initial profile), $1.25$ ($n < 3$), $1.15$ ($n \ge 3$), or $1.35$ (`is_oversubscriber`).
    - Active OOM floor: if `last_oom_cores` is recorded, $`\mu = \max(\mu_0, 1.35)`$ **unless** decayed by $`\text{clean\_streak} \ge 5 \land \text{oom\_rate} < 0.15`$.
 
-### EWMA Wall Time, Parallelism & Oversubscription
+### Per-Sample Timing Estimation, Wrapper Filtering & EWMA Aggregation
 
-- **Contention-damped EWMA wall time**: Over succeeded samples with finite positive $`t_i = \text{wall\_sec}_i`$:
+To estimate core-count-invariant `(serial_sec, parallel_work_sec)` from each completed build sample (`estimate_sample_timing`):
+
+- **Full cgroup telemetry at $c \ge 2$**: Uses whole-build CPU inversion across total CPU time (`cpu_user + cpu_sys`) so parallel work in `installPhase` or `*CheckPhase` is captured automatically, with a 5% serial floor and exact wall-time consistency ($`s_{\mathrm{est}} + w_{\mathrm{est}} / c = t_{\mathrm{wall}}`$):
 
 ```math
-\hat{d}_i = \alpha_i\,t_i + (1 - \alpha_i)\,\hat{d}_{i-1}, \qquad
+\begin{aligned}
+u &= \mathrm{clamp}\!\big(\text{cpu}_{\text{user}} + \text{cpu}_{\text{sys}},\; 0,\; c \cdot t_{\text{wall}}\big), \\[4pt]
+w_{\text{raw}} &= \frac{c}{c - 1}\,\max(0,\; u - t_{\text{wall}}), \\[4pt]
+s_{\text{est}} &= \max\!\left(0.05\,t_{\text{wall}},\; t_{\text{wall}} - \frac{w_{\text{raw}}}{c}\right), \qquad
+w_{\text{est}} = \max\!\big(0,\; (t_{\text{wall}} - s_{\text{est}})\,c\big).
+\end{aligned}
+```
+
+- **Single-core or `log_only` / `wall_only` samples**: Computes `known_serial_frac` strictly from unconditionally serial Nixpkgs phases (`unpackPhase`, `patchPhase`, `updateAutotoolsGnuConfigScriptsPhase`, `configurePhase`, `fixupPhase`, `distPhase`, `stripPhase`, `pythonOutputDistPhase`—never assuming `installPhase` or `*CheckPhase` is serial), clamps the `BuildKind` fallback parallel fraction $`p_0`$ to $`[0, 1 - \text{known\_serial\_frac}]`$, and reconstructs $`t_{1c} = t_{\text{wall}} / ((1 - p_{\text{est}}) + p_{\text{est}} / c)`$, $`s_{\text{est}} = (1 - p_{\text{est}})\,t_{1c}`$, $`w_{\text{est}} = p_{\text{est}}\,t_{1c}`$.
+
+- **Wrapper-collision filter & contention-damped EWMA**: Before aggregating timing and parallelism, sub-second (`< 1.0s`) or `< 2.0s` unphased rows are excluded whenever the rolling window contains a phased or `>= 2.0s` real build. Across remaining succeeded samples, `(serial_sec, parallel_work_sec)` updates via contention-damped EWMA:
+
+```math
+(\hat{s}_i,\; \hat{w}_i) = \alpha_i\,(s_{\text{est},i},\; w_{\text{est},i}) + (1 - \alpha_i)\,(\hat{s}_{i-1},\; \hat{w}_{i-1}), \qquad
 \alpha_i = \begin{cases}
   0.175 & \text{if } \text{concurrent\_jobs\_max}_i > 2 \;\lor\; \text{band}_i \ne \text{Green}, \\
   0.35  & \text{otherwise.}
 \end{cases}
 ```
 
-- **Build parallelism & core efficiency**: Recognized build phases are `buildPhase`, `build`, `compilePhase`, and any `*BuildPhase`/`*CompilePhase` not starting with `pre` or `post`. For each full sample with $`t_i \ge 5\text{s}`$:
+### Peak Active Cores, Saturation Detection, `max_useful_cores` & Re-Probing
+
+During each build, `RunningBuildTracker` maintains a 2.0-second sliding window of `(elapsed_sec, total_cpu_sec)` from the 200ms cgroup polls (requiring a window span $\ge 1.0\text{s}$ before updating and clamping to $T$) to measure `peak_active_cores`. Measuring the peak 2-second CPU rate captures short bursty compile phases even when surrounded by long serial configure/link phases (for legacy samples where `peak_active_cores` is absent, the aggregator falls back to $`\max(\text{cpu}_{\text{build}} / t_{\text{build}},\, \text{cpu}_{\text{total}} / t_{\text{wall}})`$).
+
+- **Per-sample saturation**: A full-telemetry sample with assigned core count $c$ is considered saturated iff:
 
 ```math
-\text{par}_i = \max\!\left(\frac{\text{cpu}_{\text{build},i}}{t_{\text{build},i}},\; \frac{\text{cpu}_{\text{user},i} + \text{cpu}_{\text{sys},i}}{t_i}\right), \qquad
-\text{eff}_i = \frac{\text{cpu}_{\text{user},i} + \text{cpu}_{\text{sys},i}}{t_i \cdot c_i}
+\text{saturated}(i) \iff \begin{cases}
+  \text{peak\_active\_cores}_i \ge 0.85\,c & \text{if } \text{peak\_active\_cores}_i \text{ is recorded}, \\
+  \max\!\left(\dfrac{\text{cpu}_{\text{build},i}}{t_{\text{build},i}},\; \dfrac{\text{cpu}_{\text{total},i}}{t_{\text{wall},i}}\right) \ge 0.70\,c & \text{otherwise.}
+\end{cases}
 ```
 
-Taking the maximum over build-phase parallelism and overall CPU/wall parallelism prevents packages whose heavy parallel work runs in another phase (such as `installPhase`) from being under-measured and wrongly core-capped. `build_parallelism_p50` is the contention-weighted median (`1.0` uncontended, `0.5` contended), preferring samples with $`c_i \ge 4`$.
+- **Profile `peak_active_cores` & strict measured-peak `max_useful_cores`**: `peak_active_cores` is the 75th percentile across succeeded full samples (preferring $`c \ge 4`$ and excluding samples that saturated a strictly smaller core count than `max_tested_cores`). Because whole-build/phase average CPU parallelism is a valid lower bound on true peak concurrency (safe for proving scaling, saturation, oversubscription, or `Serial` behavior) but never an upper bound on bimodal builds (parallel compilation followed by long single-threaded LTO/link/check stages), `max_useful_cores` is inferred **strictly from samples with a measured 2-second rolling `peak_active_cores`**. Across uncontended full samples with $`c \ge 4`$, $`t_{\text{wall}} \ge 5\text{s}`$, and measured `peak_active_cores`, if the package is an oversubscriber or any uncontended sample saturated at $`c \ge c_{\max,\text{nonsat}}`$, `max_useful_cores` stays `None` (uncapped); otherwise:
 
-- **Oversubscriber detection**: A package is flagged `is_oversubscriber = true` if any full sample has `peak_pids > max(24, 4c)` **and** either `par_i > 1.35 c` or (`peak_pids >= 0.85 T` while `c <= T/2`). Oversubscribers use inelastic peak memory and reserve their empirical core footprint during admission.
+```math
+c_{\max} = \mathrm{clamp}\!\Big(\big\lceil 1.25 \cdot Q_{0.75}(\text{peak\_active\_cores}_{\text{nonsat}}) \big\rceil,\; 1,\; c_{\max,\text{nonsat}}\Big).
+```
+
+- **Automatic re-probing (`should_reprobe_parallelism`)**: So packages whose upstream build systems become more parallel over time are never trapped under a stale empirical ceiling (manual rules are never re-probed), `pacer` allows a one-off higher-core re-probe when:
+  1. The newest 3 succeeded full-telemetry samples ($\ge 5\text{s}$) all ran at $`c \ge c_{\max}`$ and saturated $`c_{\max}`$, **or**
+  2. An empirically `Serial` package completes 8 consecutive clean `< 4c` builds since its last multi-core check (granting a one-off `4c` re-probe), **or**
+  3. An empirically `Serial` package experiences a $\ge 2\times$ wall-time jump over its prior median on a `< 4c` build.
+
+- **Oversubscriber detection**: A package is flagged `is_oversubscriber = true` if any full sample has `peak_pids > max(24, 4c)` **and** either `peak_active_cores > 1.35 c` or (`peak_pids >= 0.85 T` while `c <= T/2`). Oversubscribers use inelastic peak memory, keep `max_useful_cores = None`, and reserve their observed core footprint during admission.
 
 ### Confidence Curve & Asymmetric Mode Hysteresis
 
@@ -411,7 +575,7 @@ Taking the maximum over build-phase parallelism and overall CPU/wall parallelism
 At $`n_{\text{mem}} = 3`$, $\text{confidence} = 0.70$, aligning with the optimization gate:
 
 - **Safety escalations (`Exclusive`, `Flaky`)** apply immediately at $n \ge 1$ (`Exclusive` upon observed PGO; `Flaky` when $`\text{flaky\_rate} \ge 0.25`$ with $\ge 1$ confirmed flaky retry pass).
-- **Optimization (`Serial`)** requires $`n_{\text{mem}} \ge 3`$, $\text{confidence} \ge 0.70$, $\hat{d} \ge 15\text{s}$, $`C_{\max} \ge 4`$, $`P_{50} < 1.35`$, and `!is_oversubscriber` (exiting back to `Parallel` only when $`P_{50} > 1.85`$ or `is_oversubscriber`).
+- **Optimization (`Serial`)** requires $`n_{\text{mem}} \ge 3`$, $\text{confidence} \ge 0.70$, $`T(1) \ge 15\text{s}`$, $`C_{\max} \ge 4`$, `peak_active_cores` $< 1.35$, and `!is_oversubscriber` (exiting back to `Parallel` only when `peak_active_cores` $> 1.85$ or `is_oversubscriber`).
 - **Downgrades & mode cooldown**: Relaxing `Flaky -> Parallel` requires $`\text{flaky\_rate} < 0.10`$ and $`\text{clean\_streak} \ge 5`$; non-safety mode changes enforce `MODE_CHANGE_COOLDOWN = 3` builds between transitions.
 
 ### Package Key Normalization (`pkg_key`)
@@ -421,5 +585,5 @@ At $`n_{\text{mem}} = 3`$, $\text{confidence} = 0.70$, aligning with the optimiz
 - **FOD prefix**: Fixed-output derivations receive `fod:<normalized>`.
 - **Interpreter namespaces**: Versioned prefixes (`python3.14-*`, `perl5.40-*`, `lua5.4-*`, `ruby3.3-*`, `php8.3-*`) collapse to `python3-*`, `perl5-*`, `lua5-*`, `ruby-*`, `php-*`.
 - **Linux kernels**: Collapses kernel versions across vanilla and flavored NixOS kernels (`cachyos`, `zen`, `xanmod`, `lqx`, `hardened`, `rt`, `lts`, `libre`) while preserving flavor tags and sub-derivations (`linux-cachyos-lto`, `linux-zen-modules-shrunk`), and never mangles `linux-headers`, `linux-firmware`, `linux-pam`, or `linux-api-headers`.
-- **Toolchains & semantic variants**: Normalizes versioned compiler slots (`llvm`, `clang`, `lld`, `gcc`, `rustc`, `ghc`, `openjdk`, `dotnet-sdk`) and preserves `-unwrapped`, `-lto`, `-static`, `-debug`, `-minimal`, `-bin`, `-docs`.
+- **Toolchains & semantic/structural variants**: Normalizes versioned compiler slots (`llvm`, `clang`, `lld`, `gcc`, `rustc`, `ghc`, `openjdk`, `dotnet-sdk`), preserves semantic tags (`-unwrapped`, `-lto`, `-static`, `-debug`, `-minimal`, `-bin`, `-docs`), and preserves post-version structural Nixpkgs sub-derivation suffixes (`-extracted`, `-fhs`, `-fhsenv`, `-rootfs`, `-bwrap`, `-init`, `-desktop`, `-wrapper`, `-wrapped`, including chains such as `-fhsenv-rootfs`) even when `pname` matches the parent package so fast wrappers never pollute real build profiles.
 - **GPU accelerator suffix**: Appends `+cuda` or `+rocm` when GPU compute toolchains are detected, separating heavy GPU builds from CPU-only builds of the same package.

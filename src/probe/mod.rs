@@ -44,7 +44,19 @@ pub struct ProbeDiagnostics {
     pub journalctl_kernel_readable: bool,
     pub swap_info: SwapInfo,
     pub host_threads: u16,
+    #[serde(default)]
+    pub online_threads: u16,
     pub mem_total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_cpu_weight: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_slice_cpu_weight: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_nice: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_cpu_sched_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_io_weight: Option<u64>,
     pub warnings: Vec<String>,
 }
 
@@ -59,6 +71,10 @@ pub struct SystemdDaemonUnitInfo {
     pub memory_accounting: bool,
     pub io_accounting: bool,
     pub tasks_accounting: bool,
+    pub cpu_weight: Option<u64>,
+    pub nice: Option<i32>,
+    pub cpu_sched_policy: Option<String>,
+    pub io_weight: Option<u64>,
 }
 
 impl SystemdDaemonUnitInfo {
@@ -226,6 +242,78 @@ impl CpuBusyWindow {
         }
         latest_ticks.busy_ratio_since(&anchor_ticks)
     }
+}
+
+/// Rolling 5-second cgroup `cpu.stat` (`usage_usec`) busy-core estimator, matching
+/// `CpuBusyWindow`. Returns `None` until at least 2 monotonically non-decreasing samples
+/// spanning `>= 2s` have been observed; counter resets clear the window cleanly.
+#[derive(Clone, Debug, Default)]
+pub struct CgroupCpuBusyWindow {
+    samples: VecDeque<(f64, u64)>,
+}
+
+impl CgroupCpuBusyWindow {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_and_compute(&mut self, now_sec: f64, usage_usec: u64) -> Option<f64> {
+        if !now_sec.is_finite() {
+            return None;
+        }
+        if let Some(&(last_t, last_usage)) = self.samples.back() {
+            if now_sec < last_t || usage_usec < last_usage {
+                self.samples.clear();
+                self.samples.push_back((now_sec, usage_usec));
+            } else if now_sec - last_t < CPU_BUSY_MIN_PUSH_GAP_SEC && self.samples.len() >= 2 {
+                if let Some(back) = self.samples.back_mut() {
+                    *back = (now_sec, usage_usec);
+                }
+            } else {
+                self.samples.push_back((now_sec, usage_usec));
+            }
+        } else {
+            self.samples.push_back((now_sec, usage_usec));
+        }
+
+        while self.samples.len() >= 2 {
+            let oldest_age = now_sec - self.samples[0].0;
+            let next_age = now_sec - self.samples[1].0;
+            if next_age >= CPU_BUSY_WINDOW_SEC
+                || (oldest_age > 2.0 * CPU_BUSY_WINDOW_SEC && next_age >= CPU_BUSY_MIN_SPAN_SEC)
+            {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if self.samples.len() < 2 {
+            return None;
+        }
+        let &(anchor_t, anchor_usage) = self.samples.front()?;
+        let &(latest_t, latest_usage) = self.samples.back()?;
+        let dt = latest_t - anchor_t;
+        if dt < CPU_BUSY_MIN_SPAN_SEC {
+            return None;
+        }
+        let delta_usec = latest_usage.saturating_sub(anchor_usage);
+        Some(delta_usec as f64 / (1_000_000.0 * dt))
+    }
+}
+
+/// Computes non-build host CPU busy cores:
+/// `max(0.0, host_cpu_busy_ratio * online_threads - build_busy_cores)`.
+pub fn compute_non_build_busy_cores(
+    host_cpu_busy_ratio: f64,
+    online_threads: u16,
+    build_busy_cores: f64,
+) -> Option<f64> {
+    if !host_cpu_busy_ratio.is_finite() || !build_busy_cores.is_finite() {
+        return None;
+    }
+    let host_busy_cores = host_cpu_busy_ratio.clamp(0.0, 1.0) * f64::from(online_threads.max(1));
+    Some((host_busy_cores - build_busy_cores.max(0.0)).max(0.0))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -502,6 +590,71 @@ pub fn parse_proc_stat_host_cpu(raw: &str) -> Option<HostCpuTicks> {
     None
 }
 
+/// Counts per-CPU lines (`cpu0`, `cpu1`, ...) in `/proc/stat` to determine online CPU count.
+pub fn parse_proc_stat_online_cpus(raw: &str) -> Option<u16> {
+    let count = raw
+        .lines()
+        .filter(|line| {
+            line.split_whitespace()
+                .next()
+                .and_then(|tok| tok.strip_prefix("cpu"))
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .count();
+    if count == 0 {
+        None
+    } else {
+        Some(count.min(usize::from(u16::MAX)) as u16)
+    }
+}
+
+/// Parses a cgroup v2 `cpu.weight` (or systemd `CPUWeight`/`IOWeight`) integer in `1..=10000`,
+/// rejecting unset sentinels like `"[not set]"` or `u64::MAX`.
+pub fn parse_cgroup_cpu_weight(raw: &str) -> Option<u64> {
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|w| (1..=10_000).contains(w))
+}
+
+/// Parses cgroup v2 `io.weight` (e.g. `"default 20"`) or a bare integer weight in `1..=10000`.
+pub fn parse_cgroup_io_weight(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if first == "default"
+            && let Some(val) = parts.next()
+            && let Some(w) = parse_cgroup_cpu_weight(val)
+        {
+            return Some(w);
+        }
+        if let Some(w) = parse_cgroup_cpu_weight(first) {
+            return Some(w);
+        }
+    }
+    None
+}
+
+/// Normalizes systemd `CPUSchedulingPolicy` numeric Linux `SCHED_*` constants or string names
+/// into canonical lowercase policy names (`"other"`, `"batch"`, `"idle"`, `"fifo"`, `"rr"`).
+pub fn parse_systemd_cpu_sched_policy(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("[not set]") {
+        return None;
+    }
+    let normalized = match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "other" | "sched_other" => "other",
+        "1" | "fifo" | "sched_fifo" => "fifo",
+        "2" | "rr" | "sched_rr" => "rr",
+        "3" | "batch" | "sched_batch" => "batch",
+        "5" | "idle" | "sched_idle" => "idle",
+        other => return Some(other.to_owned()),
+    };
+    Some(normalized.to_owned())
+}
+
 /// Parses `systemctl show` `Key=Value` output for `nix-daemon.service`.
 pub fn parse_systemctl_show(raw: &str) -> SystemdDaemonUnitInfo {
     let mut info = SystemdDaemonUnitInfo::default();
@@ -520,6 +673,14 @@ pub fn parse_systemctl_show(raw: &str) -> SystemdDaemonUnitInfo {
             "MemoryAccounting" => info.memory_accounting = parse_systemd_bool(val),
             "IOAccounting" => info.io_accounting = parse_systemd_bool(val),
             "TasksAccounting" => info.tasks_accounting = parse_systemd_bool(val),
+            "CPUWeight" => info.cpu_weight = parse_cgroup_cpu_weight(val),
+            "Nice" => {
+                info.nice = val.parse::<i32>().ok().filter(|n| (-20..=19).contains(n));
+            }
+            "CPUSchedulingPolicy" => {
+                info.cpu_sched_policy = parse_systemd_cpu_sched_policy(val);
+            }
+            "IOWeight" => info.io_weight = parse_cgroup_cpu_weight(val),
             _ => {}
         }
     }
@@ -752,6 +913,17 @@ pub fn parse_cgroup_cpu_stat(raw: &str) -> CgroupCpuStat {
     stat
 }
 
+/// Extracts `usage_usec` from cgroup v2 `cpu.stat`, returning `None` when absent or malformed.
+pub fn parse_cgroup_cpu_usage_usec(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some("usage_usec"), Some(val_str)) = (parts.next(), parts.next()) {
+            return val_str.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
 pub fn parse_cgroup_io_stat(raw: &str) -> CgroupIoStat {
     let mut stat = CgroupIoStat::default();
     for line in raw.lines() {
@@ -855,6 +1027,88 @@ pub fn systemd_slice_cgroup_rel_path(slice_name: &str) -> Option<PathBuf> {
         rel.push(format!("{prefix}.slice"));
     }
     Some(rel)
+}
+
+/// Resolves the top-level cgroup v2 slice directly under `cgroup_root` that competes against
+/// sibling top-level slices like `user.slice` and `system.slice` for `cpu.weight` / `io.weight`.
+///
+/// Systemd expands `Slice = "nix-build.slice"` into `<cgroup_root>/nix.slice/nix-build.slice`.
+/// Because cgroup v2 weights only arbitrate between immediate siblings under the same parent,
+/// the effective weight competing against `user.slice` lives on `<cgroup_root>/nix.slice`
+/// (or `<cgroup_root>/<flat>.slice` when the slice has no parent slice).
+pub fn top_level_dedicated_slice(cgroup_root: &Path, slice_root: &Path) -> Option<PathBuf> {
+    let rel = slice_root.strip_prefix(cgroup_root).ok()?;
+    let std::path::Component::Normal(first) = rel.components().next()? else {
+        return None;
+    };
+    let top = cgroup_root.join(first);
+    is_dedicated_nix_slice(&top).then_some(top)
+}
+
+/// Resolves a dedicated Nix build slice directory under `cgroup_root` without falling back to
+/// leftover on-disk `nix-build.slice` directories when `daemon_root` or `systemctl show`'s
+/// `Slice=` already places `nix-daemon.service` elsewhere (such as `system.slice`).
+pub fn resolve_nix_build_slice_in_root(
+    cgroup_root: &Path,
+    daemon_root: Option<&Path>,
+    unit: Option<&SystemdDaemonUnitInfo>,
+) -> Option<PathBuf> {
+    if let Some(parent) = daemon_root
+        .and_then(Path::parent)
+        .filter(|p| is_dedicated_nix_slice(p))
+    {
+        return Some(parent.to_path_buf());
+    }
+    if let Some(slice_name) = unit
+        .and_then(|u| u.slice.as_deref())
+        .filter(|s| is_dedicated_nix_slice_name(s))
+    {
+        if let Some(rel) = systemd_slice_cgroup_rel_path(slice_name) {
+            let nested = cgroup_root.join(rel);
+            if nested.is_dir() {
+                return Some(nested);
+            }
+        }
+        let flat = cgroup_root.join(slice_name);
+        if flat.is_dir() {
+            return Some(flat);
+        }
+    }
+    if daemon_root.is_none() && unit.and_then(|u| u.slice.as_deref()).is_none() {
+        for rel in ["nix.slice/nix-build.slice", "nix-build.slice"] {
+            let path = cgroup_root.join(rel);
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Reads effective `(cpu_weight, io_weight)` for the Nix daemon under `cgroup_root`.
+/// When a dedicated `slice_root` is active, reads from its top-level slice under `cgroup_root`
+/// first (e.g. `nix.slice` for `nix.slice/nix-build.slice`), because cgroup v2 weights only
+/// arbitrate between immediate siblings of `user.slice`.
+pub fn read_effective_daemon_weights(
+    cgroup_root: &Path,
+    slice_root: Option<&Path>,
+    daemon_root: Option<&Path>,
+    unit: Option<&SystemdDaemonUnitInfo>,
+) -> (Option<u64>, Option<u64>) {
+    let top_slice = slice_root.and_then(|s| top_level_dedicated_slice(cgroup_root, s));
+    let cpu_weight = top_slice
+        .as_deref()
+        .and_then(read_cgroup_cpu_weight)
+        .or_else(|| slice_root.and_then(read_cgroup_cpu_weight))
+        .or_else(|| daemon_root.and_then(read_cgroup_cpu_weight))
+        .or_else(|| unit.and_then(|u| u.cpu_weight));
+    let io_weight = top_slice
+        .as_deref()
+        .and_then(read_cgroup_io_weight)
+        .or_else(|| slice_root.and_then(read_cgroup_io_weight))
+        .or_else(|| daemon_root.and_then(read_cgroup_io_weight))
+        .or_else(|| unit.and_then(|u| u.io_weight));
+    (cpu_weight, io_weight)
 }
 
 /// Walks `daemon_root` ancestors up to `cgroup_root` looking for `cpuset.cpus.effective` before
@@ -1053,6 +1307,30 @@ pub fn journal_line_matches_drv_oom(line: &str, drv_hash: &str) -> bool {
 pub fn read_cgroup_io_psi(dir: &Path) -> Option<PsiMetric> {
     let raw = fs::read_to_string(dir.join("io.pressure")).ok()?;
     parse_psi(&raw).ok()
+}
+
+/// Reads and parses `cpu.pressure` from a cgroup v2 directory if present and readable.
+pub fn read_cgroup_cpu_psi(dir: &Path) -> Option<PsiMetric> {
+    let raw = fs::read_to_string(dir.join("cpu.pressure")).ok()?;
+    parse_psi(&raw).ok()
+}
+
+/// Reads `usage_usec` from `<dir>/cpu.stat` if present and readable.
+pub fn read_cgroup_cpu_usage_usec(dir: &Path) -> Option<u64> {
+    let raw = fs::read_to_string(dir.join("cpu.stat")).ok()?;
+    parse_cgroup_cpu_usage_usec(&raw)
+}
+
+/// Reads `cpu.weight` from a cgroup v2 directory if present and valid (`1..=10000`).
+pub fn read_cgroup_cpu_weight(dir: &Path) -> Option<u64> {
+    let raw = fs::read_to_string(dir.join("cpu.weight")).ok()?;
+    parse_cgroup_cpu_weight(&raw)
+}
+
+/// Reads `io.weight` from a cgroup v2 directory if present and valid (`1..=10000`).
+pub fn read_cgroup_io_weight(dir: &Path) -> Option<u64> {
+    let raw = fs::read_to_string(dir.join("io.weight")).ok()?;
+    parse_cgroup_io_weight(&raw)
 }
 
 /// Reads build-scoped cgroup `io.pressure`, preferring the dedicated Nix build slice
@@ -1985,6 +2263,189 @@ Threads:\t4
 
         // Neither directory present -> None.
         assert_eq!(read_build_cgroup_io_psi(None, None), None);
+    }
+
+    #[test]
+    fn parses_daemon_priority_properties_cgroup_weights_online_cpus_and_build_cpu_window() {
+        let stat_raw = "\
+cpu  1000 100 500 8000 400 0 0 0 50 0
+cpu0 500 50 250 4000 200 0 0 0 25 0
+cpu1 250 25 125 2000 100 0 0 0 12 0
+cpu2 250 25 125 2000 100 0 0 0 13 0
+intr 12345
+";
+        assert_eq!(parse_proc_stat_online_cpus(stat_raw), Some(3));
+        assert_eq!(parse_proc_stat_online_cpus("cpu  1 2 3 4\n"), None);
+
+        let unit = parse_systemctl_show(
+            "\
+ActiveState=active
+SubState=running
+Slice=nix-build.slice
+Delegate=yes
+CPUWeight=20
+Nice=10
+CPUSchedulingPolicy=3
+IOWeight=25
+",
+        );
+        assert_eq!(unit.cpu_weight, Some(20));
+        assert_eq!(unit.nice, Some(10));
+        assert_eq!(unit.cpu_sched_policy.as_deref(), Some("batch"));
+        assert_eq!(unit.io_weight, Some(25));
+
+        let unset_unit = parse_systemctl_show(
+            "\
+CPUWeight=18446744073709551615
+Nice=0
+CPUSchedulingPolicy=5
+IOWeight=[not set]
+",
+        );
+        assert_eq!(unset_unit.cpu_weight, None);
+        assert_eq!(unset_unit.nice, Some(0));
+        assert_eq!(unset_unit.cpu_sched_policy.as_deref(), Some("idle"));
+        assert_eq!(unset_unit.io_weight, None);
+        assert_eq!(
+            parse_systemd_cpu_sched_policy("0").as_deref(),
+            Some("other")
+        );
+        assert_eq!(
+            parse_systemd_cpu_sched_policy("SCHED_BATCH").as_deref(),
+            Some("batch")
+        );
+        assert_eq!(parse_systemd_cpu_sched_policy("[not set]"), None);
+        assert_eq!(parse_cgroup_io_weight("default 20\n"), Some(20));
+        assert_eq!(parse_cgroup_io_weight("100\n"), Some(100));
+        assert_eq!(parse_cgroup_cpu_weight("0\n"), None);
+        assert_eq!(parse_cgroup_cpu_weight("10001\n"), None);
+
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("cpu.weight"), "20\n").unwrap();
+        fs::write(dir.path().join("io.weight"), "default 30\n").unwrap();
+        fs::write(
+            dir.path().join("cpu.pressure"),
+            "some avg10=2.50 avg60=1.20 avg300=0.40 total=1000\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("cpu.stat"),
+            "usage_usec 5000000\nuser_usec 4000000\nsystem_usec 1000000\n",
+        )
+        .unwrap();
+        assert_eq!(read_cgroup_cpu_weight(dir.path()), Some(20));
+        assert_eq!(read_cgroup_io_weight(dir.path()), Some(30));
+        assert!((read_cgroup_cpu_psi(dir.path()).unwrap().some_avg10 - 2.50).abs() < 1e-9);
+        assert_eq!(read_cgroup_cpu_usage_usec(dir.path()), Some(5_000_000));
+
+        // Rolling 5s cgroup CPU busy-core window and non-build core subtraction.
+        let mut cg_win = CgroupCpuBusyWindow::new();
+        assert_eq!(cg_win.push_and_compute(0.0, 10_000_000), None);
+        assert_eq!(cg_win.push_and_compute(1.0, 20_000_000), None);
+        // +24_000_000 usec over 2.0s => 12.0 build busy cores.
+        let b2 = cg_win.push_and_compute(2.0, 34_000_000).unwrap();
+        assert!((b2 - 12.0).abs() < 1e-9);
+        // Host 50% busy on 32 online threads = 16.0 host cores -> 4.0 non-build cores.
+        let non_build = compute_non_build_busy_cores(0.5, 32, b2).unwrap();
+        assert!((non_build - 4.0).abs() < 1e-9);
+        // Non-build clamps cleanly at 0.0 when jitter makes build_cores slightly exceed host_busy.
+        assert_eq!(compute_non_build_busy_cores(0.25, 32, 9.0), Some(0.0));
+        // Daemon restart counter regression clears window cleanly without underflow.
+        assert_eq!(cg_win.push_and_compute(3.0, 1_000_000), None);
+        let after_reset = cg_win.push_and_compute(5.5, 6_000_000).unwrap();
+        assert!((after_reset - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn top_level_dedicated_slice_and_stale_slice_fallback_behave_accurately() {
+        let dir = TempDir::new().unwrap();
+        let cg_root = dir.path();
+
+        // Nested systemd slice (`nix.slice/nix-build.slice`) maps to top-level `nix.slice`.
+        let nested = cg_root.join("nix.slice/nix-build.slice");
+        assert_eq!(
+            top_level_dedicated_slice(cg_root, &nested),
+            Some(cg_root.join("nix.slice"))
+        );
+
+        // Flat dedicated slice (`nixbuild.slice`) maps to itself.
+        let flat = cg_root.join("nixbuild.slice");
+        assert_eq!(
+            top_level_dedicated_slice(cg_root, &flat),
+            Some(flat.clone())
+        );
+
+        // Non-dedicated slices (`system.slice`, `user.slice`) and outside paths return `None`.
+        assert_eq!(
+            top_level_dedicated_slice(cg_root, &cg_root.join("system.slice/nix-daemon.service")),
+            None
+        );
+        assert_eq!(
+            top_level_dedicated_slice(cg_root, &cg_root.join("user.slice/user-1000.slice")),
+            None
+        );
+        assert_eq!(top_level_dedicated_slice(cg_root, cg_root), None);
+        assert_eq!(
+            top_level_dedicated_slice(cg_root, Path::new("/elsewhere/nix.slice")),
+            None
+        );
+
+        // Stale leftover `nix.slice/nix-build.slice` directory on disk MUST NOT mark a host
+        // whose `nix-daemon.service` runs under `system.slice` as using a dedicated slice.
+        let sys_daemon = cg_root.join("system.slice/nix-daemon.service");
+        fs::create_dir_all(&sys_daemon).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+
+        let sys_unit = parse_systemctl_show("Slice=system.slice\n");
+        assert_eq!(
+            resolve_nix_build_slice_in_root(cg_root, Some(&sys_daemon), Some(&sys_unit)),
+            None
+        );
+        assert_eq!(
+            resolve_nix_build_slice_in_root(cg_root, Some(&sys_daemon), None),
+            None
+        );
+        assert_eq!(
+            resolve_nix_build_slice_in_root(cg_root, None, Some(&sys_unit)),
+            None
+        );
+
+        // Only when BOTH `daemon_root` and `unit.slice` are unavailable does the standard
+        // directory fallback apply.
+        assert_eq!(
+            resolve_nix_build_slice_in_root(cg_root, None, None),
+            Some(nested.clone())
+        );
+
+        // Dedicated `nix-daemon.service` inside `nix.slice/nix-build.slice` resolves cleanly.
+        let nix_daemon = nested.join("nix-daemon.service");
+        fs::create_dir_all(&nix_daemon).unwrap();
+        assert_eq!(
+            resolve_nix_build_slice_in_root(cg_root, Some(&nix_daemon), None),
+            Some(nested.clone())
+        );
+
+        // Effective daemon weights read top-level `nix.slice` first (sibling of `user.slice`).
+        let top_nix = cg_root.join("nix.slice");
+        fs::write(top_nix.join("cpu.weight"), "20\n").unwrap();
+        fs::write(top_nix.join("io.weight"), "default 20\n").unwrap();
+        fs::write(nested.join("cpu.weight"), "100\n").unwrap();
+        fs::write(nested.join("io.weight"), "default 100\n").unwrap();
+        assert_eq!(
+            read_effective_daemon_weights(cg_root, Some(&nested), Some(&nix_daemon), None),
+            (Some(20), Some(20))
+        );
+
+        // Conversely, setting CPUWeight=20 only on `nix-build.slice` while `nix.slice` stays 100
+        // reports 100 so `pacer doctor` does not falsely pass!
+        fs::write(top_nix.join("cpu.weight"), "100\n").unwrap();
+        fs::write(top_nix.join("io.weight"), "default 100\n").unwrap();
+        fs::write(nested.join("cpu.weight"), "20\n").unwrap();
+        fs::write(nested.join("io.weight"), "default 20\n").unwrap();
+        assert_eq!(
+            read_effective_daemon_weights(cg_root, Some(&nested), Some(&nix_daemon), None),
+            (Some(100), Some(100))
+        );
     }
 
     #[tokio::test]

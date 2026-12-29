@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
+use crate::control::sizer::nominal_cores_for_node;
 use crate::dag::state::{
     RetryWaitParams, TransitionError, initial_state, transition_dep_realized,
     transition_fail_permanent, transition_preempt, transition_prune, transition_realize,
@@ -7,9 +8,9 @@ use crate::dag::state::{
     transition_start,
 };
 use crate::types::{
-    Accelerator, ActiveBuild, BuildMetrics, ColdPrior, DrvMeta, DrvPath, DrvStateRecord,
-    DrvStateStatus, FailureClass, FailureReport, ModeSource, NodeState, OomAttributionSource,
-    PkgKey, ScheduleMode,
+    Accelerator, ActiveBuild, BuildKind, BuildMetrics, BuildTiming, DrvMeta, DrvPath,
+    DrvStateRecord, DrvStateStatus, FailureClass, FailureReport, ModeSource, NodeState,
+    OomAttributionSource, PkgKey, ScheduleMode,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -39,11 +40,14 @@ pub struct DagNodeSpec {
     pub mode_source: ModeSource,
     pub accelerator: Accelerator,
     pub quiet_host: bool,
-    pub cold_prior: ColdPrior,
-    pub min_cores: u16,
-    pub max_cores: u16,
+    pub build_kind: BuildKind,
+    pub is_lightweight: bool,
+    pub manual_min_cores: Option<u16>,
+    pub manual_max_cores: Option<u16>,
+    pub timing: BuildTiming,
     pub max_retries: u8,
     pub is_mem_heavy: bool,
+    pub matched_rule: Option<String>,
     pub est_wall_sec: Option<f64>,
     pub explicit_outputs: Vec<String>,
 }
@@ -70,14 +74,19 @@ pub struct DagNode {
     pub mode_source: ModeSource,
     pub accelerator: Accelerator,
     pub quiet_host: bool,
-    pub cold_prior: ColdPrior,
-    pub min_cores: u16,
-    pub max_cores: u16,
+    pub build_kind: BuildKind,
+    pub is_lightweight: bool,
+    pub manual_min_cores: Option<u16>,
+    pub manual_max_cores: Option<u16>,
+    pub timing: BuildTiming,
     pub max_retries: u8,
     pub is_mem_heavy: bool,
+    pub matched_rule: Option<String>,
     pub required_outputs: Vec<String>,
     pub est_wall_sec: f64,
     pub critical_path_sec: f64,
+    pub downstream_compute_count: usize,
+    pub downstream_compute_work_sec: f64,
     /// Number of non-preempted attempts consumed so far.
     pub attempts: u8,
     /// Persisted normalized failure tail hash from a previous run (for cross-run `Unknown` dedup).
@@ -105,8 +114,29 @@ impl DagNode {
         matches!(self.mode, ScheduleMode::Fetch)
     }
 
+    pub const fn is_fast_lane(&self) -> bool {
+        matches!(self.mode, ScheduleMode::Fetch) || self.is_lightweight
+    }
+
     pub const fn critical_path_sec(&self) -> f64 {
         self.critical_path_sec
+    }
+
+    pub fn downstream_critical_path_sec(&self) -> f64 {
+        (self.critical_path_sec - self.est_wall_sec).max(0.0)
+    }
+
+    /// Lower bound on wall time required after this node completes on a `pool_cores`-core host:
+    /// `max(downstream_critical_path_sec, downstream_compute_work_sec / pool_cores)`.
+    pub fn downstream_lower_bound_sec(&self, pool_cores: u16) -> f64 {
+        self.downstream_critical_path_sec()
+            .max(self.downstream_compute_work_sec / f64::from(pool_cores.max(1)))
+    }
+
+    /// Scheduling priority score (seconds) combining this node's own estimated wall time with
+    /// the lower bound on downstream critical-path / blocked-work time.
+    pub fn priority_sec(&self, pool_cores: u16) -> f64 {
+        self.est_wall_sec + self.downstream_lower_bound_sec(pool_cores)
     }
 
     pub fn force_solo(&self) -> bool {
@@ -152,6 +182,7 @@ impl DagStats {
 #[derive(Clone, Debug)]
 pub struct BuildDag {
     top_drv: Option<DrvPath>,
+    green_budget: u16,
     nodes: BTreeMap<DrvPath, DagNode>,
     deps: BTreeMap<DrvPath, Vec<DrvPath>>,
     dependents: BTreeMap<DrvPath, Vec<DrvPath>>,
@@ -159,13 +190,14 @@ pub struct BuildDag {
 }
 
 impl BuildDag {
-    /// Builds a validated, acyclic build DAG with exact required output unions and
-    /// bottom-up `O(V + E)` CP-LPT critical-path scores.
+    /// Builds a validated, acyclic build DAG with exact required output unions,
+    /// bottom-up critical-path scores, and exact transitive downstream compute work.
     pub fn new(
         to_build: &[DrvPath],
         metas: &BTreeMap<DrvPath, DrvMeta>,
         mut specs: BTreeMap<DrvPath, DagNodeSpec>,
         top_drv: Option<&DrvPath>,
+        green_budget: u16,
     ) -> Result<Self, DagError> {
         let build_set: BTreeSet<DrvPath> = to_build.iter().cloned().collect();
 
@@ -237,19 +269,17 @@ impl BuildDag {
                 out_set.iter().cloned().collect()
             };
 
-            let est_wall_sec = resolve_duration(spec.est_wall_sec, spec.cold_prior);
+            let timing = sanitize_timing(spec.timing, spec.build_kind);
+            let est_wall_sec = resolve_duration(spec.est_wall_sec, &timing, spec.build_kind);
             let unmet_deps = deps[drv].len();
             let accelerator = if spec.accelerator != Accelerator::None {
                 spec.accelerator
             } else {
                 meta.accelerator
             };
-            let (min_cores, max_cores) = if spec.mode.is_single_core() {
-                (1, 1)
-            } else {
-                let lo = spec.min_cores.max(1);
-                (lo, spec.max_cores.max(lo))
-            };
+            let manual_min_cores = spec.manual_min_cores.map(|c| c.max(1));
+            let manual_max_cores = spec.manual_max_cores.map(|c| c.max(1));
+            let is_lightweight = spec.is_lightweight && spec.mode == ScheduleMode::Parallel;
             let quiet_host = spec.mode.is_exclusive() && spec.quiet_host;
 
             nodes.insert(
@@ -264,14 +294,19 @@ impl BuildDag {
                     mode_source: spec.mode_source,
                     accelerator,
                     quiet_host,
-                    cold_prior: spec.cold_prior,
-                    min_cores,
-                    max_cores,
+                    build_kind: spec.build_kind,
+                    is_lightweight,
+                    manual_min_cores,
+                    manual_max_cores,
+                    timing,
                     max_retries: spec.max_retries,
                     is_mem_heavy: spec.is_mem_heavy,
+                    matched_rule: spec.matched_rule,
                     required_outputs,
                     est_wall_sec,
                     critical_path_sec: est_wall_sec,
+                    downstream_compute_count: 0,
+                    downstream_compute_work_sec: 0.0,
                     attempts: 0,
                     prior_tail_hash: None,
                     retry_constraint: None,
@@ -280,24 +315,162 @@ impl BuildDag {
             );
         }
 
-        // Bottom-up DP in reverse topological order:
-        // critical_path[u] = dur[u] + max_{v in dependents[u]} critical_path[v].
-        for drv in topo_order.iter().rev() {
-            let max_dep_cp = dependents[drv]
-                .iter()
-                .map(|dep| nodes[dep].critical_path_sec)
-                .fold(0.0_f64, f64::max);
-            let node = nodes.get_mut(drv).expect("drv exists in nodes");
-            node.critical_path_sec = node.est_wall_sec + max_dep_cp;
-        }
-
-        Ok(Self {
+        let mut dag = Self {
             top_drv: top_drv.cloned(),
+            green_budget: green_budget.max(1),
             nodes,
             deps,
             dependents,
             topo_order,
-        })
+        };
+        dag.compute_critical_paths();
+        Ok(dag)
+    }
+
+    pub const fn green_budget(&self) -> u16 {
+        self.green_budget
+    }
+
+    /// Recomputes `critical_path_sec`, `downstream_compute_count`, and
+    /// `downstream_compute_work_sec` in one reverse-topological bitset pass (`O(E * V / 64)`),
+    /// excluding `FailedPermanent` and `Pruned` nodes and counting diamond descendants once.
+    pub fn compute_critical_paths(&mut self) {
+        let n = self.topo_order.len();
+        if n == 0 {
+            return;
+        }
+
+        let words = n.div_ceil(64);
+        let mut idx_of: HashMap<&DrvPath, usize> = HashMap::with_capacity(n);
+        let mut is_live = vec![false; n];
+        let mut is_compute = vec![false; n];
+        let mut work_1c = vec![0.0_f64; n];
+        let mut est_wall = vec![0.0_f64; n];
+
+        for (i, drv) in self.topo_order.iter().enumerate() {
+            idx_of.insert(drv, i);
+            let node = &self.nodes[drv];
+            let live = !matches!(
+                node.state,
+                NodeState::FailedPermanent(_) | NodeState::Pruned { .. }
+            );
+            is_live[i] = live;
+            est_wall[i] = node.est_wall_sec;
+            let compute = live
+                && node.mode != ScheduleMode::Fetch
+                && !(node.is_lightweight && node.retry_constraint.is_none());
+            is_compute[i] = compute;
+            if compute {
+                let w = node.timing.wall_sec_at(1);
+                work_1c[i] = if w.is_finite() && w > 0.0 { w } else { 0.0 };
+            }
+        }
+
+        let mut cp = vec![0.0_f64; n];
+        let mut desc_bits: Vec<Vec<u64>> = vec![vec![0u64; words]; n];
+        let mut down_counts = vec![0usize; n];
+        let mut down_works = vec![0.0_f64; n];
+
+        for i in (0..n).rev() {
+            let drv = &self.topo_order[i];
+            let mut max_dep_cp = 0.0_f64;
+            if is_live[i]
+                && let Some(deps_out) = self.dependents.get(drv)
+            {
+                for dep in deps_out {
+                    let Some(&j) = idx_of.get(dep) else {
+                        continue;
+                    };
+                    if !is_live[j] {
+                        continue;
+                    }
+                    max_dep_cp = max_dep_cp.max(cp[j]);
+                    debug_assert!(i < j, "dependent edge violated topological order");
+                    if i < j {
+                        let (lo, hi) = desc_bits.split_at_mut(j);
+                        for (dst, &src) in lo[i].iter_mut().zip(hi[0].iter()) {
+                            *dst |= src;
+                        }
+                    }
+                    if is_compute[j] {
+                        desc_bits[i][j / 64] |= 1u64 << (j % 64);
+                    }
+                }
+            }
+
+            cp[i] = est_wall[i] + max_dep_cp;
+
+            let mut count = 0usize;
+            let mut work = 0.0_f64;
+            for (word_idx, &word) in desc_bits[i].iter().enumerate() {
+                let mut bits = word;
+                let base = word_idx * 64;
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    let target = base + tz;
+                    count += 1;
+                    work += work_1c[target];
+                    bits &= bits - 1;
+                }
+            }
+            down_counts[i] = count;
+            down_works[i] = work;
+        }
+
+        for i in 0..n {
+            let drv = &self.topo_order[i];
+            if let Some(node) = self.nodes.get_mut(drv) {
+                node.critical_path_sec = cp[i];
+                node.downstream_compute_count = down_counts[i];
+                node.downstream_compute_work_sec = down_works[i];
+            }
+        }
+    }
+
+    /// Refreshes `timing` and `est_wall_sec` on any unstarted (`Pending`, `Ready`, or
+    /// `RetryWait`) nodes matching `pkg_key` after a mid-run profile update, then recomputes
+    /// critical paths and downstream blocked work if at least one unstarted node matched.
+    pub fn refresh_pkg_timing(
+        &mut self,
+        pkg_key: &PkgKey,
+        timing: BuildTiming,
+        solo_budget: u16,
+        host_threads: u16,
+    ) -> usize {
+        let mut updated = 0usize;
+        for node in self.nodes.values_mut() {
+            if node.pkg_key != *pkg_key
+                || !matches!(
+                    node.state,
+                    NodeState::Pending { .. } | NodeState::Ready | NodeState::RetryWait { .. }
+                )
+            {
+                continue;
+            }
+            let sanitized = sanitize_timing(timing, node.build_kind);
+            let nominal_cores = nominal_cores_for_node(
+                node.mode,
+                node.is_lightweight,
+                node.manual_min_cores,
+                node.manual_max_cores,
+                &sanitized,
+                self.green_budget,
+                solo_budget,
+                host_threads,
+            );
+            let est_wall = sanitized.wall_sec_at(nominal_cores);
+            node.timing = sanitized;
+            node.est_wall_sec = resolve_duration(
+                (est_wall.is_finite() && est_wall > 0.0).then_some(est_wall),
+                &sanitized,
+                node.build_kind,
+            );
+            updated += 1;
+        }
+        if updated > 0 {
+            self.compute_critical_paths();
+        }
+        updated
     }
 
     pub fn top_drv(&self) -> Option<&DrvPath> {
@@ -338,27 +511,28 @@ impl BuildDag {
         &self.topo_order
     }
 
-    /// Returns all nodes ordered by highest `(critical_path_sec, est_wall_sec)` with `drv_path`
-    /// tie-breaker, suitable for `pacer plan`.
+    /// Returns all nodes ordered by highest `(priority_sec(green_budget), est_wall_sec)` with
+    /// `drv_path` tie-breaker, suitable for `pacer plan`.
     pub fn critical_path_order(&self) -> Vec<&DagNode> {
         let mut ordered: Vec<&DagNode> = self.nodes.values().collect();
-        ordered.sort_by(|a, b| compare_by_critical_path(a, b));
+        ordered.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
         ordered
     }
 
     /// Returns ready nodes sorted deterministically by highest
-    /// `(critical_path_sec, est_wall_sec, drv_path)`.
+    /// `(priority_sec(green_budget), est_wall_sec, drv_path)`.
     pub fn ready_candidates(&self) -> Vec<&DagNode> {
         let mut ready: Vec<&DagNode> = self
             .nodes
             .values()
             .filter(|n| matches!(n.state, NodeState::Ready))
             .collect();
-        ready.sort_by(|a, b| compare_by_critical_path(a, b));
+        ready.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
         ready
     }
 
-    /// Returns ready nodes with `ScheduleMode::Fetch` fast-laned first, then critical-path order.
+    /// Returns ready nodes with `ScheduleMode::Fetch` and `is_lightweight` fast-laned first,
+    /// then priority order.
     pub fn ready_candidates_fetch_first(&self) -> Vec<&DagNode> {
         let mut ready: Vec<&DagNode> = self
             .nodes
@@ -366,40 +540,84 @@ impl BuildDag {
             .filter(|n| matches!(n.state, NodeState::Ready))
             .collect();
         ready.sort_by(|a, b| {
-            let a_non_fetch = a.mode != ScheduleMode::Fetch;
-            let b_non_fetch = b.mode != ScheduleMode::Fetch;
-            a_non_fetch
-                .cmp(&b_non_fetch)
-                .then_with(|| compare_by_critical_path(a, b))
+            let lane_rank = |n: &DagNode| {
+                if n.mode == ScheduleMode::Fetch {
+                    0u8
+                } else if n.is_lightweight && n.retry_constraint.is_none() {
+                    1u8
+                } else {
+                    2u8
+                }
+            };
+            lane_rank(a)
+                .cmp(&lane_rank(b))
+                .then_with(|| compare_by_priority(a, b, self.green_budget))
         });
         ready
     }
 
-    /// Returns ready `ScheduleMode::Fetch` nodes sorted by critical path.
+    /// Returns ready `ScheduleMode::Fetch` nodes sorted by priority.
     pub fn ready_fetch_candidates(&self) -> Vec<&DagNode> {
         let mut ready: Vec<&DagNode> = self
             .nodes
             .values()
             .filter(|n| matches!(n.state, NodeState::Ready) && n.mode == ScheduleMode::Fetch)
             .collect();
-        ready.sort_by(|a, b| compare_by_critical_path(a, b));
+        ready.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
         ready
     }
 
-    /// Returns ready non-fetch compute nodes sorted by critical path.
+    /// Returns ready non-fetch lightweight fast-lane nodes sorted by priority.
+    pub fn ready_lightweight_candidates(&self) -> Vec<&DagNode> {
+        let mut ready: Vec<&DagNode> = self
+            .nodes
+            .values()
+            .filter(|n| {
+                matches!(n.state, NodeState::Ready)
+                    && n.mode != ScheduleMode::Fetch
+                    && n.is_lightweight
+                    && n.retry_constraint.is_none()
+            })
+            .collect();
+        ready.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
+        ready
+    }
+
+    /// Returns ready non-fetch, non-lightweight compute nodes sorted by
+    /// `(priority_sec(green_budget) DESC, est_wall_sec DESC, drv_path ASC)`.
     pub fn ready_compute_candidates(&self) -> Vec<&DagNode> {
         let mut ready: Vec<&DagNode> = self
             .nodes
             .values()
-            .filter(|n| matches!(n.state, NodeState::Ready) && n.mode != ScheduleMode::Fetch)
+            .filter(|n| {
+                matches!(n.state, NodeState::Ready)
+                    && n.mode != ScheduleMode::Fetch
+                    && !(n.is_lightweight && n.retry_constraint.is_none())
+            })
             .collect();
-        ready.sort_by(|a, b| compare_by_critical_path(a, b));
+        ready.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
         ready
     }
 
-    /// Returns ready co-schedulable compute candidates (`Parallel`/`Flaky`/`Serial`, not forced
-    /// solo) sorted by critical path for lookahead water-filling so ready `Serial` builds reserve
-    /// 1 core instead of starving behind a single `Parallel` peer.
+    /// Returns all unstarted (`Pending` or `Ready`) compute nodes (excluding `Fetch` and
+    /// `is_lightweight` fast-lane nodes) sorted by priority so batch core sizing can
+    /// account for remaining work without circular dependencies.
+    pub fn unstarted_compute_nodes(&self) -> Vec<&DagNode> {
+        let mut unstarted: Vec<&DagNode> = self
+            .nodes
+            .values()
+            .filter(|n| {
+                matches!(n.state, NodeState::Pending { .. } | NodeState::Ready)
+                    && n.mode != ScheduleMode::Fetch
+                    && !(n.is_lightweight && n.retry_constraint.is_none())
+            })
+            .collect();
+        unstarted.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
+        unstarted
+    }
+
+    /// Returns ready co-schedulable compute candidates (`Parallel`/`Flaky`/`Serial`, not
+    /// lightweight and not forced solo) sorted by priority.
     pub fn ready_parallel_queue(&self) -> Vec<&DagNode> {
         let mut ready: Vec<&DagNode> = self
             .nodes
@@ -410,21 +628,22 @@ impl BuildDag {
                         n.mode,
                         ScheduleMode::Parallel | ScheduleMode::Flaky | ScheduleMode::Serial
                     )
+                    && !n.is_lightweight
                     && !n.force_solo()
             })
             .collect();
-        ready.sort_by(|a, b| compare_by_critical_path(a, b));
+        ready.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
         ready
     }
 
-    /// Returns ready `ScheduleMode::Exclusive` nodes sorted by critical path.
+    /// Returns ready `ScheduleMode::Exclusive` nodes sorted by priority.
     pub fn ready_exclusive_candidates(&self) -> Vec<&DagNode> {
         let mut ready: Vec<&DagNode> = self
             .nodes
             .values()
             .filter(|n| matches!(n.state, NodeState::Ready) && n.mode.is_exclusive())
             .collect();
-        ready.sort_by(|a, b| compare_by_critical_path(a, b));
+        ready.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
         ready
     }
 
@@ -441,7 +660,7 @@ impl BuildDag {
     pub fn active_compute_count(&self) -> usize {
         self.nodes
             .values()
-            .filter(|n| matches!(&n.state, NodeState::Running(a) if a.mode != ScheduleMode::Fetch))
+            .filter(|n| matches!(&n.state, NodeState::Running(a) if !a.is_fast_lane()))
             .count()
     }
 
@@ -449,6 +668,18 @@ impl BuildDag {
         self.nodes
             .values()
             .filter(|n| matches!(&n.state, NodeState::Running(a) if a.mode == ScheduleMode::Fetch))
+            .count()
+    }
+
+    pub fn active_lightweight_count(&self) -> usize {
+        self.nodes
+            .values()
+            .filter(|n| {
+                matches!(
+                    &n.state,
+                    NodeState::Running(a) if a.mode != ScheduleMode::Fetch && a.is_lightweight
+                )
+            })
             .count()
     }
 
@@ -589,6 +820,7 @@ impl BuildDag {
             },
         )?;
         node.attempts = node.attempts.saturating_add(1);
+        node.is_lightweight = false;
         node.retry_constraint = Some(RetryConstraint {
             next_attempt,
             cores: next_cores,
@@ -738,18 +970,37 @@ impl BuildDag {
             }
         }
 
+        self.compute_critical_paths();
         Ok(newly_pruned)
     }
 }
 
-fn resolve_duration(est_wall_sec: Option<f64>, cold_prior: ColdPrior) -> f64 {
+fn sanitize_timing(timing: BuildTiming, build_kind: BuildKind) -> BuildTiming {
+    let valid_serial = timing.serial_sec.is_finite() && timing.serial_sec >= 0.0;
+    let valid_par = timing.parallel_work_sec.is_finite() && timing.parallel_work_sec >= 0.0;
+    if valid_serial && valid_par && (timing.serial_sec + timing.parallel_work_sec) > 0.0 {
+        BuildTiming {
+            serial_sec: timing.serial_sec,
+            parallel_work_sec: timing.parallel_work_sec,
+            max_useful_cores: timing.max_useful_cores.map(|c| c.max(1)),
+        }
+    } else {
+        build_kind.initial_timing()
+    }
+}
+
+fn resolve_duration(est_wall_sec: Option<f64>, timing: &BuildTiming, build_kind: BuildKind) -> f64 {
     if let Some(sec) = est_wall_sec
         && sec.is_finite()
         && sec > 0.0
     {
         return sec;
     }
-    let prior_wall = cold_prior.spec().default_wall_sec;
+    let timing_wall = timing.wall_sec_at(1);
+    if timing_wall.is_finite() && timing_wall > 0.0 {
+        return timing_wall;
+    }
+    let prior_wall = build_kind.initial_timing().wall_sec_at(1);
     if prior_wall.is_finite() && prior_wall > 0.0 {
         prior_wall
     } else {
@@ -757,9 +1008,9 @@ fn resolve_duration(est_wall_sec: Option<f64>, cold_prior: ColdPrior) -> f64 {
     }
 }
 
-fn compare_by_critical_path(a: &DagNode, b: &DagNode) -> std::cmp::Ordering {
-    b.critical_path_sec
-        .total_cmp(&a.critical_path_sec)
+fn compare_by_priority(a: &DagNode, b: &DagNode, pool_cores: u16) -> std::cmp::Ordering {
+    b.priority_sec(pool_cores)
+        .total_cmp(&a.priority_sec(pool_cores))
         .then_with(|| b.est_wall_sec.total_cmp(&a.est_wall_sec))
         .then_with(|| a.drv_path.cmp(&b.drv_path))
 }
@@ -824,6 +1075,11 @@ mod tests {
             pname: id.to_owned(),
             version: "1.0".to_owned(),
             system: "x86_64-linux".to_owned(),
+            builder: "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-bash-5.2/bin/bash".to_owned(),
+            builder_args: vec![
+                "-e".to_owned(),
+                "/nix/store/dddddddddddddddddddddddddddddddd-default-builder.sh".to_owned(),
+            ],
             outputs: BTreeMap::new(),
             input_drvs: input_drvs
                 .into_iter()
@@ -841,22 +1097,16 @@ mod tests {
     fn make_spec(
         id: &str,
         mode: ScheduleMode,
-        cold_prior: ColdPrior,
+        build_kind: BuildKind,
         est_wall_sec: Option<f64>,
     ) -> (DrvPath, DagNodeSpec) {
         let path = drv(id);
-        let (min_cores, max_cores) = if mode.is_single_core() {
-            (1, 1)
-        } else if mode == ScheduleMode::Flaky {
-            (1, 8)
-        } else {
-            (1, 32)
-        };
-        let accelerator = match cold_prior {
-            ColdPrior::Cuda => Accelerator::Cuda,
-            ColdPrior::Rocm => Accelerator::Rocm,
+        let accelerator = match build_kind {
+            BuildKind::Cuda => Accelerator::Cuda,
+            BuildKind::Rocm => Accelerator::Rocm,
             _ => Accelerator::None,
         };
+        let is_lightweight = build_kind.is_lightweight() && mode == ScheduleMode::Parallel;
         (
             path.clone(),
             DagNodeSpec {
@@ -865,15 +1115,18 @@ mod tests {
                 mode,
                 mode_source: ModeSource::Default,
                 accelerator,
-                quiet_host: cold_prior == ColdPrior::ExclusivePgo,
-                cold_prior,
-                min_cores,
-                max_cores,
+                quiet_host: build_kind == BuildKind::ExclusivePgo,
+                build_kind,
+                is_lightweight,
+                manual_min_cores: None,
+                manual_max_cores: None,
+                timing: build_kind.initial_timing(),
                 max_retries: 2,
                 is_mem_heavy: matches!(
-                    cold_prior,
-                    ColdPrior::Cuda | ColdPrior::Rocm | ColdPrior::ExclusivePgo
+                    build_kind,
+                    BuildKind::Cuda | BuildKind::Rocm | BuildKind::ExclusivePgo
                 ),
+                matched_rule: None,
                 est_wall_sec,
                 explicit_outputs: Vec::new(),
             },
@@ -881,8 +1134,12 @@ mod tests {
     }
 
     fn active_for(node: &DagNode) -> ActiveBuild {
-        let assigned = node.max_cores.min(8).max(node.min_cores);
-        let footprint = if node.is_fetch() { 0 } else { assigned };
+        let assigned = if node.is_fast_lane() || node.mode.is_single_core() {
+            1
+        } else {
+            8
+        };
+        let footprint = if node.is_fast_lane() { 0 } else { assigned };
         ActiveBuild {
             drv_path: node.drv_path.clone(),
             pkg_key: node.pkg_key.clone(),
@@ -891,15 +1148,18 @@ mod tests {
             accelerator: node.accelerator,
             quiet_host: node.quiet_host,
             is_mem_heavy: node.is_mem_heavy,
+            is_lightweight: node.is_lightweight,
             force_solo: node.force_solo(),
             assigned_cores: assigned,
             effective_core_footprint: footprint,
-            predicted_peak_bytes: node.cold_prior.predict_mem_bytes(assigned),
+            predicted_peak_bytes: node.build_kind.predict_mem_bytes(assigned),
             live_commit_bytes: 0,
             ram_commit_bytes: 0,
+            est_wall_sec: node.est_wall_sec,
             started_unix: 1_700_000_000,
             elapsed_sec: 0.0,
             current_phase: None,
+            in_safe_tail: false,
             attempt: node.next_attempt(),
             concurrent_jobs_start: 1,
             concurrent_jobs_max: 1,
@@ -953,25 +1213,25 @@ mod tests {
             make_spec(
                 "liba",
                 ScheduleMode::Parallel,
-                ColdPrior::Standard,
+                BuildKind::Standard,
                 Some(20.0),
             ),
             make_spec(
                 "libb",
                 ScheduleMode::Parallel,
-                ColdPrior::Standard,
+                BuildKind::Standard,
                 Some(100.0),
             ),
             make_spec(
                 "libc",
                 ScheduleMode::Parallel,
-                ColdPrior::Standard,
+                BuildKind::Standard,
                 Some(50.0),
             ),
             make_spec(
                 "toplevel",
                 ScheduleMode::Serial,
-                ColdPrior::Serial,
+                BuildKind::SingleCore,
                 Some(10.0),
             ),
         ]);
@@ -981,6 +1241,7 @@ mod tests {
             &metas,
             specs,
             Some(&d),
+            30,
         )
         .unwrap();
 
@@ -992,9 +1253,13 @@ mod tests {
 
         // Critical path scores: D=10, B=110, C=60, A=20+max(110,60)=130.
         assert_eq!(dag.node(&d).unwrap().critical_path_sec(), 10.0);
+        assert_eq!(dag.node(&d).unwrap().downstream_critical_path_sec(), 0.0);
         assert_eq!(dag.node(&b).unwrap().critical_path_sec(), 110.0);
+        assert_eq!(dag.node(&b).unwrap().downstream_critical_path_sec(), 10.0);
         assert_eq!(dag.node(&c).unwrap().critical_path_sec(), 60.0);
+        assert_eq!(dag.node(&c).unwrap().downstream_critical_path_sec(), 10.0);
         assert_eq!(dag.node(&a).unwrap().critical_path_sec(), 130.0);
+        assert_eq!(dag.node(&a).unwrap().downstream_critical_path_sec(), 110.0);
 
         // Initially only A is Ready.
         let ready: Vec<&DrvPath> = dag.ready_candidates().iter().map(|n| &n.drv_path).collect();
@@ -1096,50 +1361,50 @@ mod tests {
             make_spec(
                 "llvm",
                 ScheduleMode::Parallel,
-                ColdPrior::BigParallel,
+                BuildKind::BigParallel,
                 Some(600.0),
             ),
             make_spec(
                 "rustc",
                 ScheduleMode::Parallel,
-                ColdPrior::BigParallel,
+                BuildKind::BigParallel,
                 Some(900.0),
             ),
             make_spec(
                 "firefox-unwrapped",
                 ScheduleMode::Exclusive,
-                ColdPrior::ExclusivePgo,
+                BuildKind::ExclusivePgo,
                 Some(1800.0),
             ),
             make_spec(
                 "cuda",
                 ScheduleMode::Parallel,
-                ColdPrior::BigParallel,
+                BuildKind::BigParallel,
                 Some(300.0),
             ),
             make_spec(
                 "torch",
                 ScheduleMode::Parallel,
-                ColdPrior::Cuda,
+                BuildKind::Cuda,
                 Some(1200.0),
             ),
-            make_spec("tarball", ScheduleMode::Fetch, ColdPrior::Fetch, None),
+            make_spec("tarball", ScheduleMode::Fetch, BuildKind::Fetch, None),
             make_spec(
                 "small",
                 ScheduleMode::Parallel,
-                ColdPrior::Standard,
+                BuildKind::Standard,
                 Some(15.0),
             ),
             make_spec(
                 "pgo-leaf",
                 ScheduleMode::Exclusive,
-                ColdPrior::ExclusivePgo,
-                None,
+                BuildKind::ExclusivePgo,
+                Some(1800.0),
             ),
             make_spec(
                 "toplevel",
                 ScheduleMode::Serial,
-                ColdPrior::Serial,
+                BuildKind::SingleCore,
                 Some(10.0),
             ),
         ]);
@@ -1155,7 +1420,7 @@ mod tests {
             pgo_leaf.clone(),
             top.clone(),
         ];
-        let mut dag = BuildDag::new(&all, &metas, specs, Some(&top)).unwrap();
+        let mut dag = BuildDag::new(&all, &metas, specs, Some(&top), 30).unwrap();
 
         let ready: Vec<&DrvPath> = dag.ready_candidates().iter().map(|n| &n.drv_path).collect();
         assert_eq!(ready, vec![&llvm, &pgo_leaf, &cuda, &tarball]);
@@ -1181,7 +1446,7 @@ mod tests {
             .collect();
         assert_eq!(compute, vec![&llvm, &pgo_leaf, &cuda]);
 
-        // Parallel water-filling queue Q_k excludes Fetch and Exclusive nodes.
+        // Ready parallel batch queue excludes Fetch and Exclusive nodes.
         let parallel_q: Vec<&DrvPath> = dag
             .ready_parallel_queue()
             .iter()
@@ -1240,32 +1505,32 @@ mod tests {
             make_spec(
                 "big-parallel",
                 ScheduleMode::Parallel,
-                ColdPrior::BigParallel,
+                BuildKind::BigParallel,
                 Some(300.0),
             ),
             make_spec(
                 "flaky-lib",
                 ScheduleMode::Flaky,
-                ColdPrior::Standard,
+                BuildKind::Standard,
                 Some(120.0),
             ),
             make_spec(
                 "serial-peer",
                 ScheduleMode::Serial,
-                ColdPrior::Serial,
+                BuildKind::SingleCore,
                 Some(45.0),
             ),
             make_spec(
                 "serial-retry",
                 ScheduleMode::Serial,
-                ColdPrior::Serial,
+                BuildKind::SingleCore,
                 Some(60.0),
             ),
-            make_spec("src-fetch", ScheduleMode::Fetch, ColdPrior::Fetch, None),
+            make_spec("src-fetch", ScheduleMode::Fetch, BuildKind::Fetch, None),
             make_spec(
                 "pgo-excl",
                 ScheduleMode::Exclusive,
-                ColdPrior::ExclusivePgo,
+                BuildKind::ExclusivePgo,
                 Some(1800.0),
             ),
         ]);
@@ -1282,6 +1547,7 @@ mod tests {
             &metas,
             specs,
             None,
+            30,
         )
         .unwrap();
 
@@ -1295,7 +1561,7 @@ mod tests {
         assert_eq!(initial_q, vec![&par, &flaky, &ser_solo, &ser_ready]);
 
         // Once a Serial node enters force_solo retry, it leaves ready_parallel_queue while
-        // non-solo Serial peers remain so water-filling reserves 1 core for them.
+        // non-solo Serial peers remain so batch allocation reserves 1 core for them.
         dag.mark_started(&ser_solo, active_for(dag.node(&ser_solo).unwrap()))
             .unwrap();
         dag.mark_retry_wait(&ser_solo, 1, true, 1.0, FailureClass::TransientFlaky, None)
@@ -1344,31 +1610,31 @@ mod tests {
             make_spec(
                 "broken",
                 ScheduleMode::Parallel,
-                ColdPrior::Standard,
+                BuildKind::Standard,
                 Some(10.0),
             ),
             make_spec(
                 "mid",
                 ScheduleMode::Parallel,
-                ColdPrior::Standard,
+                BuildKind::Standard,
                 Some(10.0),
             ),
             make_spec(
                 "indep-a",
                 ScheduleMode::Parallel,
-                ColdPrior::Standard,
+                BuildKind::Standard,
                 Some(10.0),
             ),
             make_spec(
                 "indep-b",
                 ScheduleMode::Parallel,
-                ColdPrior::Standard,
+                BuildKind::Standard,
                 Some(10.0),
             ),
             make_spec(
                 "toplevel",
                 ScheduleMode::Serial,
-                ColdPrior::Serial,
+                BuildKind::SingleCore,
                 Some(5.0),
             ),
         ]);
@@ -1383,6 +1649,7 @@ mod tests {
             &metas,
             specs,
             Some(&top),
+            30,
         )
         .unwrap();
 
@@ -1442,11 +1709,12 @@ mod tests {
         let specs = BTreeMap::from([make_spec(
             "chromium",
             ScheduleMode::Parallel,
-            ColdPrior::BigParallel,
+            BuildKind::BigParallel,
             Some(600.0),
         )]);
 
-        let mut dag = BuildDag::new(std::slice::from_ref(&pkg), &metas, specs, Some(&pkg)).unwrap();
+        let mut dag =
+            BuildDag::new(std::slice::from_ref(&pkg), &metas, specs, Some(&pkg), 30).unwrap();
 
         // Attempt 1 starts and gets CRITICAL-preempted.
         assert_eq!(dag.node(&pkg).unwrap().attempts, 0);
@@ -1473,7 +1741,7 @@ mod tests {
         assert_eq!(dag.node(&pkg).unwrap().state, NodeState::Ready);
         assert!(dag.node(&pkg).unwrap().force_solo());
         assert_eq!(dag.node(&pkg).unwrap().retry_mem_multiplier(), 1.25);
-        // Force-solo retry node is excluded from the concurrent parallel water-filling queue.
+        // Force-solo retry node is excluded from the concurrent ready parallel queue.
         assert!(dag.ready_parallel_queue().is_empty());
         assert_eq!(
             dag.node(&pkg)
@@ -1521,19 +1789,19 @@ mod tests {
             make_spec(
                 "bad-pkg",
                 ScheduleMode::Parallel,
-                ColdPrior::Standard,
+                BuildKind::Standard,
                 Some(30.0),
             ),
             make_spec(
                 "depends-on-bad",
                 ScheduleMode::Parallel,
-                ColdPrior::Standard,
+                BuildKind::Standard,
                 Some(30.0),
             ),
             make_spec(
                 "healthy-sibling",
                 ScheduleMode::Parallel,
-                ColdPrior::Standard,
+                BuildKind::Standard,
                 Some(30.0),
             ),
         ]);
@@ -1543,6 +1811,7 @@ mod tests {
             &metas,
             specs,
             None,
+            30,
         )
         .unwrap();
 
@@ -1604,18 +1873,18 @@ mod tests {
             make_spec(
                 "cycle-a",
                 ScheduleMode::Parallel,
-                ColdPrior::Standard,
+                BuildKind::Standard,
                 Some(10.0),
             ),
             make_spec(
                 "cycle-b",
                 ScheduleMode::Parallel,
-                ColdPrior::Standard,
+                BuildKind::Standard,
                 Some(10.0),
             ),
         ]);
 
-        let err = BuildDag::new(&[a.clone(), b.clone()], &metas, specs, None).unwrap_err();
+        let err = BuildDag::new(&[a.clone(), b.clone()], &metas, specs, None, 30).unwrap_err();
         match err {
             DagError::CycleDetected { nodes } => {
                 assert_eq!(nodes.len(), 2);
@@ -1634,18 +1903,18 @@ mod tests {
         let self_specs = BTreeMap::from([make_spec(
             "self-loop",
             ScheduleMode::Parallel,
-            ColdPrior::Standard,
+            BuildKind::Standard,
             Some(5.0),
         )]);
         assert!(matches!(
-            BuildDag::new(&[self_drv], &self_metas, self_specs, None),
+            BuildDag::new(&[self_drv], &self_metas, self_specs, None, 30),
             Err(DagError::CycleDetected { .. })
         ));
     }
 
     #[test]
     fn empty_dag_and_retry_promotion_lifecycle() {
-        let empty = BuildDag::new(&[], &BTreeMap::new(), BTreeMap::new(), None).unwrap();
+        let empty = BuildDag::new(&[], &BTreeMap::new(), BTreeMap::new(), None, 30).unwrap();
         assert!(empty.is_empty());
         assert!(empty.is_complete());
         assert!(empty.stats().all_realized());
@@ -1655,13 +1924,15 @@ mod tests {
         let specs = BTreeMap::from([make_spec(
             "flaky-pkg",
             ScheduleMode::Flaky,
-            ColdPrior::Standard,
+            BuildKind::Standard,
             Some(f64::NAN),
         )]);
-        let mut dag = BuildDag::new(std::slice::from_ref(&pkg), &metas, specs, Some(&pkg)).unwrap();
-        // NaN estimate falls back to Standard cold prior (45.0s), yielding a clean positive critical_path_sec.
-        assert_eq!(dag.node(&pkg).unwrap().est_wall_sec, 45.0);
-        assert_eq!(dag.node(&pkg).unwrap().critical_path_sec(), 45.0);
+        let mut dag =
+            BuildDag::new(std::slice::from_ref(&pkg), &metas, specs, Some(&pkg), 30).unwrap();
+        // NaN estimate falls back to Standard 1c initial timing (22.5 + 90.0 = 112.5s).
+        assert_eq!(dag.node(&pkg).unwrap().est_wall_sec, 112.5);
+        assert_eq!(dag.node(&pkg).unwrap().critical_path_sec(), 112.5);
+        assert_eq!(dag.node(&pkg).unwrap().downstream_critical_path_sec(), 0.0);
 
         dag.mark_started(&pkg, active_for(dag.node(&pkg).unwrap()))
             .unwrap();
@@ -1694,10 +1965,11 @@ mod tests {
         let specs = BTreeMap::from([make_spec(
             "mystery-pkg",
             ScheduleMode::Parallel,
-            ColdPrior::Standard,
+            BuildKind::Standard,
             Some(30.0),
         )]);
-        let mut dag = BuildDag::new(std::slice::from_ref(&pkg), &metas, specs, Some(&pkg)).unwrap();
+        let mut dag =
+            BuildDag::new(std::slice::from_ref(&pkg), &metas, specs, Some(&pkg), 30).unwrap();
 
         dag.seed_prior_tail_hashes(&[DrvStateRecord {
             drv_path: pkg.clone(),
@@ -1728,6 +2000,588 @@ mod tests {
         assert_eq!(
             dag.node(&pkg).unwrap().prev_tail_hash(),
             Some("2222222222222222")
+        );
+    }
+
+    #[test]
+    fn lightweight_fast_lane_partition_unstarted_compute_and_retry_demotion() {
+        let fetch = drv("src-tarball");
+        let lw_ready = drv("etc-hosts");
+        let lw_pending = drv("unit-sshd");
+        let comp_ready = drv("libfoo");
+        let comp_pending = drv("app-bin");
+
+        let metas = BTreeMap::from([
+            (fetch.clone(), make_meta("src-tarball", vec![])),
+            (lw_ready.clone(), make_meta("etc-hosts", vec![])),
+            (
+                lw_pending.clone(),
+                make_meta("unit-sshd", vec![(lw_ready.clone(), vec!["out"])]),
+            ),
+            (comp_ready.clone(), make_meta("libfoo", vec![])),
+            (
+                comp_pending.clone(),
+                make_meta(
+                    "app-bin",
+                    vec![
+                        (comp_ready.clone(), vec!["out"]),
+                        (lw_ready.clone(), vec!["out"]),
+                    ],
+                ),
+            ),
+        ]);
+        let specs = BTreeMap::from([
+            make_spec("src-tarball", ScheduleMode::Fetch, BuildKind::Fetch, None),
+            make_spec(
+                "etc-hosts",
+                ScheduleMode::Parallel,
+                BuildKind::Lightweight,
+                None,
+            ),
+            make_spec(
+                "unit-sshd",
+                ScheduleMode::Parallel,
+                BuildKind::Lightweight,
+                None,
+            ),
+            make_spec(
+                "libfoo",
+                ScheduleMode::Parallel,
+                BuildKind::ParallelTooling,
+                Some(40.0),
+            ),
+            make_spec(
+                "app-bin",
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+                Some(100.0),
+            ),
+        ]);
+
+        let mut dag = BuildDag::new(
+            &[
+                fetch.clone(),
+                lw_ready.clone(),
+                lw_pending.clone(),
+                comp_ready.clone(),
+                comp_pending.clone(),
+            ],
+            &metas,
+            specs,
+            Some(&comp_pending),
+            30,
+        )
+        .unwrap();
+
+        // Downstream critical path subtracts self est_wall_sec cleanly.
+        assert_eq!(dag.node(&comp_pending).unwrap().critical_path_sec(), 100.0);
+        assert_eq!(
+            dag.node(&comp_pending)
+                .unwrap()
+                .downstream_critical_path_sec(),
+            0.0
+        );
+        assert_eq!(dag.node(&comp_ready).unwrap().critical_path_sec(), 140.0);
+        assert_eq!(
+            dag.node(&comp_ready)
+                .unwrap()
+                .downstream_critical_path_sec(),
+            100.0
+        );
+        assert_eq!(dag.node(&lw_ready).unwrap().critical_path_sec(), 101.0);
+        assert_eq!(
+            dag.node(&lw_ready).unwrap().downstream_critical_path_sec(),
+            100.0
+        );
+
+        // Ready queues partition disjointly into Fetch, Lightweight, and Compute.
+        let ready_fetch: Vec<&DrvPath> = dag
+            .ready_fetch_candidates()
+            .iter()
+            .map(|n| &n.drv_path)
+            .collect();
+        let ready_lw: Vec<&DrvPath> = dag
+            .ready_lightweight_candidates()
+            .iter()
+            .map(|n| &n.drv_path)
+            .collect();
+        let ready_comp: Vec<&DrvPath> = dag
+            .ready_compute_candidates()
+            .iter()
+            .map(|n| &n.drv_path)
+            .collect();
+        assert_eq!(ready_fetch, vec![&fetch]);
+        assert_eq!(ready_lw, vec![&lw_ready]);
+        assert_eq!(ready_comp, vec![&comp_ready]);
+        assert_eq!(
+            ready_fetch.len() + ready_lw.len() + ready_comp.len(),
+            dag.ready_candidates().len()
+        );
+
+        // unstarted_compute_nodes includes Ready + Pending compute nodes and excludes Fetch & Lightweight.
+        let unstarted: Vec<&DrvPath> = dag
+            .unstarted_compute_nodes()
+            .iter()
+            .map(|n| &n.drv_path)
+            .collect();
+        assert_eq!(unstarted, vec![&comp_ready, &comp_pending]);
+
+        // Starting a lightweight build counts toward active_lightweight_count, NOT active_compute_count.
+        dag.mark_started(&lw_ready, active_for(dag.node(&lw_ready).unwrap()))
+            .unwrap();
+        assert_eq!(dag.active_lightweight_count(), 1);
+        assert_eq!(dag.active_compute_count(), 0);
+        assert_eq!(dag.active_fetch_count(), 0);
+
+        // If a lightweight build fails and retries, it is auto-demoted out of the fast lane.
+        dag.mark_retry_wait(&lw_ready, 1, false, 1.0, FailureClass::Unknown, None)
+            .unwrap();
+        dag.promote_retry_ready(&lw_ready).unwrap();
+        assert!(!dag.node(&lw_ready).unwrap().is_lightweight);
+        assert!(dag.ready_lightweight_candidates().is_empty());
+        let comp_after_demote: Vec<&DrvPath> = dag
+            .ready_compute_candidates()
+            .iter()
+            .map(|n| &n.drv_path)
+            .collect();
+        assert_eq!(comp_after_demote, vec![&comp_ready, &lw_ready]);
+    }
+
+    #[test]
+    fn wide_fanout_choke_point_outranks_shallow_chain_by_downstream_work() {
+        // `choke` (35s) blocks 25 shallow Standard leaves (each 35s est, 112.5s 1-core work):
+        //   down_cp = 35s, down_work = 25 * 112.5 = 2812.5s -> down_bound(30) = 93.75s -> prio = 128.75s.
+        // `chain_head` (35s) -> `chain_mid` (35s) -> `chain_leaf` (35s):
+        //   down_cp = 70s, down_work = 225s -> down_bound(30) = 70s -> prio = 105s.
+        let choke = drv("choke-prereq");
+        let chain_head = drv("chain-head");
+        let chain_mid = drv("chain-mid");
+        let chain_leaf = drv("chain-leaf");
+
+        let mut all = vec![
+            choke.clone(),
+            chain_head.clone(),
+            chain_mid.clone(),
+            chain_leaf.clone(),
+        ];
+        let mut metas = BTreeMap::from([
+            (choke.clone(), make_meta("choke-prereq", vec![])),
+            (chain_head.clone(), make_meta("chain-head", vec![])),
+            (
+                chain_mid.clone(),
+                make_meta("chain-mid", vec![(chain_head.clone(), vec!["out"])]),
+            ),
+            (
+                chain_leaf.clone(),
+                make_meta("chain-leaf", vec![(chain_mid.clone(), vec!["out"])]),
+            ),
+        ]);
+        let mut specs = BTreeMap::from([
+            make_spec(
+                "choke-prereq",
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+                Some(35.0),
+            ),
+            make_spec(
+                "chain-head",
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+                Some(35.0),
+            ),
+            make_spec(
+                "chain-mid",
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+                Some(35.0),
+            ),
+            make_spec(
+                "chain-leaf",
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+                Some(35.0),
+            ),
+        ]);
+
+        for idx in 0..25 {
+            let name = format!("fanout-{idx:02}");
+            let d = drv(&name);
+            all.push(d.clone());
+            metas.insert(
+                d.clone(),
+                make_meta(&name, vec![(choke.clone(), vec!["out"])]),
+            );
+            let (k, s) = make_spec(
+                &name,
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+                Some(35.0),
+            );
+            specs.insert(k, s);
+        }
+
+        let dag = BuildDag::new(&all, &metas, specs, None, 30).unwrap();
+        assert_eq!(dag.green_budget(), 30);
+
+        let choke_node = dag.node(&choke).unwrap();
+        assert_eq!(choke_node.downstream_compute_count, 25);
+        assert!((choke_node.downstream_compute_work_sec - 2812.5).abs() < 1e-6);
+        assert!((choke_node.downstream_critical_path_sec() - 35.0).abs() < 1e-6);
+        assert!((choke_node.downstream_lower_bound_sec(30) - 93.75).abs() < 1e-6);
+        assert!((choke_node.priority_sec(30) - 128.75).abs() < 1e-6);
+
+        let head_node = dag.node(&chain_head).unwrap();
+        assert_eq!(head_node.downstream_compute_count, 2);
+        assert!((head_node.downstream_compute_work_sec - 225.0).abs() < 1e-6);
+        assert!((head_node.downstream_lower_bound_sec(30) - 70.0).abs() < 1e-6);
+        assert!((head_node.priority_sec(30) - 105.0).abs() < 1e-6);
+
+        let ready_compute: Vec<&DrvPath> = dag
+            .ready_compute_candidates()
+            .iter()
+            .map(|n| &n.drv_path)
+            .collect();
+        assert_eq!(ready_compute, vec![&choke, &chain_head]);
+    }
+
+    #[test]
+    fn diamond_dag_counts_shared_descendants_once_excludes_fast_lane_and_recomputes_after_prune() {
+        // Diamond + lightweight bridge + prunable branch:
+        //   root -> branch_a, branch_b, lw_bridge (Lightweight)
+        //   branch_a + branch_b + broken_dep -> shared_join
+        //   lw_bridge -> after_lw
+        //   shared_join + after_lw -> final_top
+        let root = drv("root");
+        let branch_a = drv("branch-a");
+        let branch_b = drv("branch-b");
+        let lw_bridge = drv("lw-bridge");
+        let broken_dep = drv("broken-dep");
+        let shared_join = drv("shared-join");
+        let after_lw = drv("after-lw");
+        let final_top = drv("final-top");
+
+        let metas = BTreeMap::from([
+            (root.clone(), make_meta("root", vec![])),
+            (broken_dep.clone(), make_meta("broken-dep", vec![])),
+            (
+                branch_a.clone(),
+                make_meta("branch-a", vec![(root.clone(), vec!["out"])]),
+            ),
+            (
+                branch_b.clone(),
+                make_meta("branch-b", vec![(root.clone(), vec!["out"])]),
+            ),
+            (
+                lw_bridge.clone(),
+                make_meta("lw-bridge", vec![(root.clone(), vec!["out"])]),
+            ),
+            (
+                shared_join.clone(),
+                make_meta(
+                    "shared-join",
+                    vec![
+                        (branch_a.clone(), vec!["out"]),
+                        (branch_b.clone(), vec!["out"]),
+                        (broken_dep.clone(), vec!["out"]),
+                    ],
+                ),
+            ),
+            (
+                after_lw.clone(),
+                make_meta("after-lw", vec![(lw_bridge.clone(), vec!["out"])]),
+            ),
+            (
+                final_top.clone(),
+                make_meta(
+                    "final-top",
+                    vec![
+                        (shared_join.clone(), vec!["out"]),
+                        (after_lw.clone(), vec!["out"]),
+                    ],
+                ),
+            ),
+        ]);
+        let specs = BTreeMap::from([
+            make_spec(
+                "root",
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+                Some(20.0),
+            ),
+            make_spec(
+                "broken-dep",
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+                Some(10.0),
+            ),
+            make_spec(
+                "branch-a",
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+                Some(30.0),
+            ),
+            make_spec(
+                "branch-b",
+                ScheduleMode::Parallel,
+                BuildKind::ParallelTooling,
+                Some(40.0),
+            ),
+            make_spec(
+                "lw-bridge",
+                ScheduleMode::Parallel,
+                BuildKind::Lightweight,
+                None,
+            ),
+            make_spec(
+                "shared-join",
+                ScheduleMode::Parallel,
+                BuildKind::BigParallel,
+                Some(100.0),
+            ),
+            make_spec(
+                "after-lw",
+                ScheduleMode::Serial,
+                BuildKind::SingleCore,
+                Some(25.0),
+            ),
+            make_spec(
+                "final-top",
+                ScheduleMode::Serial,
+                BuildKind::SingleCore,
+                Some(15.0),
+            ),
+        ]);
+
+        let mut dag = BuildDag::new(
+            &[
+                root.clone(),
+                broken_dep.clone(),
+                branch_a.clone(),
+                branch_b.clone(),
+                lw_bridge.clone(),
+                shared_join.clone(),
+                after_lw.clone(),
+                final_top.clone(),
+            ],
+            &metas,
+            specs,
+            Some(&final_top),
+            30,
+        )
+        .unwrap();
+
+        let std_w = BuildKind::Standard.initial_timing().wall_sec_at(1);
+        let par_w = BuildKind::ParallelTooling.initial_timing().wall_sec_at(1);
+        let big_w = BuildKind::BigParallel.initial_timing().wall_sec_at(1);
+        let sc_w = BuildKind::SingleCore.initial_timing().wall_sec_at(1);
+
+        // `root` reaches 5 unique compute descendants (`branch_a`, `branch_b`, `shared_join`,
+        // `after_lw`, `final_top`), excluding `lw_bridge` and counting diamond joins once.
+        let root_node = dag.node(&root).unwrap();
+        assert_eq!(root_node.downstream_compute_count, 5);
+        assert!(
+            (root_node.downstream_compute_work_sec - (std_w + par_w + big_w + sc_w + sc_w)).abs()
+                < 1e-6
+        );
+        // `branch_a` reaches `shared_join` + `final_top`.
+        assert_eq!(dag.node(&branch_a).unwrap().downstream_compute_count, 2);
+        assert!(
+            (dag.node(&branch_a).unwrap().downstream_compute_work_sec - (big_w + sc_w)).abs()
+                < 1e-6
+        );
+
+        // Permanently fail `broken_dep`, pruning `shared_join` and `final_top`.
+        dag.mark_started(&broken_dep, active_for(dag.node(&broken_dep).unwrap()))
+            .unwrap();
+        let pruned = dag
+            .mark_failed_permanent(&broken_dep, compile_failure())
+            .unwrap();
+        assert_eq!(pruned.len(), 2);
+
+        // Downstream counts, work, and critical paths recompute excluding pruned nodes!
+        let root_after = dag.node(&root).unwrap();
+        assert_eq!(root_after.downstream_compute_count, 3);
+        assert!((root_after.downstream_compute_work_sec - (std_w + par_w + sc_w)).abs() < 1e-6);
+        assert_eq!(dag.node(&branch_a).unwrap().downstream_compute_count, 0);
+        assert_eq!(
+            dag.node(&branch_a).unwrap().downstream_compute_work_sec,
+            0.0
+        );
+        assert_eq!(dag.node(&branch_a).unwrap().critical_path_sec(), 30.0);
+    }
+
+    #[test]
+    fn refresh_pkg_timing_updates_unstarted_nodes_downstream_work_and_ready_order() {
+        let leaf_med = drv("a-leaf-med");
+        let stage_prereq = drv("z-stage-prereq");
+        let stage_next = drv("z-stage-next");
+        let top = drv("z-top");
+
+        let metas = BTreeMap::from([
+            (leaf_med.clone(), make_meta("a-leaf-med", vec![])),
+            (stage_prereq.clone(), make_meta("z-stage-prereq", vec![])),
+            (
+                stage_next.clone(),
+                make_meta("z-stage-next", vec![(stage_prereq.clone(), vec!["out"])]),
+            ),
+            (
+                top.clone(),
+                make_meta(
+                    "z-top",
+                    vec![
+                        (leaf_med.clone(), vec!["out"]),
+                        (stage_next.clone(), vec!["out"]),
+                    ],
+                ),
+            ),
+        ]);
+
+        let specs = BTreeMap::from([
+            (
+                leaf_med.clone(),
+                DagNodeSpec {
+                    drv_path: leaf_med.clone(),
+                    pkg_key: PkgKey::from("leaf-med"),
+                    mode: ScheduleMode::Parallel,
+                    mode_source: ModeSource::Default,
+                    accelerator: Accelerator::None,
+                    quiet_host: false,
+                    build_kind: BuildKind::Standard,
+                    is_lightweight: false,
+                    manual_min_cores: None,
+                    manual_max_cores: None,
+                    timing: BuildTiming {
+                        serial_sec: 10.0,
+                        parallel_work_sec: 700.0, // ~110s at nominal 7c
+                        max_useful_cores: None,
+                    },
+                    max_retries: 1,
+                    is_mem_heavy: false,
+                    matched_rule: None,
+                    est_wall_sec: Some(110.0),
+                    explicit_outputs: Vec::new(),
+                },
+            ),
+            (
+                stage_prereq.clone(),
+                DagNodeSpec {
+                    drv_path: stage_prereq.clone(),
+                    pkg_key: PkgKey::from("prereq"),
+                    mode: ScheduleMode::Parallel,
+                    mode_source: ModeSource::Default,
+                    accelerator: Accelerator::None,
+                    quiet_host: false,
+                    build_kind: BuildKind::Standard,
+                    is_lightweight: false,
+                    manual_min_cores: None,
+                    manual_max_cores: None,
+                    timing: BuildKind::Standard.initial_timing(),
+                    max_retries: 1,
+                    is_mem_heavy: false,
+                    matched_rule: None,
+                    est_wall_sec: Some(35.0),
+                    explicit_outputs: Vec::new(),
+                },
+            ),
+            (
+                stage_next.clone(),
+                DagNodeSpec {
+                    drv_path: stage_next.clone(),
+                    pkg_key: PkgKey::from("heavy-stage"),
+                    mode: ScheduleMode::Parallel,
+                    mode_source: ModeSource::Default,
+                    accelerator: Accelerator::None,
+                    quiet_host: false,
+                    build_kind: BuildKind::Standard,
+                    is_lightweight: false,
+                    manual_min_cores: None,
+                    manual_max_cores: None,
+                    timing: BuildKind::Standard.initial_timing(),
+                    max_retries: 1,
+                    is_mem_heavy: false,
+                    matched_rule: None,
+                    est_wall_sec: Some(35.0),
+                    explicit_outputs: Vec::new(),
+                },
+            ),
+            (
+                top.clone(),
+                DagNodeSpec {
+                    drv_path: top.clone(),
+                    pkg_key: PkgKey::from("top"),
+                    mode: ScheduleMode::Serial,
+                    mode_source: ModeSource::Default,
+                    accelerator: Accelerator::None,
+                    quiet_host: false,
+                    build_kind: BuildKind::SingleCore,
+                    is_lightweight: false,
+                    manual_min_cores: None,
+                    manual_max_cores: None,
+                    timing: BuildKind::SingleCore.initial_timing(),
+                    max_retries: 1,
+                    is_mem_heavy: false,
+                    matched_rule: None,
+                    est_wall_sec: Some(10.0),
+                    explicit_outputs: Vec::new(),
+                },
+            ),
+        ]);
+
+        let mut dag = BuildDag::new(
+            &[
+                leaf_med.clone(),
+                stage_prereq.clone(),
+                stage_next.clone(),
+                top.clone(),
+            ],
+            &metas,
+            specs,
+            Some(&top),
+            30,
+        )
+        .unwrap();
+
+        // Initially `leaf_med` (110s) outranks `stage_prereq` (35s + 35s).
+        let ready_before: Vec<DrvPath> = dag
+            .ready_compute_candidates()
+            .into_iter()
+            .map(|n| n.drv_path.clone())
+            .collect();
+        assert_eq!(ready_before[0], leaf_med);
+
+        // Mid-run profile reveals `heavy-stage` is actually a huge 15m build (`serial=60, par=12600`).
+        let updated = dag.refresh_pkg_timing(
+            &PkgKey::from("heavy-stage"),
+            BuildTiming {
+                serial_sec: 60.0,
+                parallel_work_sec: 12_600.0,
+                max_useful_cores: None,
+            },
+            32,
+            32,
+        );
+        assert_eq!(updated, 1);
+
+        // `stage_next` gets updated nominal est_wall (60 + 12600/7 = 1860s), and `stage_prereq`'s
+        // downstream work & critical path jump above `leaf_med`, promoting it to index 0!
+        assert!((dag.node(&stage_next).unwrap().est_wall_sec - 1860.0).abs() < 1e-6);
+        assert!(dag.node(&stage_prereq).unwrap().downstream_compute_work_sec >= 12_660.0);
+        let ready_after: Vec<DrvPath> = dag
+            .ready_compute_candidates()
+            .into_iter()
+            .map(|n| n.drv_path.clone())
+            .collect();
+        assert_eq!(ready_after[0], stage_prereq);
+
+        // Unmatched pkg_key returns 0 cleanly.
+        assert_eq!(
+            dag.refresh_pkg_timing(
+                &PkgKey::from("nonexistent"),
+                BuildKind::Standard.initial_timing(),
+                32,
+                32,
+            ),
+            0
         );
     }
 }

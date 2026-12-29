@@ -1379,6 +1379,7 @@ async fn sqlite_wal_migrations_and_build_outcome_persistence() {
                 finished_ms: Some(1_700_000_010_000),
                 phase_timeline_json: None,
                 log_path: None,
+                peak_active_cores: None,
             })
             .unwrap();
         run_id
@@ -1540,6 +1541,8 @@ async fn engine_failure_logs_telemetry_phase_timeline_and_cli_trace_profile_roun
         pname: pname.to_owned(),
         version: "1.0".to_owned(),
         system: "x86_64-linux".to_owned(),
+        builder: String::new(),
+        builder_args: Vec::new(),
         outputs: BTreeMap::from([(
             "out".to_owned(),
             StorePath::from(format!(
@@ -1716,7 +1719,7 @@ async fn engine_failure_logs_telemetry_phase_timeline_and_cli_trace_profile_roun
         .unwrap();
     assert!(export_out.status.success());
     let bundle_raw = std::fs::read_to_string(&bundle_path).unwrap();
-    assert!(bundle_raw.contains("pacer-profile-bundle/v1"));
+    assert!(bundle_raw.contains("pacer-profile-bundle/v2"));
     assert!(
         !bundle_raw.contains(log_path.to_str().unwrap()),
         "exported profile bundle must scrub local failure log paths"
@@ -1757,7 +1760,7 @@ async fn engine_failure_logs_telemetry_phase_timeline_and_cli_trace_profile_roun
 }
 
 #[test]
-fn cli_trace_reads_legacy_v1_db_read_only_without_mutating_schema() {
+fn cli_trace_auto_upgrades_legacy_v1_db_to_v4_and_preserves_v1_fallback() {
     let tmp = TempDir::new().unwrap();
     let v1_db = tmp.path().join("legacy-v1.db");
     {
@@ -1796,6 +1799,16 @@ fn cli_trace_reads_legacy_v1_db_read_only_without_mutating_schema() {
         .unwrap();
     }
 
+    // Direct read-only open flags SchemaUpgradeRequired before CLI auto-upgrade runs.
+    let ro_err = Store::open_read_only(&v1_db).err().unwrap();
+    assert!(matches!(
+        ro_err,
+        pacer::store::StoreError::SchemaUpgradeRequired {
+            found: 1,
+            required: 4,
+        }
+    ));
+
     let pacer_bin = env!("CARGO_BIN_EXE_pacer");
     let trace_out = StdCommand::new(pacer_bin)
         .args(["trace", "--latest", "--state-db"])
@@ -1812,7 +1825,272 @@ fn cli_trace_reads_legacy_v1_db_read_only_without_mutating_schema() {
     assert_eq!(parsed["metadata"]["build_count"], 1);
     assert_eq!(parsed["metadata"]["telemetry_sample_count"], 0);
 
-    // Must remain schema v1 (strictly read-only).
+    // CLI transparently upgraded schema to v4 and rebuilt `pkg_profiles`.
     let ro = Store::open_read_only(&v1_db).unwrap().unwrap();
-    assert_eq!(ro.schema_version().unwrap(), 1);
+    assert_eq!(ro.schema_version().unwrap(), 4);
+    let prof = ro
+        .get_pkg_profile(&PkgKey::from("legacy-pkg"))
+        .unwrap()
+        .expect("v4 migration must rebuild legacy-pkg profile");
+    assert_eq!(prof.sample_count, 1);
+}
+
+#[test]
+fn cli_status_and_trace_auto_upgrade_v2_db_in_place_to_v4() {
+    let tmp = TempDir::new().unwrap();
+    let v2_db = tmp.path().join("legacy-v2.db");
+    {
+        let conn = rusqlite::Connection::open(&v2_db).unwrap();
+        conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../migrations/0002_trace_and_logs.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 2u32).unwrap();
+        conn.execute(
+            "INSERT INTO runs (flake_ref, target_host, action, top_drv, started_at, finished_at, outcome)
+             VALUES ('.#workstation', NULL, 'build', '/nix/store/00000000000000000000000000000000-top.drv', 1700000000, 1700000120, 'succeeded')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO build_samples (
+                 run_id, drv_path, pkg_key, pname, version,
+                 assigned_mode, mode_source, assigned_cores,
+                 concurrent_jobs_start, concurrent_jobs_max,
+                 wall_sec, phase_durations_json, detected_flags_json,
+                 cpu_user_sec, cpu_sys_sec, build_phase_cpu_sec,
+                 peak_anon_commit_bytes, peak_total_mem_bytes,
+                 cgroup_memory_peak_bytes, peak_swap_bytes, peak_pids,
+                 attribution_source, telemetry_completeness,
+                 oom_killed, oom_attribution_source, preempted,
+                 exit_code, succeeded, retry_count, flaky_pass,
+                 pressure_band_at_start, host_mem_total_bytes, host_threads,
+                 finished_at, started_ms, finished_ms
+             ) VALUES (
+                 1, '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-v2-pkg-1.0.drv', 'v2-pkg', 'v2-pkg', '1.0',
+                 'parallel', 'default', 8,
+                 1, 1,
+                 80.0, '{\"buildPhase\":70.0}', '{}',
+                 540.0, 20.0, 520.0,
+                 4294967296, 4294967296,
+                 4831838208, 0, 16,
+                 'cgroup_v2', 'full',
+                 0, 'none', 0,
+                 0, 1, 0, 0,
+                 'green', 137438953472, 32,
+                 1700000100, 1700000020000, 1700000100000
+             )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pkg_profiles (pkg_key, sample_count, ewma_wall_sec, updated_at)
+             VALUES ('v2-pkg', 1, 80.0, 1700000100)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let ro_err = Store::open_read_only(&v2_db).err().unwrap();
+    assert!(matches!(
+        ro_err,
+        pacer::store::StoreError::SchemaUpgradeRequired {
+            found: 2,
+            required: 4,
+        }
+    ));
+
+    let pacer_bin = env!("CARGO_BIN_EXE_pacer");
+    let status_out = StdCommand::new(pacer_bin)
+        .args(["status", "--json", "--state-db"])
+        .arg(&v2_db)
+        .output()
+        .unwrap();
+    assert!(
+        status_out.status.success(),
+        "v2 status CLI failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["profiled_packages"], 1);
+
+    let ro = Store::open_read_only(&v2_db).unwrap().unwrap();
+    assert_eq!(ro.schema_version().unwrap(), 4);
+    let prof = ro
+        .get_pkg_profile(&PkgKey::from("v2-pkg"))
+        .unwrap()
+        .expect("v2->v4 auto-upgrade must rebuild pkg_profiles");
+    assert_eq!(prof.sample_count, 1);
+    assert!((prof.est_wall_sec_at(8) - 80.0).abs() < 1e-6);
+    assert!(prof.serial_sec > 0.0 && prof.parallel_work_sec > 0.0);
+}
+
+#[test]
+fn cli_status_and_trace_auto_upgrade_v3_db_in_place_to_v4_with_self_healing_and_cpu_tracks() {
+    let tmp = TempDir::new().unwrap();
+    let v3_db = tmp.path().join("legacy-v3.db");
+    {
+        let conn = rusqlite::Connection::open(&v3_db).unwrap();
+        conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../migrations/0002_trace_and_logs.sql"))
+            .unwrap();
+        conn.execute_batch(include_str!("../migrations/0003_smart_core_allocation.sql"))
+            .unwrap();
+        conn.pragma_update(None, "user_version", 3u32).unwrap();
+        conn.execute(
+            "INSERT INTO runs (flake_ref, target_host, action, top_drv, started_at, finished_at, outcome)
+             VALUES ('.#workstation', NULL, 'build', '/nix/store/00000000000000000000000000000000-top.drv', 1700000000, 1700000120, 'succeeded')",
+            [],
+        )
+        .unwrap();
+        // Legacy bimodal sample at 32c with `peak_active_cores = NULL` (avg = 11.24c) that v3
+        // falsely capped to `max_useful_cores = 15`.
+        conn.execute(
+            "INSERT INTO build_samples (
+                 run_id, drv_path, pkg_key, pname, version,
+                 assigned_mode, mode_source, assigned_cores,
+                 concurrent_jobs_start, concurrent_jobs_max,
+                 wall_sec, phase_durations_json, detected_flags_json,
+                 cpu_user_sec, cpu_sys_sec, build_phase_cpu_sec,
+                 peak_anon_commit_bytes, peak_total_mem_bytes,
+                 cgroup_memory_peak_bytes, peak_swap_bytes, peak_pids,
+                 attribution_source, telemetry_completeness,
+                 oom_killed, oom_attribution_source, preempted,
+                 exit_code, succeeded, retry_count, flaky_pass,
+                 pressure_band_at_start, host_mem_total_bytes, host_threads,
+                 finished_at, started_ms, finished_ms, peak_active_cores
+             ) VALUES (
+                 1, '/nix/store/cccccccccccccccccccccccccccccccc-bimodal-pkg-1.0.drv', 'bimodal-pkg', 'bimodal-pkg', '1.0',
+                 'parallel', 'default', 32,
+                 1, 1,
+                 100.0, '{\"buildPhase\":90.0,\"installPhase\":10.0}', '{}',
+                 1100.0, 24.0, 1011.6,
+                 4294967296, 4294967296,
+                 4831838208, 0, 32,
+                 'cgroup_v2', 'full',
+                 0, 'none', 0,
+                 0, 1, 0, 0,
+                 'green', 137438953472, 32,
+                 1700000100, 1700000000000, 1700000100000, NULL
+             )",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO pkg_profiles (
+                 pkg_key, sample_count, serial_sec, parallel_work_sec,
+                 peak_active_cores, max_useful_cores, updated_at
+             ) VALUES ('bimodal-pkg', 1, 66.9, 1059.5, 11.24, 15, 1700000100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO run_telemetry (
+                 run_id, t_ms, pressure_band, active_jobs,
+                 cores_used, core_budget, mem_avail_bytes, effective_ram_bytes,
+                 admit_budget_bytes, disk_swap_used, zram_used,
+                 psi_mem_some10, psi_mem_full10, psi_io_full10, cpu_busy_ratio
+             ) VALUES (
+                 1, 1700000010000, 'green', 1,
+                 32, 30, 107374182400, 100000000000,
+                 96000000000, 0, 0,
+                 0.0, 0.0, 0.0, 0.45
+             )",
+            [],
+        )
+        .unwrap();
+    }
+
+    let ro_err = Store::open_read_only(&v3_db).err().unwrap();
+    assert!(matches!(
+        ro_err,
+        pacer::store::StoreError::SchemaUpgradeRequired {
+            found: 3,
+            required: 4,
+        }
+    ));
+
+    let pacer_bin = env!("CARGO_BIN_EXE_pacer");
+    let status_out = StdCommand::new(pacer_bin)
+        .args(["status", "--json", "--state-db"])
+        .arg(&v3_db)
+        .output()
+        .unwrap();
+    assert!(
+        status_out.status.success(),
+        "v3 status CLI failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["profiled_packages"], 1);
+
+    // Schema is upgraded to v4 and false `max_useful_cores = 15` is cleared to `None`.
+    let store = Store::open(&v3_db).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 4);
+    let prof = store
+        .get_pkg_profile(&PkgKey::from("bimodal-pkg"))
+        .unwrap()
+        .expect("v3->v4 auto-upgrade must rebuild pkg_profiles");
+    assert_eq!(prof.max_useful_cores, None);
+
+    // Persist a v4 telemetry row carrying CPU PSI and non-build busy cores and verify `pacer trace`.
+    store
+        .insert_run_telemetry(&pacer::types::RunTelemetrySample {
+            run_id: 1,
+            timestamp_ms: 1_700_000_020_000,
+            pressure_band: PressureBand::Green,
+            active_jobs: 1,
+            cores_used: 30,
+            core_budget: 30,
+            mem_avail_bytes: 100 * pacer::types::GIB,
+            effective_ram_bytes: 94 * pacer::types::GIB,
+            admit_budget_bytes: 90 * pacer::types::GIB,
+            arc_size_bytes: None,
+            arc_reclaim_bytes: None,
+            disk_swap_used_bytes: 0,
+            zram_used_bytes: 0,
+            psi_mem_some10: 0.0,
+            psi_mem_full10: 0.0,
+            psi_io_full10: 0.0,
+            cpu_busy_ratio: Some(0.90),
+            psi_cpu_some10: Some(14.2),
+            user_psi_cpu_some10: Some(3.8),
+            system_psi_cpu_some10: Some(1.6),
+            non_build_busy_cores: Some(2.25),
+        })
+        .unwrap();
+    drop(store);
+
+    let trace_out = StdCommand::new(pacer_bin)
+        .args(["trace", "--latest", "--state-db"])
+        .arg(&v3_db)
+        .output()
+        .unwrap();
+    assert!(
+        trace_out.status.success(),
+        "v4 trace CLI failed: {}",
+        String::from_utf8_lossy(&trace_out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&trace_out.stdout).unwrap();
+    let events = parsed["traceEvents"].as_array().unwrap();
+    let cpu_psi_events: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["ph"] == "C" && e["name"] == "CPU PSI (%)")
+        .collect();
+    assert_eq!(
+        cpu_psi_events.len(),
+        1,
+        "only the populated v4 telemetry sample should emit CPU PSI (%)"
+    );
+    assert_eq!(cpu_psi_events[0]["args"]["psi_cpu_some10"], 14.2);
+    assert_eq!(cpu_psi_events[0]["args"]["user_psi_cpu_some10"], 3.8);
+    assert_eq!(cpu_psi_events[0]["args"]["system_psi_cpu_some10"], 1.6);
+
+    let non_build_events: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["ph"] == "C" && e["name"] == "Non-Build Busy Cores")
+        .collect();
+    assert_eq!(non_build_events.len(), 1);
+    assert_eq!(non_build_events[0]["args"]["non_build_busy_cores"], 2.25);
 }

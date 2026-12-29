@@ -19,7 +19,7 @@ pub const DEFAULT_TELEMETRY_KEEP_RUNS: usize = 20;
 pub const DEFAULT_LOG_RETENTION_DAYS: u64 = 30;
 pub const DEFAULT_LOG_KEEP_FILES: usize = 100;
 
-const BUILD_SAMPLE_COLS_V1: &str = "\
+const BUILD_SAMPLE_COLS: &str = "\
     sample_id, run_id, drv_path, pkg_key, pname, version, \
     assigned_mode, mode_source, assigned_cores, \
     concurrent_jobs_start, concurrent_jobs_max, \
@@ -33,44 +33,21 @@ const BUILD_SAMPLE_COLS_V1: &str = "\
     exit_code, succeeded, failure_class, failed_phase, \
     retry_count, flaky_pass, pressure_band_at_start, \
     mem_avail_at_start, host_mem_total_bytes, host_threads, finished_at, \
-    NULL, NULL, NULL, NULL";
-
-const BUILD_SAMPLE_COLS_V2: &str = "\
-    sample_id, run_id, drv_path, pkg_key, pname, version, \
-    assigned_mode, mode_source, assigned_cores, \
-    concurrent_jobs_start, concurrent_jobs_max, \
-    wall_sec, phase_durations_json, detected_flags_json, \
-    cpu_user_sec, cpu_sys_sec, build_phase_cpu_sec, \
-    peak_anon_commit_bytes, peak_total_mem_bytes, \
-    cgroup_memory_peak_bytes, peak_swap_bytes, peak_pids, \
-    io_read_bytes, io_write_bytes, \
-    attribution_source, telemetry_completeness, \
-    oom_killed, oom_attribution_source, preempted, \
-    exit_code, succeeded, failure_class, failed_phase, \
-    retry_count, flaky_pass, pressure_band_at_start, \
-    mem_avail_at_start, host_mem_total_bytes, host_threads, finished_at, \
-    started_ms, finished_ms, phase_timeline_json, log_path";
+    started_ms, finished_ms, phase_timeline_json, log_path, peak_active_cores";
 
 const RUN_TELEMETRY_COLS: &str = "\
     run_id, t_ms, pressure_band, active_jobs, cores_used, core_budget, \
     mem_avail_bytes, effective_ram_bytes, admit_budget_bytes, \
     arc_size_bytes, arc_reclaim_bytes, disk_swap_used, zram_used, \
-    psi_mem_some10, psi_mem_full10, psi_io_full10, cpu_busy_ratio";
-
-const fn build_sample_cols(schema_version: u32) -> &'static str {
-    if schema_version >= 2 {
-        BUILD_SAMPLE_COLS_V2
-    } else {
-        BUILD_SAMPLE_COLS_V1
-    }
-}
+    psi_mem_some10, psi_mem_full10, psi_io_full10, cpu_busy_ratio, \
+    psi_cpu_some10, user_psi_cpu_some10, system_psi_cpu_some10, non_build_busy_cores";
 
 const PKG_PROFILE_COLS: &str = "\
-    pkg_key, sample_count, ewma_wall_sec, \
+    pkg_key, sample_count, serial_sec, parallel_work_sec, \
+    peak_active_cores, max_useful_cores, \
     peak_commit_bytes, p95_peak_swap_bytes, \
     base_mem_bytes, mem_per_core_bytes, single_point_ref_cores, is_calibrated, \
-    build_parallelism_p50, core_efficiency, max_tested_cores, \
-    oversubscription_max, is_oversubscriber, \
+    max_tested_cores, oversubscription_max, is_oversubscriber, \
     observed_mode, observed_pgo, accelerator, \
     flaky_rate, consecutive_clean_passes, \
     oom_rate, last_oom_cores, last_oom_host_mem_bytes, \
@@ -88,6 +65,8 @@ pub enum StoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("database schema version {found} is newer than supported version {max_supported}")]
     UnsupportedSchemaVersion { found: u32, max_supported: u32 },
+    #[error("database schema version {found} requires upgrade to version {required}")]
+    SchemaUpgradeRequired { found: u32, required: u32 },
     #[error("database exists but is uninitialized (schema version 0)")]
     UninitializedSchema,
     #[error("corrupt enum value in database: {0}")]
@@ -132,14 +111,12 @@ pub fn default_db_path() -> PathBuf {
 
 pub struct Store {
     conn: Connection,
-    schema_version: u32,
     logs_dir: Option<PathBuf>,
 }
 
 /// Active SQLite write transaction for atomic multi-step store mutations (such as profile imports).
 pub struct StoreTx<'conn> {
     tx: Transaction<'conn>,
-    schema_version: u32,
 }
 
 impl StoreTx<'_> {
@@ -151,7 +128,7 @@ impl StoreTx<'_> {
         &self,
         pkg_key: &PkgKey,
     ) -> Result<Vec<BuildSample>, StoreError> {
-        list_all_samples_for_pkg_on(&self.tx, self.schema_version, pkg_key)
+        list_all_samples_for_pkg_on(&self.tx, pkg_key)
     }
 
     pub fn list_non_preempted_samples_for_pkg(
@@ -159,7 +136,7 @@ impl StoreTx<'_> {
         pkg_key: &PkgKey,
         limit: usize,
     ) -> Result<Vec<BuildSample>, StoreError> {
-        list_non_preempted_samples_for_pkg_on(&self.tx, self.schema_version, pkg_key, limit)
+        list_non_preempted_samples_for_pkg_on(&self.tx, pkg_key, limit)
     }
 
     pub fn insert_build_sample(&self, sample: &BuildSample) -> Result<i64, StoreError> {
@@ -200,7 +177,9 @@ impl Store {
     }
 
     /// Opens an existing SQLite store read-only without creating missing directories, DB files,
-    /// or mutating schema versions (supporting both v1 and v2 databases).
+    /// or mutating schema versions. Returns `Err(StoreError::SchemaUpgradeRequired)` when the
+    /// database is on an older schema version so callers can run an explicit in-place upgrade via
+    /// `Store::open`.
     ///
     /// Note: SQLite may create a `-shm` index file when opening a WAL-mode DB in a writable
     /// directory. If the directory is read-only and no active `-wal` file is present, this falls
@@ -220,9 +199,14 @@ impl Store {
         if ver == 0 {
             return Err(StoreError::UninitializedSchema);
         }
+        if ver < CURRENT_SCHEMA_VERSION {
+            return Err(StoreError::SchemaUpgradeRequired {
+                found: ver,
+                required: CURRENT_SCHEMA_VERSION,
+            });
+        }
         Ok(Some(Self {
             conn,
-            schema_version: ver,
             logs_dir: None,
         }))
     }
@@ -245,20 +229,13 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000i64)?;
-        let schema_version = run_migrations(&mut conn)?;
-        Ok(Self {
-            conn,
-            schema_version,
-            logs_dir,
-        })
+        run_migrations(&mut conn)?;
+        Ok(Self { conn, logs_dir })
     }
 
     pub fn begin_tx(&mut self) -> Result<StoreTx<'_>, StoreError> {
         let tx = self.conn.transaction()?;
-        Ok(StoreTx {
-            tx,
-            schema_version: self.schema_version,
-        })
+        Ok(StoreTx { tx })
     }
 
     pub fn schema_version(&self) -> Result<u32, StoreError> {
@@ -281,7 +258,6 @@ impl Store {
         now_unix: i64,
         logs_dir: Option<&Path>,
     ) -> Result<MaintenanceReport, StoreError> {
-        let schema_version = self.schema_version;
         let tx = self.conn.transaction()?;
         let crashed_runs = mark_stale_runs_crashed_on(&tx, now_unix)?;
         let pruned_samples = prune_old_samples_on(
@@ -290,16 +266,12 @@ impl Store {
             DEFAULT_RETENTION_DAYS,
             DEFAULT_MIN_SAMPLES_PER_PKG,
         )?;
-        let pruned_telemetry_rows = if schema_version >= 2 {
-            prune_run_telemetry_on(
-                &tx,
-                now_unix,
-                DEFAULT_TELEMETRY_RETENTION_DAYS,
-                DEFAULT_TELEMETRY_KEEP_RUNS,
-            )?
-        } else {
-            0
-        };
+        let pruned_telemetry_rows = prune_run_telemetry_on(
+            &tx,
+            now_unix,
+            DEFAULT_TELEMETRY_RETENTION_DAYS,
+            DEFAULT_TELEMETRY_KEEP_RUNS,
+        )?;
         tx.commit()?;
 
         let pruned_log_files = match logs_dir {
@@ -463,19 +435,14 @@ impl Store {
     where
         F: FnOnce(&[BuildSample]) -> PkgProfile,
     {
-        let schema_version = self.schema_version;
         let tx = self.conn.transaction()?;
         if let Some(state) = drv_state {
             upsert_drv_state_on(&tx, state)?;
         }
         insert_build_sample_on(&tx, sample)?;
         let updated_profile = if let Some(compute) = compute_profile {
-            let window = list_non_preempted_samples_for_pkg_on(
-                &tx,
-                schema_version,
-                &sample.pkg_key,
-                rolling_window,
-            )?;
+            let window =
+                list_non_preempted_samples_for_pkg_on(&tx, &sample.pkg_key, rolling_window)?;
             if window.is_empty() {
                 None
             } else {
@@ -495,9 +462,8 @@ impl Store {
         pkg_key: &PkgKey,
         limit: usize,
     ) -> Result<Vec<BuildSample>, StoreError> {
-        let cols = build_sample_cols(self.schema_version);
         let sql = format!(
-            "SELECT {cols}
+            "SELECT {BUILD_SAMPLE_COLS}
              FROM build_samples
              WHERE pkg_key = ?1
              ORDER BY finished_at DESC, sample_id DESC
@@ -519,7 +485,7 @@ impl Store {
         &self,
         pkg_key: &PkgKey,
     ) -> Result<Vec<BuildSample>, StoreError> {
-        list_all_samples_for_pkg_on(&self.conn, self.schema_version, pkg_key)
+        list_all_samples_for_pkg_on(&self.conn, pkg_key)
     }
 
     /// Queries only non-preempted samples so a burst of `CRITICAL` preemptions cannot starve
@@ -529,13 +495,12 @@ impl Store {
         pkg_key: &PkgKey,
         limit: usize,
     ) -> Result<Vec<BuildSample>, StoreError> {
-        list_non_preempted_samples_for_pkg_on(&self.conn, self.schema_version, pkg_key, limit)
+        list_non_preempted_samples_for_pkg_on(&self.conn, pkg_key, limit)
     }
 
     pub fn list_samples_for_run(&self, run_id: i64) -> Result<Vec<BuildSample>, StoreError> {
-        let cols = build_sample_cols(self.schema_version);
         let sql = format!(
-            "SELECT {cols}
+            "SELECT {BUILD_SAMPLE_COLS}
              FROM build_samples
              WHERE run_id = ?1
              ORDER BY finished_at ASC, sample_id ASC"
@@ -567,12 +532,14 @@ impl Store {
                      run_id, t_ms, pressure_band, active_jobs, cores_used, core_budget,
                      mem_avail_bytes, effective_ram_bytes, admit_budget_bytes,
                      arc_size_bytes, arc_reclaim_bytes, disk_swap_used, zram_used,
-                     psi_mem_some10, psi_mem_full10, psi_io_full10, cpu_busy_ratio
+                     psi_mem_some10, psi_mem_full10, psi_io_full10, cpu_busy_ratio,
+                     psi_cpu_some10, user_psi_cpu_some10, system_psi_cpu_some10, non_build_busy_cores
                  ) VALUES (
                      ?1, ?2, ?3, ?4, ?5, ?6,
                      ?7, ?8, ?9,
                      ?10, ?11, ?12, ?13,
-                     ?14, ?15, ?16, ?17
+                     ?14, ?15, ?16, ?17,
+                     ?18, ?19, ?20, ?21
                  )",
             )?;
             for sample in samples {
@@ -594,6 +561,10 @@ impl Store {
                     sanitize_f64(sample.psi_mem_full10),
                     sanitize_f64(sample.psi_io_full10),
                     sanitize_opt_f64(sample.cpu_busy_ratio),
+                    sanitize_opt_f64(sample.psi_cpu_some10),
+                    sanitize_opt_f64(sample.user_psi_cpu_some10),
+                    sanitize_opt_f64(sample.system_psi_cpu_some10),
+                    sanitize_opt_f64(sample.non_build_busy_cores),
                 ])?;
             }
         }
@@ -605,9 +576,6 @@ impl Store {
         &self,
         run_id: i64,
     ) -> Result<Vec<RunTelemetrySample>, StoreError> {
-        if self.schema_version < 2 {
-            return Ok(Vec::new());
-        }
         let sql = format!(
             "SELECT {RUN_TELEMETRY_COLS}
              FROM run_telemetry
@@ -629,9 +597,6 @@ impl Store {
         retention_days: u64,
         keep_newest_runs: usize,
     ) -> Result<usize, StoreError> {
-        if self.schema_version < 2 {
-            return Ok(0);
-        }
         prune_run_telemetry_on(&self.conn, now_unix, retention_days, keep_newest_runs)
     }
 
@@ -815,7 +780,7 @@ fn insert_build_sample_on(conn: &Connection, sample: &BuildSample) -> Result<i64
              exit_code, succeeded, failure_class, failed_phase,
              retry_count, flaky_pass, pressure_band_at_start,
              mem_avail_at_start, host_mem_total_bytes, host_threads, finished_at,
-             started_ms, finished_ms, phase_timeline_json, log_path
+             started_ms, finished_ms, phase_timeline_json, log_path, peak_active_cores
          ) VALUES (
              ?1, ?2, ?3, ?4, ?5,
              ?6, ?7, ?8,
@@ -830,7 +795,7 @@ fn insert_build_sample_on(conn: &Connection, sample: &BuildSample) -> Result<i64
              ?29, ?30, ?31, ?32,
              ?33, ?34, ?35,
              ?36, ?37, ?38, ?39,
-             ?40, ?41, ?42, ?43
+             ?40, ?41, ?42, ?43, ?44
          )",
         params![
             sample.run_id,
@@ -876,6 +841,7 @@ fn insert_build_sample_on(conn: &Connection, sample: &BuildSample) -> Result<i64
             sample.finished_ms,
             sample.phase_timeline_json.as_deref(),
             sample.log_path.as_deref(),
+            sanitize_opt_f64(sample.peak_active_cores),
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -883,12 +849,10 @@ fn insert_build_sample_on(conn: &Connection, sample: &BuildSample) -> Result<i64
 
 fn list_all_samples_for_pkg_on(
     conn: &Connection,
-    schema_version: u32,
     pkg_key: &PkgKey,
 ) -> Result<Vec<BuildSample>, StoreError> {
-    let cols = build_sample_cols(schema_version);
     let sql = format!(
-        "SELECT {cols}
+        "SELECT {BUILD_SAMPLE_COLS}
          FROM build_samples
          WHERE pkg_key = ?1
          ORDER BY finished_at DESC, sample_id DESC"
@@ -902,15 +866,13 @@ fn list_all_samples_for_pkg_on(
         .collect()
 }
 
-fn list_non_preempted_samples_for_pkg_on(
+pub(crate) fn list_non_preempted_samples_for_pkg_on(
     conn: &Connection,
-    schema_version: u32,
     pkg_key: &PkgKey,
     limit: usize,
 ) -> Result<Vec<BuildSample>, StoreError> {
-    let cols = build_sample_cols(schema_version);
     let sql = format!(
-        "SELECT {cols}
+        "SELECT {BUILD_SAMPLE_COLS}
          FROM build_samples
          WHERE pkg_key = ?1 AND preempted = 0
          ORDER BY finished_at DESC, sample_id DESC
@@ -936,40 +898,44 @@ fn delete_samples_for_pkg_on(conn: &Connection, pkg_key: &PkgKey) -> Result<usiz
     Ok(count)
 }
 
-fn upsert_pkg_profile_on(conn: &Connection, profile: &PkgProfile) -> Result<(), StoreError> {
+pub(crate) fn upsert_pkg_profile_on(
+    conn: &Connection,
+    profile: &PkgProfile,
+) -> Result<(), StoreError> {
     conn.execute(
         "INSERT INTO pkg_profiles (
-             pkg_key, sample_count, ewma_wall_sec,
+             pkg_key, sample_count, serial_sec, parallel_work_sec,
+             peak_active_cores, max_useful_cores,
              peak_commit_bytes, p95_peak_swap_bytes,
              base_mem_bytes, mem_per_core_bytes, single_point_ref_cores, is_calibrated,
-             build_parallelism_p50, core_efficiency, max_tested_cores,
-             oversubscription_max, is_oversubscriber,
+             max_tested_cores, oversubscription_max, is_oversubscriber,
              observed_mode, observed_pgo, accelerator,
              flaky_rate, consecutive_clean_passes,
              oom_rate, last_oom_cores, last_oom_host_mem_bytes,
              confidence, builds_since_mode_change, last_mode_change_at, updated_at
          ) VALUES (
-             ?1, ?2, ?3,
-             ?4, ?5,
-             ?6, ?7, ?8, ?9,
-             ?10, ?11, ?12,
-             ?13, ?14,
-             ?15, ?16, ?17,
-             ?18, ?19,
-             ?20, ?21, ?22,
-             ?23, ?24, ?25, ?26
+             ?1, ?2, ?3, ?4,
+             ?5, ?6,
+             ?7, ?8,
+             ?9, ?10, ?11, ?12,
+             ?13, ?14, ?15,
+             ?16, ?17, ?18,
+             ?19, ?20,
+             ?21, ?22, ?23,
+             ?24, ?25, ?26, ?27
          )
          ON CONFLICT(pkg_key) DO UPDATE SET
              sample_count = excluded.sample_count,
-             ewma_wall_sec = excluded.ewma_wall_sec,
+             serial_sec = excluded.serial_sec,
+             parallel_work_sec = excluded.parallel_work_sec,
+             peak_active_cores = excluded.peak_active_cores,
+             max_useful_cores = excluded.max_useful_cores,
              peak_commit_bytes = excluded.peak_commit_bytes,
              p95_peak_swap_bytes = excluded.p95_peak_swap_bytes,
              base_mem_bytes = excluded.base_mem_bytes,
              mem_per_core_bytes = excluded.mem_per_core_bytes,
              single_point_ref_cores = excluded.single_point_ref_cores,
              is_calibrated = excluded.is_calibrated,
-             build_parallelism_p50 = excluded.build_parallelism_p50,
-             core_efficiency = excluded.core_efficiency,
              max_tested_cores = excluded.max_tested_cores,
              oversubscription_max = excluded.oversubscription_max,
              is_oversubscriber = excluded.is_oversubscriber,
@@ -988,15 +954,16 @@ fn upsert_pkg_profile_on(conn: &Connection, profile: &PkgProfile) -> Result<(), 
         params![
             profile.pkg_key.as_str(),
             i64::from(profile.sample_count),
-            sanitize_f64(profile.ewma_wall_sec),
+            sanitize_f64(profile.serial_sec),
+            sanitize_f64(profile.parallel_work_sec),
+            sanitize_opt_f64(profile.peak_active_cores),
+            profile.max_useful_cores.map(i64::from),
             opt_u64_to_i64("peak_commit_bytes", profile.peak_commit_bytes)?,
             opt_u64_to_i64("p95_peak_swap_bytes", profile.p95_peak_swap_bytes)?,
             opt_u64_to_i64("base_mem_bytes", profile.base_mem_bytes)?,
             opt_u64_to_i64("mem_per_core_bytes", profile.mem_per_core_bytes)?,
             profile.single_point_ref_cores.map(i64::from),
             bool_to_int(profile.is_calibrated),
-            sanitize_opt_f64(profile.build_parallelism_p50),
-            sanitize_opt_f64(profile.core_efficiency),
             profile.max_tested_cores.map(i64::from),
             sanitize_opt_f64(profile.oversubscription_max),
             bool_to_int(profile.is_oversubscriber),
@@ -1045,12 +1012,14 @@ fn insert_run_telemetry_on(
              run_id, t_ms, pressure_band, active_jobs, cores_used, core_budget,
              mem_avail_bytes, effective_ram_bytes, admit_budget_bytes,
              arc_size_bytes, arc_reclaim_bytes, disk_swap_used, zram_used,
-             psi_mem_some10, psi_mem_full10, psi_io_full10, cpu_busy_ratio
+             psi_mem_some10, psi_mem_full10, psi_io_full10, cpu_busy_ratio,
+             psi_cpu_some10, user_psi_cpu_some10, system_psi_cpu_some10, non_build_busy_cores
          ) VALUES (
              ?1, ?2, ?3, ?4, ?5, ?6,
              ?7, ?8, ?9,
              ?10, ?11, ?12, ?13,
-             ?14, ?15, ?16, ?17
+             ?14, ?15, ?16, ?17,
+             ?18, ?19, ?20, ?21
          )",
         params![
             sample.run_id,
@@ -1070,6 +1039,10 @@ fn insert_run_telemetry_on(
             sanitize_f64(sample.psi_mem_full10),
             sanitize_f64(sample.psi_io_full10),
             sanitize_opt_f64(sample.cpu_busy_ratio),
+            sanitize_opt_f64(sample.psi_cpu_some10),
+            sanitize_opt_f64(sample.user_psi_cpu_some10),
+            sanitize_opt_f64(sample.system_psi_cpu_some10),
+            sanitize_opt_f64(sample.non_build_busy_cores),
         ],
     )?;
     Ok(())
@@ -1389,6 +1362,7 @@ struct RawBuildSampleRow {
     finished_ms: Option<i64>,
     phase_timeline_json: Option<String>,
     log_path: Option<String>,
+    peak_active_cores: Option<f64>,
 }
 
 impl RawBuildSampleRow {
@@ -1438,6 +1412,7 @@ impl RawBuildSampleRow {
             finished_ms: row.get(41)?,
             phase_timeline_json: row.get(42)?,
             log_path: row.get(43)?,
+            peak_active_cores: row.get(44)?,
         })
     }
 
@@ -1503,6 +1478,7 @@ impl RawBuildSampleRow {
             finished_ms: self.finished_ms,
             phase_timeline_json: self.phase_timeline_json,
             log_path: self.log_path,
+            peak_active_cores: self.peak_active_cores,
         })
     }
 }
@@ -1525,6 +1501,10 @@ struct RawRunTelemetryRow {
     psi_mem_full10: f64,
     psi_io_full10: f64,
     cpu_busy_ratio: Option<f64>,
+    psi_cpu_some10: Option<f64>,
+    user_psi_cpu_some10: Option<f64>,
+    system_psi_cpu_some10: Option<f64>,
+    non_build_busy_cores: Option<f64>,
 }
 
 impl RawRunTelemetryRow {
@@ -1547,6 +1527,10 @@ impl RawRunTelemetryRow {
             psi_mem_full10: row.get(14)?,
             psi_io_full10: row.get(15)?,
             cpu_busy_ratio: row.get(16)?,
+            psi_cpu_some10: row.get(17)?,
+            user_psi_cpu_some10: row.get(18)?,
+            system_psi_cpu_some10: row.get(19)?,
+            non_build_busy_cores: row.get(20)?,
         })
     }
 
@@ -1569,6 +1553,10 @@ impl RawRunTelemetryRow {
             psi_mem_full10: self.psi_mem_full10,
             psi_io_full10: self.psi_io_full10,
             cpu_busy_ratio: self.cpu_busy_ratio,
+            psi_cpu_some10: self.psi_cpu_some10,
+            user_psi_cpu_some10: self.user_psi_cpu_some10,
+            system_psi_cpu_some10: self.system_psi_cpu_some10,
+            non_build_busy_cores: self.non_build_busy_cores,
         })
     }
 }
@@ -1576,15 +1564,16 @@ impl RawRunTelemetryRow {
 struct RawPkgProfileRow {
     pkg_key: String,
     sample_count: i64,
-    ewma_wall_sec: f64,
+    serial_sec: f64,
+    parallel_work_sec: f64,
+    peak_active_cores: Option<f64>,
+    max_useful_cores: Option<i64>,
     peak_commit_bytes: Option<i64>,
     p95_peak_swap_bytes: Option<i64>,
     base_mem_bytes: Option<i64>,
     mem_per_core_bytes: Option<i64>,
     single_point_ref_cores: Option<i64>,
     is_calibrated: i64,
-    build_parallelism_p50: Option<f64>,
-    core_efficiency: Option<f64>,
     max_tested_cores: Option<i64>,
     oversubscription_max: Option<f64>,
     is_oversubscriber: i64,
@@ -1607,30 +1596,31 @@ impl RawPkgProfileRow {
         Ok(Self {
             pkg_key: row.get(0)?,
             sample_count: row.get(1)?,
-            ewma_wall_sec: row.get(2)?,
-            peak_commit_bytes: row.get(3)?,
-            p95_peak_swap_bytes: row.get(4)?,
-            base_mem_bytes: row.get(5)?,
-            mem_per_core_bytes: row.get(6)?,
-            single_point_ref_cores: row.get(7)?,
-            is_calibrated: row.get(8)?,
-            build_parallelism_p50: row.get(9)?,
-            core_efficiency: row.get(10)?,
-            max_tested_cores: row.get(11)?,
-            oversubscription_max: row.get(12)?,
-            is_oversubscriber: row.get(13)?,
-            observed_mode: row.get(14)?,
-            observed_pgo: row.get(15)?,
-            accelerator: row.get(16)?,
-            flaky_rate: row.get(17)?,
-            consecutive_clean_passes: row.get(18)?,
-            oom_rate: row.get(19)?,
-            last_oom_cores: row.get(20)?,
-            last_oom_host_mem_bytes: row.get(21)?,
-            confidence: row.get(22)?,
-            builds_since_mode_change: row.get(23)?,
-            last_mode_change_at: row.get(24)?,
-            updated_at: row.get(25)?,
+            serial_sec: row.get(2)?,
+            parallel_work_sec: row.get(3)?,
+            peak_active_cores: row.get(4)?,
+            max_useful_cores: row.get(5)?,
+            peak_commit_bytes: row.get(6)?,
+            p95_peak_swap_bytes: row.get(7)?,
+            base_mem_bytes: row.get(8)?,
+            mem_per_core_bytes: row.get(9)?,
+            single_point_ref_cores: row.get(10)?,
+            is_calibrated: row.get(11)?,
+            max_tested_cores: row.get(12)?,
+            oversubscription_max: row.get(13)?,
+            is_oversubscriber: row.get(14)?,
+            observed_mode: row.get(15)?,
+            observed_pgo: row.get(16)?,
+            accelerator: row.get(17)?,
+            flaky_rate: row.get(18)?,
+            consecutive_clean_passes: row.get(19)?,
+            oom_rate: row.get(20)?,
+            last_oom_cores: row.get(21)?,
+            last_oom_host_mem_bytes: row.get(22)?,
+            confidence: row.get(23)?,
+            builds_since_mode_change: row.get(24)?,
+            last_mode_change_at: row.get(25)?,
+            updated_at: row.get(26)?,
         })
     }
 
@@ -1638,7 +1628,10 @@ impl RawPkgProfileRow {
         Ok(PkgProfile {
             pkg_key: PkgKey(self.pkg_key),
             sample_count: i64_to_u32("sample_count", self.sample_count)?,
-            ewma_wall_sec: self.ewma_wall_sec,
+            serial_sec: self.serial_sec,
+            parallel_work_sec: self.parallel_work_sec,
+            peak_active_cores: self.peak_active_cores,
+            max_useful_cores: opt_i64_to_u16("max_useful_cores", self.max_useful_cores)?,
             peak_commit_bytes: opt_i64_to_u64("peak_commit_bytes", self.peak_commit_bytes)?,
             p95_peak_swap_bytes: opt_i64_to_u64("p95_peak_swap_bytes", self.p95_peak_swap_bytes)?,
             base_mem_bytes: opt_i64_to_u64("base_mem_bytes", self.base_mem_bytes)?,
@@ -1648,8 +1641,6 @@ impl RawPkgProfileRow {
                 self.single_point_ref_cores,
             )?,
             is_calibrated: self.is_calibrated != 0,
-            build_parallelism_p50: self.build_parallelism_p50,
-            core_efficiency: self.core_efficiency,
             max_tested_cores: opt_i64_to_u16("max_tested_cores", self.max_tested_cores)?,
             oversubscription_max: self.oversubscription_max,
             is_oversubscriber: self.is_oversubscriber != 0,
@@ -1740,6 +1731,7 @@ mod tests {
                 r#"[{"phase":"unpackPhase","start_ms":1000,"dur_ms":2100}]"#.into(),
             ),
             log_path: None,
+            peak_active_cores: Some(14.5),
         }
     }
 
@@ -1918,6 +1910,7 @@ mod tests {
         assert_eq!(by_pkg[0].host_mem_total_bytes, Some(256 * GIB));
         assert_eq!(by_pkg[0].host_threads, Some(32));
         assert_eq!(by_pkg[0].attribution_source, AttributionSource::CgroupV2);
+        assert_eq!(by_pkg[0].peak_active_cores, Some(14.5));
 
         let by_run = store.list_samples_for_run(run_id).unwrap();
         assert_eq!(by_run.len(), 1);
@@ -1925,15 +1918,16 @@ mod tests {
         let profile = PkgProfile {
             pkg_key: PkgKey::from("chromium"),
             sample_count: 4,
-            ewma_wall_sec: 1200.0,
+            serial_sec: 120.0,
+            parallel_work_sec: 17_280.0,
+            peak_active_cores: Some(14.5),
+            max_useful_cores: None,
             peak_commit_bytes: Some(26 * GIB),
             p95_peak_swap_bytes: Some(2 * GIB),
             base_mem_bytes: Some(4 * GIB),
             mem_per_core_bytes: Some(2 * GIB),
             single_point_ref_cores: Some(16),
             is_calibrated: true,
-            build_parallelism_p50: Some(14.5),
-            core_efficiency: Some(0.91),
             max_tested_cores: Some(16),
             oversubscription_max: Some(1.4),
             is_oversubscriber: false,
@@ -2078,15 +2072,203 @@ mod tests {
             psi_mem_full10: 0.1,
             psi_io_full10: 2.5,
             cpu_busy_ratio: Some(0.62),
+            psi_cpu_some10: Some(3.1),
+            user_psi_cpu_some10: Some(0.45),
+            system_psi_cpu_some10: Some(0.2),
+            non_build_busy_cores: Some(1.8),
         }
     }
 
     #[test]
-    fn migrates_v1_database_in_place_and_supports_v1_read_only_access() {
+    fn migrates_v2_database_in_place_rebuilds_pkg_profiles_and_flags_ro_upgrade() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy_v2.db");
+
+        // Build an authentic schema v2 database from 0001_init.sql + 0002_trace_and_logs.sql.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(include_str!("../../migrations/0001_init.sql"))
+                .unwrap();
+            conn.execute_batch(include_str!("../../migrations/0002_trace_and_logs.sql"))
+                .unwrap();
+            conn.pragma_update(None, "user_version", 2u32).unwrap();
+            conn.execute(
+                "INSERT INTO runs (flake_ref, target_host, action, top_drv, started_at, finished_at, outcome)
+                 VALUES ('.#workstation', NULL, 'build', '/nix/store/00000000000000000000000000000000-top.drv', 1000, 1100, 'succeeded')",
+                [],
+            )
+            .unwrap();
+            // Insert a multi-core full sample (c=16, wall=100s, cpu=1100s -> serial ~ 33.3s, par ~ 1066.7s),
+            // a non-saturated low-scaling sample (c=10, wall=50s, cpu=52s), a log_only sample,
+            // a preempted sample, and a FOD sample (which must NOT appear in pkg_profiles).
+            conn.execute(
+                "INSERT INTO build_samples (
+                     run_id, drv_path, pkg_key, pname, version,
+                     assigned_mode, mode_source, assigned_cores,
+                     concurrent_jobs_start, concurrent_jobs_max,
+                     wall_sec, phase_durations_json, detected_flags_json,
+                     cpu_user_sec, cpu_sys_sec, build_phase_cpu_sec,
+                     peak_anon_commit_bytes, peak_total_mem_bytes,
+                     attribution_source, telemetry_completeness,
+                     oom_killed, oom_attribution_source, preempted,
+                     exit_code, succeeded, retry_count, flaky_pass,
+                     pressure_band_at_start, host_mem_total_bytes, host_threads, finished_at
+                 ) VALUES
+                 (
+                     1, '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-cmake-app-1.0.drv', 'cmake-app', 'cmake-app', '1.0',
+                     'parallel', 'default', 16,
+                     1, 1,
+                     100.0, '{\"buildPhase\":95.0}', '{}',
+                     1050.0, 50.0, 1080.0,
+                     4294967296, 4294967296,
+                     'cgroup_v2', 'full',
+                     0, 'none', 0,
+                     0, 1, 0, 0,
+                     'green', 137438953472, 32, 1080
+                 ),
+                 (
+                     1, '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-wheel-pkg-1.0.drv', 'wheel-pkg', 'wheel-pkg', '1.0',
+                     'parallel', 'default', 10,
+                     1, 1,
+                     50.0, '{\"buildPhase\":48.0}', '{}',
+                     50.0, 2.0, 51.0,
+                     536870912, 536870912,
+                     'cgroup_v2', 'full',
+                     0, 'none', 0,
+                     0, 1, 0, 0,
+                     'green', 137438953472, 32, 1090
+                 ),
+                 (
+                     1, '/nix/store/cccccccccccccccccccccccccccccccc-logonly-app-1.0.drv', 'logonly-app', 'logonly-app', '1.0',
+                     'parallel', 'default', 8,
+                     1, 1,
+                     40.0, '{\"unpackPhase\":4.0,\"buildPhase\":36.0}', '{}',
+                     NULL, NULL, NULL,
+                     NULL, NULL,
+                     'log_only', 'log_only',
+                     0, 'none', 0,
+                     0, 1, 0, 0,
+                     'green', 137438953472, 32, 1095
+                 ),
+                 (
+                     1, '/nix/store/dddddddddddddddddddddddddddddddd-source-1.0.drv', 'fod:source', 'source', '1.0',
+                     'fetch', 'heuristic', 1,
+                     1, 1,
+                     12.0, '{}', '{}',
+                     NULL, NULL, NULL,
+                     NULL, NULL,
+                     'log_only', 'wall_only',
+                     0, 'none', 0,
+                     0, 1, 0, 0,
+                     'green', 137438953472, 32, 1096
+                 )",
+                [],
+            )
+            .unwrap();
+            // Stale v2 pkg_profiles row that must be dropped and rebuilt cleanly.
+            conn.execute(
+                "INSERT INTO pkg_profiles (pkg_key, sample_count, ewma_wall_sec, updated_at)
+                 VALUES ('zombie-stale', 1, 99.0, 900)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Opening strictly read-only on v2 returns SchemaUpgradeRequired instead of running legacy shims.
+        let ro_err = Store::open_read_only(&db_path).err().unwrap();
+        assert!(matches!(
+            ro_err,
+            StoreError::SchemaUpgradeRequired {
+                found: 2,
+                required: CURRENT_SCHEMA_VERSION,
+            }
+        ));
+
+        // Opening read-write migrates v2 -> v4 atomically, preserving samples and rebuilding pkg_profiles.
+        let mut store = Store::open(&db_path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+
+        let all_samples = store.list_samples_for_run(1).unwrap();
+        assert_eq!(all_samples.len(), 4);
+        assert_eq!(all_samples[0].peak_active_cores, None);
+
+        // Stale v2 row without samples is gone; fod:source is excluded; 3 real profiles are rebuilt.
+        assert!(
+            store
+                .get_pkg_profile(&PkgKey::from("zombie-stale"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_pkg_profile(&PkgKey::from("fod:source"))
+                .unwrap()
+                .is_none()
+        );
+
+        let cmake = store
+            .get_pkg_profile(&PkgKey::from("cmake-app"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cmake.sample_count, 1);
+        assert!((cmake.est_wall_sec_at(16) - 100.0).abs() < 1e-6);
+        assert!(cmake.parallel_work_sec > 1000.0);
+        // Fallback build_par = 1080/95 = 11.37 >= 0.70 * 16 (11.2) => saturated => max_useful_cores = None.
+        assert_eq!(cmake.max_useful_cores, None);
+        assert_eq!(cmake.peak_commit_bytes, Some(4 * GIB));
+        assert_eq!(cmake.updated_at, 1080);
+
+        // Legacy v2 samples have peak_active_cores = NULL, so max_useful_cores stays None (never
+        // inferred from whole-build average parallelism), while timing still predicts accurately.
+        let wheel = store
+            .get_pkg_profile(&PkgKey::from("wheel-pkg"))
+            .unwrap()
+            .unwrap();
+        assert!((wheel.serial_sec + wheel.parallel_work_sec / 10.0 - 50.0).abs() < 1e-6);
+        assert_eq!(wheel.max_useful_cores, None);
+        assert!((wheel.est_wall_sec_at(10) - 50.0).abs() < 1e-6);
+        assert!((wheel.est_wall_sec_at(2) - 50.8889).abs() < 0.01);
+
+        let logonly = store
+            .get_pkg_profile(&PkgKey::from("logonly-app"))
+            .unwrap()
+            .unwrap();
+        assert!((logonly.est_wall_sec_at(8) - 40.0).abs() < 1e-6);
+        assert_eq!(logonly.max_useful_cores, None);
+
+        // Read-only access now succeeds cleanly on the upgraded v3 DB.
+        let ro = Store::open_read_only(&db_path).unwrap().unwrap();
+        assert_eq!(ro.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(ro.list_all_pkg_profiles().unwrap().len(), 3);
+
+        // New v3 samples with peak_active_cores and telemetry persist cleanly.
+        let mut v3_sample = sample_fixture("modern", Some(1), 1200);
+        v3_sample.log_path = Some("/tmp/run-1-modern.log".into());
+        v3_sample.peak_active_cores = Some(15.2);
+        store.insert_build_sample(&v3_sample).unwrap();
+        store
+            .insert_run_telemetry_batch(&[telemetry_fixture(1, 1_050_000, PressureBand::Green)])
+            .unwrap();
+
+        let modern_samples = store
+            .list_samples_for_pkg(&PkgKey::from("modern"), 10)
+            .unwrap();
+        assert_eq!(modern_samples.len(), 1);
+        assert_eq!(
+            modern_samples[0].log_path.as_deref(),
+            Some("/tmp/run-1-modern.log")
+        );
+        assert_eq!(modern_samples[0].peak_active_cores, Some(15.2));
+        let tel = store.list_telemetry_for_run(1).unwrap();
+        assert_eq!(tel.len(), 1);
+        assert_eq!(tel[0].cores_used, 16);
+    }
+
+    #[test]
+    fn migrates_v1_database_through_v3_cleanly() {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("legacy_v1.db");
 
-        // Build an authentic schema v1 database directly from 0001_init.sql.
         {
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch(include_str!("../../migrations/0001_init.sql"))
@@ -2123,45 +2305,180 @@ mod tests {
             .unwrap();
         }
 
-        // Opening strictly read-only must succeed on v1 without migrating or failing on missing v2 cols.
+        let ro_err = Store::open_read_only(&db_path).err().unwrap();
+        assert!(matches!(
+            ro_err,
+            StoreError::SchemaUpgradeRequired {
+                found: 1,
+                required: CURRENT_SCHEMA_VERSION,
+            }
+        ));
+
+        let store = Store::open(&db_path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        let samples = store.list_samples_for_run(1).unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].wall_sec, 42.5);
+        assert_eq!(samples[0].started_ms, None);
+        assert_eq!(samples[0].peak_active_cores, None);
+        let prof = store
+            .get_pkg_profile(&PkgKey::from("legacy"))
+            .unwrap()
+            .unwrap();
+        assert!((prof.est_wall_sec_at(8) - 42.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn migrates_v3_database_to_v4_heals_legacy_max_useful_cores_and_roundtrips_cpu_telemetry() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy_v3.db");
+
         {
-            let ro = Store::open_read_only(&db_path).unwrap().unwrap();
-            assert_eq!(ro.schema_version().unwrap(), 1);
-            let samples = ro.list_samples_for_run(1).unwrap();
-            assert_eq!(samples.len(), 1);
-            assert_eq!(samples[0].pkg_key.as_str(), "legacy");
-            assert_eq!(samples[0].started_ms, None);
-            assert_eq!(samples[0].finished_ms, None);
-            assert_eq!(samples[0].phase_timeline_json, None);
-            assert_eq!(samples[0].log_path, None);
-            assert!(ro.list_telemetry_for_run(1).unwrap().is_empty());
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(include_str!("../../migrations/0001_init.sql"))
+                .unwrap();
+            conn.execute_batch(include_str!("../../migrations/0002_trace_and_logs.sql"))
+                .unwrap();
+            conn.execute_batch(include_str!(
+                "../../migrations/0003_smart_core_allocation.sql"
+            ))
+            .unwrap();
+            conn.pragma_update(None, "user_version", 3u32).unwrap();
+            conn.execute(
+                "INSERT INTO runs (flake_ref, target_host, action, top_drv, started_at, finished_at, outcome)
+                 VALUES ('.#workstation', NULL, 'build', '/nix/store/00000000000000000000000000000000-top.drv', 2000, 3000, 'succeeded')",
+                [],
+            )
+            .unwrap();
+            // Pre-existing v3 run_telemetry row (lacking the 4 new v4 columns).
+            conn.execute(
+                "INSERT INTO run_telemetry (
+                     run_id, t_ms, pressure_band, active_jobs, cores_used, core_budget,
+                     mem_avail_bytes, effective_ram_bytes, admit_budget_bytes,
+                     arc_size_bytes, arc_reclaim_bytes, disk_swap_used, zram_used,
+                     psi_mem_some10, psi_mem_full10, psi_io_full10, cpu_busy_ratio
+                 ) VALUES (
+                     1, 2000000, 'green', 2, 16, 28,
+                     68719476736, 68719476736, 53687091200,
+                     NULL, NULL, 0, 0,
+                     0.0, 0.0, 0.0, 0.50
+                 )",
+                [],
+            )
+            .unwrap();
+            // 1) Legacy v2 bimodal sample (peak_active_cores = NULL, c=32, avg_par=11.24)
+            //    paired with a falsely capped v3 pkg_profiles row (max_useful_cores = 15).
+            // 2) Measured v3 sample (peak_active_cores = 4.2 at 16c) whose cap (6) MUST remain.
+            conn.execute(
+                "INSERT INTO build_samples (
+                     run_id, drv_path, pkg_key, pname, version,
+                     assigned_mode, mode_source, assigned_cores,
+                     concurrent_jobs_start, concurrent_jobs_max,
+                     wall_sec, phase_durations_json, detected_flags_json,
+                     cpu_user_sec, cpu_sys_sec, build_phase_cpu_sec,
+                     peak_anon_commit_bytes, peak_total_mem_bytes,
+                     attribution_source, telemetry_completeness,
+                     oom_killed, oom_attribution_source, preempted,
+                     exit_code, succeeded, retry_count, flaky_pass,
+                     pressure_band_at_start, host_mem_total_bytes, host_threads, finished_at,
+                     peak_active_cores
+                 ) VALUES
+                 (
+                     1, '/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bimodal-1.0.drv', 'bimodal-app', 'bimodal-app', '1.0',
+                     'parallel', 'default', 32,
+                     1, 1,
+                     1000.0, '{\"buildPhase\":1000.0}', '{}',
+                     10800.0, 440.0, 11240.0,
+                     8589934592, 8589934592,
+                     'cgroup_v2', 'full',
+                     0, 'none', 0,
+                     0, 1, 0, 0,
+                     'green', 137438953472, 32, 2900,
+                     NULL
+                 ),
+                 (
+                     1, '/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-measured-1.0.drv', 'measured-cap', 'measured-cap', '1.0',
+                     'parallel', 'default', 16,
+                     1, 1,
+                     120.0, '{\"buildPhase\":115.0}', '{}',
+                     380.0, 20.0, 400.0,
+                     2147483648, 2147483648,
+                     'cgroup_v2', 'full',
+                     0, 'none', 0,
+                     0, 1, 0, 0,
+                     'green', 137438953472, 32, 2950,
+                     4.2
+                 )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pkg_profiles (
+                     pkg_key, sample_count, serial_sec, parallel_work_sec,
+                     peak_active_cores, max_useful_cores, updated_at
+                 ) VALUES
+                 ('bimodal-app', 1, 669.0, 10590.0, 11.24, 15, 2900),
+                 ('measured-cap', 1, 100.0, 320.0, 4.2, 6, 2950)",
+                [],
+            )
+            .unwrap();
         }
 
-        // Opening read-write migrates v1 -> v2 safely in place while preserving existing rows.
+        let ro_err = Store::open_read_only(&db_path).err().unwrap();
+        assert!(matches!(
+            ro_err,
+            StoreError::SchemaUpgradeRequired {
+                found: 3,
+                required: CURRENT_SCHEMA_VERSION,
+            }
+        ));
+
         let mut store = Store::open(&db_path).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
-        let legacy_samples = store.list_samples_for_run(1).unwrap();
-        assert_eq!(legacy_samples.len(), 1);
-        assert_eq!(legacy_samples[0].wall_sec, 42.5);
-        assert_eq!(legacy_samples[0].started_ms, None);
 
-        // New v2 rows and telemetry now persist cleanly on the migrated DB.
-        let mut v2_sample = sample_fixture("modern", Some(1), 1200);
-        v2_sample.log_path = Some("/tmp/run-1-modern.log".into());
-        store.insert_build_sample(&v2_sample).unwrap();
-        store
-            .insert_run_telemetry_batch(&[telemetry_fixture(1, 1_050_000, PressureBand::Green)])
+        // Legacy unmeasured cap self-heals to None while measured v3 cap stays Some(6).
+        let bimodal = store
+            .get_pkg_profile(&PkgKey::from("bimodal-app"))
+            .unwrap()
             .unwrap();
+        assert_eq!(bimodal.max_useful_cores, None);
+        assert!((bimodal.peak_active_cores.unwrap() - 11.24).abs() < 1e-6);
 
-        let all_samples = store.list_samples_for_run(1).unwrap();
-        assert_eq!(all_samples.len(), 2);
-        assert_eq!(
-            all_samples[1].log_path.as_deref(),
-            Some("/tmp/run-1-modern.log")
-        );
+        let measured = store
+            .get_pkg_profile(&PkgKey::from("measured-cap"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(measured.max_useful_cores, Some(6));
+
+        // Pre-existing v3 telemetry row reads back with NULL -> None for all 4 v4 columns.
+        let initial_tel = store.list_telemetry_for_run(1).unwrap();
+        assert_eq!(initial_tel.len(), 1);
+        assert_eq!(initial_tel[0].psi_cpu_some10, None);
+        assert_eq!(initial_tel[0].user_psi_cpu_some10, None);
+        assert_eq!(initial_tel[0].system_psi_cpu_some10, None);
+        assert_eq!(initial_tel[0].non_build_busy_cores, None);
+
+        // Roundtrip populated v4 CPU telemetry rows via both single and batch insert (with NaN sanitization).
+        let row_single = telemetry_fixture(1, 2_005_000, PressureBand::Green);
+        store.insert_run_telemetry(&row_single).unwrap();
+
+        let mut row_batch = telemetry_fixture(1, 2_010_000, PressureBand::Yellow);
+        row_batch.psi_cpu_some10 = Some(8.75);
+        row_batch.user_psi_cpu_some10 = Some(1.25);
+        row_batch.system_psi_cpu_some10 = Some(f64::NAN);
+        row_batch.non_build_busy_cores = Some(3.4);
+        store.insert_run_telemetry_batch(&[row_batch]).unwrap();
+
         let tel = store.list_telemetry_for_run(1).unwrap();
-        assert_eq!(tel.len(), 1);
-        assert_eq!(tel[0].cores_used, 16);
+        assert_eq!(tel.len(), 3);
+        assert_eq!(tel[1].psi_cpu_some10, Some(3.1));
+        assert_eq!(tel[1].user_psi_cpu_some10, Some(0.45));
+        assert_eq!(tel[1].system_psi_cpu_some10, Some(0.2));
+        assert_eq!(tel[1].non_build_busy_cores, Some(1.8));
+        assert_eq!(tel[2].psi_cpu_some10, Some(8.75));
+        assert_eq!(tel[2].user_psi_cpu_some10, Some(1.25));
+        assert_eq!(tel[2].system_psi_cpu_some10, None);
+        assert_eq!(tel[2].non_build_busy_cores, Some(3.4));
     }
 
     #[test]
@@ -2318,15 +2635,16 @@ mod tests {
                 Some(|window: &[BuildSample]| PkgProfile {
                     pkg_key: PkgKey::from("atomic"),
                     sample_count: window.len() as u32,
-                    ewma_wall_sec: window[0].wall_sec,
+                    serial_sec: 42.5,
+                    parallel_work_sec: 4800.0,
+                    peak_active_cores: window[0].peak_active_cores,
+                    max_useful_cores: None,
                     peak_commit_bytes: window[0].peak_total_mem_bytes,
                     p95_peak_swap_bytes: window[0].peak_swap_bytes,
                     base_mem_bytes: None,
                     mem_per_core_bytes: None,
                     single_point_ref_cores: Some(window[0].assigned_cores),
                     is_calibrated: false,
-                    build_parallelism_p50: None,
-                    core_efficiency: None,
                     max_tested_cores: Some(window[0].assigned_cores),
                     oversubscription_max: None,
                     is_oversubscriber: false,

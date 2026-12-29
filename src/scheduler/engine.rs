@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,31 +9,38 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
 
-use crate::config::matcher::{PolicyMatcher, detect_fod, is_empirical_applicable};
+use crate::config::matcher::{
+    PolicyMatcher, detect_fod, is_empirical_applicable, profile_disqualifies_lightweight,
+};
 use crate::config::policy::PolicyConfig;
 use crate::control::admission::{
-    AdmissionCandidate, AdmissionConfig, AdmissionController, sample_ram_commit_bytes,
+    AdmissionConfig, AdmissionController, LaunchCandidate, PlannedLaunch, sample_ram_commit_bytes,
 };
 use crate::control::drain::{DEFAULT_GIANT_WAIT_SEC, DrainController, TopReadyJob};
-use crate::control::sizer::{SizerCandidate, effective_admit_mem_bytes, resolve_core_bounds};
+use crate::control::sizer::{
+    SizerCandidate, effective_admit_mem_bytes, min_parallel_cores, pool_min_parallel_cores,
+    resolve_core_bounds,
+};
 use crate::dag::graph::{BuildDag, DagNode, DagStats};
 use crate::nix::gcroot::{GcRootGuard, allocate_link_path};
 use crate::probe::host_thread_count;
-use crate::profiler::aggregator::{ROLLING_WINDOW, aggregate_profile, is_build_phase};
+use crate::profiler::aggregator::{
+    ROLLING_WINDOW, aggregate_profile_with_fallback, is_build_phase, should_reprobe_parallelism,
+};
 use crate::profiler::identity::pkg_key;
 use crate::scheduler::classify::{
     FailureInput, active_phase_tail, classify_failure_report, classify_to_dag_spec,
-    detect_parallel_make_race,
+    detect_parallel_make_race, resolve_node_timing,
 };
 use crate::scheduler::retry::{RetryDecision, RetryDecisionInput, decide_retry};
 use crate::store::db::Store;
 use crate::types::{
-    ActivateAction, ActiveBuild, ActiveBuildSummary, AdmissionDecision, AttributionSource,
-    BuildCancel, BuildMetrics, BuildOutcome, BuildRequest, BuildSample, CgroupSample,
-    CgroupSummary, CgroupTarget, DaemonConfig, DeferReason, DetectedFlags, DrainTarget, DrvMeta,
-    DrvPath, DrvStateRecord, DrvStateStatus, DryRunPlan, FailureClass, FailureReport,
-    HostCapabilities, NixBackend, NixPassthroughArgs, NodeState, OomAttributionSource, PhaseSpan,
-    PkgKey, PkgProfile, RunOutcome, RunTelemetrySample, ScheduleMode, StorePath, SystemProbe,
+    ActivateAction, ActiveBuild, ActiveBuildSummary, AttributionSource, BuildCancel, BuildKind,
+    BuildMetrics, BuildOutcome, BuildRequest, BuildSample, CgroupSample, CgroupSummary,
+    CgroupTarget, DaemonConfig, DeferReason, DetectedFlags, DrainTarget, DrvMeta, DrvPath,
+    DrvStateRecord, DrvStateStatus, DryRunPlan, FailureClass, FailureReport, HostCapabilities,
+    ModeSource, NixBackend, NixPassthroughArgs, NodeState, OomAttributionSource, PhaseSpan, PkgKey,
+    PkgProfile, RunOutcome, RunTelemetrySample, ScheduleMode, StorePath, SystemProbe,
     SystemSnapshot, TelemetryCompleteness, UiEvent, UiSink, UiSnapshot, WorkerEvent, unix_now_ms,
     unix_now_secs,
 };
@@ -49,6 +56,9 @@ const WORKER_EVENT_CHANNEL_CAPACITY: usize = 256;
 const KERNEL_OOM_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const TELEMETRY_FLUSH_BATCH_SIZE: usize = 10;
 const MAX_FILENAME_COMPONENT_LEN: usize = 64;
+const PEAK_ACTIVE_CORES_WINDOW_SEC: f64 = 2.0;
+const PEAK_ACTIVE_CORES_MIN_SPAN_SEC: f64 = 1.0;
+const PEAK_ACTIVE_CORES_MIN_PUSH_GAP_SEC: f64 = 0.05;
 
 const CANONICAL_NIX_PHASES: &[&str] = &[
     "unpackPhase",
@@ -156,7 +166,10 @@ pub fn build_planned_dag(
         specs.insert(drv.clone(), spec);
     }
 
-    let mut dag = BuildDag::new(&plan.to_build, &metas, specs, Some(top_drv))
+    let green_budget = matcher
+        .budgets()
+        .resolved_green_cores(caps.host_threads.max(1));
+    let mut dag = BuildDag::new(&plan.to_build, &metas, specs, Some(top_drv), green_budget)
         .context("failed to construct build DAG")?;
 
     if let Some(db) = store {
@@ -304,6 +317,7 @@ struct RunningBuildTracker {
     started_at: TokioInstant,
     started_unix: i64,
     started_ms: i64,
+    host_threads: u16,
     slice_oom_kills_at_start: Option<u64>,
     preempted: bool,
     seen_cgroup_v2: bool,
@@ -323,9 +337,12 @@ struct RunningBuildTracker {
     completed_phase_spans: Vec<PhaseSpan>,
     build_phase_cpu_sec: f64,
     prev_total_cpu_sec: f64,
+    cpu_window: VecDeque<(f64, f64)>,
+    peak_active_cores: Option<f64>,
 }
 
 impl RunningBuildTracker {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         drv_path: DrvPath,
         pkg_key: PkgKey,
@@ -333,6 +350,7 @@ impl RunningBuildTracker {
         out_link: Option<PathBuf>,
         started_unix: i64,
         started_ms: i64,
+        host_threads: u16,
         slice_oom_kills_at_start: Option<u64>,
     ) -> Self {
         let drv_hash = drv_path.hash_part().unwrap_or_default().to_owned();
@@ -345,6 +363,7 @@ impl RunningBuildTracker {
             started_at: TokioInstant::now(),
             started_unix,
             started_ms,
+            host_threads: host_threads.max(1),
             slice_oom_kills_at_start,
             preempted: false,
             seen_cgroup_v2: false,
@@ -364,6 +383,8 @@ impl RunningBuildTracker {
             completed_phase_spans: Vec::new(),
             build_phase_cpu_sec: 0.0,
             prev_total_cpu_sec: 0.0,
+            cpu_window: VecDeque::new(),
+            peak_active_cores: None,
         }
     }
 
@@ -429,7 +450,7 @@ impl RunningBuildTracker {
         synthesize_phase_timeline_from_durations(self.started_ms, phase_durations)
     }
 
-    fn record_sample(&mut self, sample: &CgroupSample) {
+    fn record_sample(&mut self, sample: &CgroupSample, elapsed_sec: f64) {
         let stats = &sample.stats;
         // Ignore zero-activity unpopulated cgroup snapshots (e.g. leftover empty cgroups before
         // the real build cgroup appears) so they never pollute peak RAM or attribution.
@@ -448,12 +469,25 @@ impl RunningBuildTracker {
             AttributionSource::LogOnly => {}
         }
 
-        let total_cpu = (stats.cpu_user_sec + stats.cpu_sys_sec).max(0.0);
-        let delta = (total_cpu - self.prev_total_cpu_sec).max(0.0);
+        let raw_total_cpu = stats.cpu_user_sec + stats.cpu_sys_sec;
+        let total_cpu = if raw_total_cpu.is_finite() && raw_total_cpu > 0.0 {
+            raw_total_cpu
+        } else {
+            0.0
+        };
+        let monotonic_cpu = self.prev_total_cpu_sec.max(total_cpu);
+        let delta = (monotonic_cpu - self.prev_total_cpu_sec).max(0.0);
         if is_build_phase(self.current_phase.as_deref()) {
             self.build_phase_cpu_sec += delta;
         }
-        self.prev_total_cpu_sec = self.prev_total_cpu_sec.max(total_cpu);
+        self.prev_total_cpu_sec = monotonic_cpu;
+
+        if sample.source != AttributionSource::LogOnly
+            && elapsed_sec.is_finite()
+            && elapsed_sec >= 0.0
+        {
+            self.update_peak_active_cores(elapsed_sec, monotonic_cpu);
+        }
 
         self.peak_anon_commit_bytes = self.peak_anon_commit_bytes.max(stats.anon_commit_bytes());
         self.peak_total_mem_bytes = self.peak_total_mem_bytes.max(stats.live_commit_bytes());
@@ -473,12 +507,62 @@ impl RunningBuildTracker {
         self.max_oom_kill_count = self.max_oom_kill_count.max(stats.oom_kill_count);
     }
 
+    fn update_peak_active_cores(&mut self, elapsed_sec: f64, total_cpu_sec: f64) {
+        if let Some(&(last_t, _)) = self.cpu_window.back() {
+            if elapsed_sec < last_t {
+                self.cpu_window.clear();
+                self.cpu_window.push_back((elapsed_sec, total_cpu_sec));
+            } else if elapsed_sec - last_t < PEAK_ACTIVE_CORES_MIN_PUSH_GAP_SEC
+                && self.cpu_window.len() >= 2
+            {
+                if let Some(back) = self.cpu_window.back_mut() {
+                    *back = (elapsed_sec, total_cpu_sec);
+                }
+            } else {
+                self.cpu_window.push_back((elapsed_sec, total_cpu_sec));
+            }
+        } else {
+            self.cpu_window.push_back((elapsed_sec, total_cpu_sec));
+        }
+
+        // Retain the newest anchor still >= 2.0s old so steady-state 200ms polls measure a ~2s
+        // rolling CPU rate without losing transient compile bursts.
+        while self.cpu_window.len() >= 2 {
+            let oldest_age = elapsed_sec - self.cpu_window[0].0;
+            let next_age = elapsed_sec - self.cpu_window[1].0;
+            if next_age >= PEAK_ACTIVE_CORES_WINDOW_SEC
+                || (oldest_age > 2.0 * PEAK_ACTIVE_CORES_WINDOW_SEC
+                    && next_age >= PEAK_ACTIVE_CORES_MIN_SPAN_SEC)
+            {
+                self.cpu_window.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        if self.cpu_window.len() >= 2
+            && let (Some(&(anchor_t, anchor_cpu)), Some(&(latest_t, latest_cpu))) =
+                (self.cpu_window.front(), self.cpu_window.back())
+        {
+            let span = latest_t - anchor_t;
+            if span >= PEAK_ACTIVE_CORES_MIN_SPAN_SEC {
+                let delta_cpu = (latest_cpu - anchor_cpu).max(0.0);
+                let rate = (delta_cpu / span).clamp(0.0, f64::from(self.host_threads.max(1)));
+                if rate.is_finite() {
+                    self.peak_active_cores =
+                        Some(self.peak_active_cores.map_or(rate, |prev| prev.max(rate)));
+                }
+            }
+        }
+    }
+
     fn to_summary(&self) -> CgroupSummary {
         CgroupSummary {
             cpu_user_sec: Some(self.last_cpu_user_sec),
             cpu_sys_sec: Some(self.last_cpu_sys_sec),
             build_phase_cpu_sec: (self.build_phase_cpu_sec > 0.0)
                 .then_some(self.build_phase_cpu_sec),
+            peak_active_cores: self.peak_active_cores,
             peak_anon_commit_bytes: (self.peak_anon_commit_bytes > 0)
                 .then_some(self.peak_anon_commit_bytes),
             peak_total_mem_bytes: (self.peak_total_mem_bytes > 0)
@@ -504,6 +588,7 @@ struct RunState {
     dag: BuildDag,
     metas: BTreeMap<DrvPath, DrvMeta>,
     profiles: BTreeMap<PkgKey, PkgProfile>,
+    reprobe_keys: BTreeSet<PkgKey>,
     caps: HostCapabilities,
     snapshot: SystemSnapshot,
     admission: AdmissionController,
@@ -586,6 +671,10 @@ impl RunState {
                 .as_ref()
                 .map_or(self.snapshot.psi_io.full_avg10, |p| p.full_avg10),
             cpu_busy_ratio: self.snapshot.host_cpu_busy_ratio,
+            psi_cpu_some10: self.snapshot.psi_cpu.as_ref().map(|p| p.some_avg10),
+            user_psi_cpu_some10: self.snapshot.user_psi_cpu.as_ref().map(|p| p.some_avg10),
+            system_psi_cpu_some10: self.snapshot.system_psi_cpu.as_ref().map(|p| p.some_avg10),
+            non_build_busy_cores: self.snapshot.non_build_busy_cores,
         };
         self.telemetry_buffer.push(sample);
         self.last_telemetry_sec = Some(elapsed_sec);
@@ -737,6 +826,23 @@ impl SchedulerEngine {
         let shutting_down =
             engine_cancel.graceful.is_cancelled() || engine_cancel.force.is_cancelled();
 
+        let mut reprobe_keys = BTreeSet::new();
+        if self.config.policy.auto_apply_profiles {
+            for (key, profile) in &planned.profiles {
+                if profile.max_useful_cores.is_some()
+                    || profile.observed_mode == Some(ScheduleMode::Serial)
+                {
+                    let recent = self
+                        .store
+                        .list_non_preempted_samples_for_pkg(key, ROLLING_WINDOW)
+                        .unwrap_or_default();
+                    if should_reprobe_parallelism(profile, &recent) {
+                        reprobe_keys.insert(key.clone());
+                    }
+                }
+            }
+        }
+
         let mut state = RunState {
             run_id,
             top_drv: top_drv.clone(),
@@ -746,6 +852,7 @@ impl SchedulerEngine {
             dag: planned.dag,
             metas: planned.metas,
             profiles: planned.profiles,
+            reprobe_keys,
             caps,
             snapshot,
             admission,
@@ -805,14 +912,14 @@ impl SchedulerEngine {
                 }
 
                 Some(ev) = worker_rx.recv() => {
-                    self.handle_worker_event_live(ev, &mut state).await;
+                    self.handle_worker_event_live(ev, &mut state).await?;
                 }
 
                 Some(joined) = state.join_set.join_next(), if !state.join_set.is_empty() => {
                     // Worker `tx.send()` calls happen-before task exit; drain queued phase/telemetry
                     // events before removing the tracker so trailing observations are never lost.
                     while let Ok(ev) = worker_rx.try_recv() {
-                        self.handle_worker_event_buffered(ev, &mut state);
+                        let _ = self.handle_worker_event_buffered(ev, &mut state);
                     }
 
                     let now_sec = state.elapsed_sec();
@@ -857,7 +964,7 @@ impl SchedulerEngine {
         }
 
         while let Ok(ev) = worker_rx.try_recv() {
-            self.handle_worker_event_buffered(ev, &mut state);
+            let _ = self.handle_worker_event_buffered(ev, &mut state);
         }
 
         self.finalize_run(state)
@@ -907,6 +1014,9 @@ impl SchedulerEngine {
             } else {
                 host_thread_count()
             };
+        }
+        if caps.online_threads == 0 {
+            caps.online_threads = caps.host_threads;
         }
         if caps.mem_total_bytes == 0 {
             caps.mem_total_bytes = snapshot.mem.mem_total_bytes;
@@ -1122,9 +1232,9 @@ impl SchedulerEngine {
             if let Ok((drv_path, Ok(Some(sample)))) = joined
                 && let Some(tracker) = state.running_trackers.get_mut(&drv_path)
             {
-                tracker.record_sample(&sample);
+                let elapsed = tracker.started_at.elapsed().as_secs_f64();
+                tracker.record_sample(&sample, elapsed);
                 if tracker.saw_sample() {
-                    let elapsed = tracker.started_at.elapsed().as_secs_f64();
                     let ram_commit = sample_ram_commit_bytes(&sample.stats, &state.snapshot);
                     let _ = state.dag.update_active_build(&drv_path, |a| {
                         a.live_commit_bytes = sample.stats.live_commit_bytes();
@@ -1137,8 +1247,13 @@ impl SchedulerEngine {
     }
 
     /// Processes a live worker event, sampling cgroup CPU immediately at `buildPhase` entry/exit
-    /// boundaries so `build_phase_cpu_sec` does not lose up to 200ms of phase-tail CPU.
-    async fn handle_worker_event_live(&mut self, ev: WorkerEvent, state: &mut RunState) {
+    /// boundaries so `build_phase_cpu_sec` does not lose up to 200ms of phase-tail CPU, and
+    /// dispatching immediately when a build enters a safe tail phase and frees cores/headroom.
+    async fn handle_worker_event_live(
+        &mut self,
+        ev: WorkerEvent,
+        state: &mut RunState,
+    ) -> Result<()> {
         if let WorkerEvent::PhaseChanged {
             ref drv_path,
             ref phase,
@@ -1156,9 +1271,9 @@ impl SchedulerEngine {
             if let Ok(Some(sample)) = self.probe.sample_cgroup(&target).await
                 && let Some(t) = state.running_trackers.get_mut(drv_path)
             {
-                t.record_sample(&sample);
+                let elapsed = t.started_at.elapsed().as_secs_f64();
+                t.record_sample(&sample, elapsed);
                 if t.saw_sample() {
-                    let elapsed = t.started_at.elapsed().as_secs_f64();
                     let ram_commit = sample_ram_commit_bytes(&sample.stats, &state.snapshot);
                     let _ = state.dag.update_active_build(drv_path, |a| {
                         a.live_commit_bytes = sample.stats.live_commit_bytes();
@@ -1169,21 +1284,30 @@ impl SchedulerEngine {
             }
         }
 
-        self.handle_worker_event_buffered(ev, state);
+        let entered_safe_tail = self.handle_worker_event_buffered(ev, state);
+        if entered_safe_tail && !state.shutting_down && !state.dag.is_complete() {
+            let now_sec = state.elapsed_sec();
+            state.refresh_active_elapsed();
+            self.try_dispatch(state, now_sec)?;
+        }
+        Ok(())
     }
 
-    fn handle_worker_event_buffered(&mut self, ev: WorkerEvent, state: &mut RunState) {
+    fn handle_worker_event_buffered(&mut self, ev: WorkerEvent, state: &mut RunState) -> bool {
         match ev {
             WorkerEvent::PhaseChanged {
                 drv_path,
                 phase,
                 elapsed_sec,
             } => {
+                let mut entered_safe_tail = false;
                 if let Some(tracker) = state.running_trackers.get_mut(&drv_path) {
                     tracker.record_phase_transition(phase.clone(), elapsed_sec);
                     let pkg_key = tracker.pkg_key.clone();
                     let _ = state.dag.update_active_build(&drv_path, |a| {
-                        a.current_phase = Some(phase.clone());
+                        let was_safe_tail = a.is_in_safe_tail();
+                        a.update_phase(Some(phase.clone()));
+                        entered_safe_tail = !was_safe_tail && a.is_in_safe_tail();
                     });
                     self.ui.on_event(&UiEvent::BuildPhase {
                         drv_path,
@@ -1191,6 +1315,7 @@ impl SchedulerEngine {
                         phase,
                     });
                 }
+                entered_safe_tail
             }
             WorkerEvent::Telemetry { drv_path, stats } => {
                 let source = if self.probe.cgroup_attribution_available() {
@@ -1201,12 +1326,15 @@ impl SchedulerEngine {
                     AttributionSource::LogOnly
                 };
                 if let Some(tracker) = state.running_trackers.get_mut(&drv_path) {
-                    tracker.record_sample(&CgroupSample {
-                        stats: stats.clone(),
-                        source,
-                    });
+                    let elapsed = tracker.started_at.elapsed().as_secs_f64();
+                    tracker.record_sample(
+                        &CgroupSample {
+                            stats: stats.clone(),
+                            source,
+                        },
+                        elapsed,
+                    );
                     if tracker.saw_sample() {
-                        let elapsed = tracker.started_at.elapsed().as_secs_f64();
                         let ram_commit = sample_ram_commit_bytes(&stats, &state.snapshot);
                         let _ = state.dag.update_active_build(&drv_path, |a| {
                             a.live_commit_bytes = stats.live_commit_bytes();
@@ -1215,8 +1343,9 @@ impl SchedulerEngine {
                         });
                     }
                 }
+                false
             }
-            WorkerEvent::Started { .. } => {}
+            WorkerEvent::Started { .. } => false,
         }
     }
 
@@ -1227,143 +1356,150 @@ impl SchedulerEngine {
         } else {
             state.caps.mem_total_bytes
         };
+        let auto_apply = self.config.policy.auto_apply_profiles;
 
-        loop {
-            let active_vec: Vec<ActiveBuild> =
-                state.dag.active_builds().into_iter().cloned().collect();
-            let active_compute = active_vec
-                .iter()
-                .filter(|j| j.mode != ScheduleMode::Fetch)
-                .count();
-            let active_fetch = active_vec.len().saturating_sub(active_compute);
-            let ready_drvs: Vec<DrvPath> = state
-                .dag
-                .ready_candidates_fetch_first()
-                .into_iter()
-                .map(|n| n.drv_path.clone())
-                .collect();
-            if ready_drvs.is_empty() {
-                break;
+        let active_vec: Vec<ActiveBuild> = state.dag.active_builds().into_iter().cloned().collect();
+        self.update_drain_barrier(state, &active_vec, host_threads, host_mem_total, now_sec);
+
+        let plan = {
+            let ready_fetch_nodes = state.dag.ready_fetch_candidates();
+            let ready_lw_nodes = state.dag.ready_lightweight_candidates();
+            let ready_compute_nodes = state.dag.ready_compute_candidates();
+            if ready_fetch_nodes.is_empty()
+                && ready_lw_nodes.is_empty()
+                && ready_compute_nodes.is_empty()
+            {
+                return Ok(());
             }
 
-            self.update_drain_barrier(state, &active_vec, host_threads, host_mem_total, now_sec);
-
-            let headroom = state
-                .admission
-                .compute_headroom(&state.snapshot, &active_vec);
-            let core_budget = state.admission.core_budget(host_threads);
-            let ready_compute_count = state
-                .dag
-                .ready_compute_candidates()
-                .into_iter()
-                .filter(|n| state.drain.allows_launch(&n.drv_path, n.mode).is_ok())
-                .count();
-
-            // Count only launch-permitted ready jobs toward solo-progress RAM-fit checks so
-            // drain-blocked siblings or cap-blocked fetches cannot livelock an exclusive or giant build.
-            let (fits_ram_flags, ram_fitting_count) = state.compute_ram_fit_flags(
-                &ready_drvs,
-                active_compute,
-                active_fetch,
-                core_budget,
-                host_mem_total,
-                headroom.effective_ram_bytes,
-            );
-
-            let parallel_peers: Vec<SizerCandidate<'_>> = state
-                .dag
-                .ready_parallel_queue()
-                .into_iter()
-                .filter(|n| state.drain.allows_launch(&n.drv_path, n.mode).is_ok())
-                .map(|n| node_sizer_candidate(n, state.profiles.get(&n.pkg_key)))
+            let ready_fetch: Vec<LaunchCandidate<'_>> = ready_fetch_nodes
+                .iter()
+                .map(|n| {
+                    node_launch_candidate(
+                        n,
+                        state.profiles.get(&n.pkg_key),
+                        &state.reprobe_keys,
+                        auto_apply,
+                        false,
+                    )
+                })
                 .collect();
 
-            let mut launched_any = false;
-            for (idx, drv) in ready_drvs.iter().enumerate() {
-                let node = state.dag.node(drv).expect("ready drv exists");
-                let profile = state.profiles.get(&node.pkg_key);
-                let has_other_ram_fitting_ready =
-                    active_compute == 0 && ram_fitting_count > usize::from(fits_ram_flags[idx]);
-                let lookahead_peers: &[SizerCandidate<'_>] = if matches!(
-                    node.mode,
-                    ScheduleMode::Parallel | ScheduleMode::Flaky | ScheduleMode::Serial
-                ) && !node.force_solo()
-                {
-                    &parallel_peers
+            let mut ready_lightweight: Vec<LaunchCandidate<'_>> =
+                Vec::with_capacity(ready_lw_nodes.len());
+            let mut ready_compute: Vec<LaunchCandidate<'_>> =
+                Vec::with_capacity(ready_compute_nodes.len());
+            let mut demoted_any_lightweight = false;
+
+            for n in ready_lw_nodes {
+                let profile = state.profiles.get(&n.pkg_key);
+                let still_lightweight = n.is_lightweight
+                    && n.retry_constraint.is_none()
+                    && n.mode == ScheduleMode::Parallel
+                    && !profile_disqualifies_lightweight(profile);
+                if still_lightweight {
+                    ready_lightweight.push(node_launch_candidate(
+                        n,
+                        profile,
+                        &state.reprobe_keys,
+                        auto_apply,
+                        true,
+                    ));
                 } else {
-                    &[]
-                };
-
-                let candidate = AdmissionCandidate {
-                    drv_path: &node.drv_path,
-                    mode: node.mode,
-                    cold_prior: node.cold_prior,
-                    quiet_host: node.quiet_host,
-                    profile,
-                    rule_min_cores: Some(node.min_cores),
-                    rule_max_cores: Some(node.max_cores),
-                    force_solo: node.force_solo(),
-                    retry_cores_cap: node.retry_constraint.as_ref().map(|c| c.cores),
-                    retry_mem_multiplier: node.retry_mem_multiplier(),
-                    critical_path_sec: node.critical_path_sec(),
-                    ready_compute_count,
-                    lookahead_peers,
-                    has_other_ram_fitting_ready,
-                };
-
-                match state.admission.evaluate(
-                    &candidate,
-                    &state.snapshot,
-                    &active_vec,
-                    &mut state.drain,
-                    now_sec,
-                ) {
-                    AdmissionDecision::Admit {
-                        cores,
-                        estimated_commit_bytes,
-                        effective_core_footprint,
-                        uses_arc_reclaim,
-                        ..
-                    } => {
-                        self.launch_admitted_build(
-                            state,
-                            drv,
-                            active_vec.len(),
-                            AdmittedLaunch {
-                                cores,
-                                estimated_commit_bytes,
-                                effective_core_footprint,
-                                uses_arc_reclaim,
-                            },
-                            now_sec,
-                        )?;
-                        launched_any = true;
-                        break;
-                    }
-                    AdmissionDecision::Defer(
-                        DeferReason::MaxJobsReached | DeferReason::UidPoolExhausted,
-                    ) => {
-                        break;
-                    }
-                    AdmissionDecision::Defer(DeferReason::MemoryExhaustedHalt) => {
-                        let should_warn = state
-                            .last_exhaustion_warn_sec
-                            .is_none_or(|t| now_sec - t >= 30.0);
-                        if should_warn {
-                            state.last_exhaustion_warn_sec = Some(now_sec);
-                            self.ui.on_event(&UiEvent::Warning {
-                                message: "memory/swap near exhaustion; pausing dispatches until host headroom recovers".to_owned(),
-                            });
-                        }
-                        break;
-                    }
-                    AdmissionDecision::Defer(_) => {}
+                    ready_compute.push(node_launch_candidate(
+                        n,
+                        profile,
+                        &state.reprobe_keys,
+                        auto_apply,
+                        false,
+                    ));
+                    demoted_any_lightweight = true;
                 }
             }
 
-            if !launched_any {
-                break;
+            for n in ready_compute_nodes {
+                ready_compute.push(node_launch_candidate(
+                    n,
+                    state.profiles.get(&n.pkg_key),
+                    &state.reprobe_keys,
+                    auto_apply,
+                    false,
+                ));
             }
+
+            if demoted_any_lightweight {
+                let green_pool = state.dag.green_budget();
+                let nominal_c = pool_min_parallel_cores(green_pool);
+                ready_compute.sort_by(|a, b| {
+                    let pa = a.as_sizer_candidate().effective_priority_sec(
+                        green_pool,
+                        if a.mode.is_single_core() {
+                            1
+                        } else {
+                            nominal_c
+                        },
+                    );
+                    let pb = b.as_sizer_candidate().effective_priority_sec(
+                        green_pool,
+                        if b.mode.is_single_core() {
+                            1
+                        } else {
+                            nominal_c
+                        },
+                    );
+                    pb.total_cmp(&pa).then_with(|| a.drv_path.cmp(b.drv_path))
+                });
+            }
+
+            let unstarted_compute: Vec<SizerCandidate<'_>> = state
+                .dag
+                .unstarted_compute_nodes()
+                .into_iter()
+                .map(|n| {
+                    node_sizer_candidate(
+                        n,
+                        state.profiles.get(&n.pkg_key),
+                        &state.reprobe_keys,
+                        auto_apply,
+                    )
+                })
+                .collect();
+
+            state.admission.plan_next_launches(
+                &ready_fetch,
+                &ready_lightweight,
+                &ready_compute,
+                &unstarted_compute,
+                &active_vec,
+                &state.snapshot,
+                &mut state.drain,
+                auto_apply,
+                now_sec,
+            )
+        };
+
+        if plan.defer_reason == Some(DeferReason::MemoryExhaustedHalt) {
+            let should_warn = state
+                .last_exhaustion_warn_sec
+                .is_none_or(|t| now_sec - t >= 30.0);
+            if should_warn {
+                state.last_exhaustion_warn_sec = Some(now_sec);
+                self.ui.on_event(&UiEvent::Warning {
+                    message: "memory/swap near exhaustion; pausing dispatches until host headroom recovers".to_owned(),
+                });
+            }
+        }
+
+        let batch_len = plan.launches.len();
+        let initially_idle = active_vec.is_empty();
+        for (active_count_before, launch) in (active_vec.len()..).zip(plan.launches) {
+            self.launch_admitted_build(
+                state,
+                active_count_before,
+                initially_idle && batch_len == 1,
+                launch,
+                now_sec,
+            )?;
         }
 
         Ok(())
@@ -1377,17 +1513,20 @@ impl SchedulerEngine {
         host_mem_total: u64,
         now_sec: f64,
     ) {
-        let ready_exclusive = state
+        let ready_exclusives: Vec<DrvPath> = state
             .dag
-            .ready_exclusive_candidates()
+            .ready_compute_candidates()
             .into_iter()
-            .next()
-            .map(|n| n.drv_path.clone());
+            .filter(|n| n.mode.is_exclusive())
+            .map(|n| n.drv_path.clone())
+            .collect();
 
-        if let Some(excl_drv) = ready_exclusive {
-            if !matches!(state.drain.target(), DrainTarget::Exclusive(_))
-                && state.drain.request_exclusive(excl_drv)
-            {
+        if let Some(first_excl) = ready_exclusives.first() {
+            let target_still_ready = matches!(
+                state.drain.target(),
+                DrainTarget::Exclusive(cur) if ready_exclusives.contains(cur)
+            );
+            if !target_still_ready && state.drain.request_exclusive(first_excl.clone()) {
                 self.ui.on_event(&UiEvent::DrainStateChanged {
                     target: state.drain.target().clone(),
                 });
@@ -1401,6 +1540,7 @@ impl SchedulerEngine {
             });
         }
 
+        let auto_apply = self.config.policy.auto_apply_profiles;
         let headroom = state
             .admission
             .compute_headroom(&state.snapshot, active_vec);
@@ -1412,8 +1552,12 @@ impl SchedulerEngine {
             .next()
             .map(|n| {
                 let prof = state.profiles.get(&n.pkg_key);
-                let floor = node_floor_cores(n, prof, core_budget, host_threads, host_mem_total);
-                let min_mem = effective_admit_mem_bytes(&node_sizer_candidate(n, prof), floor);
+                let sc = node_sizer_candidate(n, prof, &state.reprobe_keys, auto_apply);
+                let bounds =
+                    resolve_core_bounds(&sc, core_budget, host_threads, host_mem_total, auto_apply);
+                let min_c =
+                    min_parallel_cores(&sc, bounds, core_budget, headroom.effective_ram_bytes);
+                let min_mem = effective_admit_mem_bytes(&sc, min_c);
                 (n.drv_path.clone(), min_mem, n.force_solo())
             });
         let top_job = top_compute
@@ -1439,14 +1583,15 @@ impl SchedulerEngine {
     fn launch_admitted_build(
         &mut self,
         state: &mut RunState,
-        drv: &DrvPath,
         active_count_before: usize,
-        launch: AdmittedLaunch,
+        is_sole_launch: bool,
+        launch: PlannedLaunch,
         now_sec: f64,
     ) -> Result<()> {
         let now_unix = state.now_unix(now_sec);
         let now_ms = state.now_unix_ms(now_sec);
-        let node = state.dag.node(drv).expect("ready drv exists");
+        let drv = launch.drv_path.clone();
+        let node = state.dag.node(&drv).expect("ready drv exists");
         let profile = state.profiles.get(&node.pkg_key);
         let attempt = node.next_attempt();
         let mode = node.mode;
@@ -1454,22 +1599,32 @@ impl SchedulerEngine {
         let accelerator = node.accelerator;
         let quiet_host = node.quiet_host;
         let force_solo = node.force_solo();
-        let is_mem_heavy = state
-            .caps
-            .is_mem_heavy(launch.estimated_commit_bytes, profile);
+        let is_lightweight = launch.is_lightweight;
+        let live_timing = resolve_node_timing(
+            node.build_kind,
+            profile,
+            self.config.policy.auto_apply_profiles,
+        );
+        let est_wall_sec = live_timing.wall_sec_at(launch.cores);
+        let is_mem_heavy = !is_lightweight
+            && mode != ScheduleMode::Fetch
+            && state
+                .caps
+                .is_mem_heavy(launch.estimated_commit_bytes, profile);
         let pkg_key = node.pkg_key.clone();
         let outputs = node.required_outputs.clone();
-        let is_solo = force_solo || active_count_before == 0;
+        let is_solo = force_solo || is_sole_launch;
         let out_link = self.config.gcroot_dir.as_deref().map(allocate_link_path);
 
-        if state.drain.on_launched(drv) {
+        if state.drain.on_launched(&drv) {
             self.ui.on_event(&UiEvent::DrainStateChanged {
                 target: state.drain.target().clone(),
             });
         }
-        state
-            .admission
-            .record_launch(mode, now_sec, launch.uses_arc_reclaim);
+        state.admission.record_planned_launch(&launch, now_sec);
+        if self.config.policy.auto_apply_profiles && mode_source != ModeSource::Manual {
+            state.reprobe_keys.remove(&pkg_key);
+        }
 
         let new_concurrency = (active_count_before + 1).min(usize::from(u16::MAX)) as u16;
         for running_drv in state.running_trackers.keys() {
@@ -1487,14 +1642,17 @@ impl SchedulerEngine {
             quiet_host,
             force_solo,
             is_mem_heavy,
+            is_lightweight,
             assigned_cores: launch.cores,
             effective_core_footprint: launch.effective_core_footprint,
             predicted_peak_bytes: launch.estimated_commit_bytes,
             live_commit_bytes: 0,
             ram_commit_bytes: 0,
+            est_wall_sec,
             started_unix: now_unix,
             elapsed_sec: 0.0,
             current_phase: None,
+            in_safe_tail: false,
             attempt,
             concurrent_jobs_start: new_concurrency,
             concurrent_jobs_max: new_concurrency,
@@ -1504,7 +1662,7 @@ impl SchedulerEngine {
         };
         state
             .dag
-            .mark_started(drv, active)
+            .mark_started(&drv, active)
             .context("failed to transition DAG node to Running")?;
 
         self.ui.on_event(&UiEvent::BuildStarted {
@@ -1530,6 +1688,7 @@ impl SchedulerEngine {
                 out_link.clone(),
                 now_unix,
                 now_ms,
+                state.caps.host_threads.max(1),
                 state.snapshot.nix_build_slice_oom_kills,
             ),
         );
@@ -1551,7 +1710,7 @@ impl SchedulerEngine {
             let res = backend.run_build(req, tx, task_cancel).await;
             (drv_clone, res)
         });
-        state.task_drvs.insert(handle.id(), drv.clone());
+        state.task_drvs.insert(handle.id(), drv);
         Ok(())
     }
 
@@ -2049,6 +2208,13 @@ impl SchedulerEngine {
         let host_threads = state.caps.host_threads.max(1);
         let skip_profile = pkg_key.as_str().starts_with("fod:");
         let prev_profile = state.profiles.get(pkg_key).cloned();
+        let fallback_parallel_fraction = state
+            .dag
+            .node(&active.drv_path)
+            .map_or(BuildKind::Standard.default_parallel_fraction(), |n| {
+                n.build_kind.default_parallel_fraction()
+            });
+        let mut next_reprobe = false;
 
         let updated = if skip_profile {
             self.store
@@ -2066,13 +2232,16 @@ impl SchedulerEngine {
                     sample,
                     ROLLING_WINDOW,
                     Some(|window: &[BuildSample]| {
-                        aggregate_profile(
+                        let profile = aggregate_profile_with_fallback(
                             pkg_key,
                             window,
                             prev_profile.as_ref(),
                             host_threads,
                             now_unix,
-                        )
+                            fallback_parallel_fraction,
+                        );
+                        next_reprobe = should_reprobe_parallelism(&profile, window);
+                        profile
                     }),
                 )
                 .context("failed to commit build completion and profile in SQLite")?
@@ -2097,7 +2266,25 @@ impl SchedulerEngine {
                     confidence: updated_profile.confidence,
                 });
             }
+            if self.config.policy.auto_apply_profiles && next_reprobe {
+                state.reprobe_keys.insert(pkg_key.clone());
+            } else {
+                state.reprobe_keys.remove(pkg_key);
+            }
             state.profiles.insert(pkg_key.clone(), updated_profile);
+            let build_kind = state
+                .dag
+                .node(&active.drv_path)
+                .map_or(BuildKind::Standard, |n| n.build_kind);
+            let refreshed_timing = resolve_node_timing(
+                build_kind,
+                state.profiles.get(pkg_key),
+                self.config.policy.auto_apply_profiles,
+            );
+            let solo_budget = self.config.policy.budgets.resolved_solo_cores(host_threads);
+            state
+                .dag
+                .refresh_pkg_timing(pkg_key, refreshed_timing, solo_budget, host_threads);
         }
         Ok(())
     }
@@ -2117,6 +2304,8 @@ impl SchedulerEngine {
                     existing.cpu_sys_sec = max_opt_f64(existing.cpu_sys_sec, tracked.cpu_sys_sec);
                     existing.build_phase_cpu_sec =
                         max_opt_f64(existing.build_phase_cpu_sec, tracked.build_phase_cpu_sec);
+                    existing.peak_active_cores =
+                        max_opt_f64(existing.peak_active_cores, tracked.peak_active_cores);
                     existing.peak_anon_commit_bytes = max_opt_u64(
                         existing.peak_anon_commit_bytes,
                         tracked.peak_anon_commit_bytes,
@@ -2194,13 +2383,6 @@ impl SchedulerEngine {
     }
 }
 
-struct AdmittedLaunch {
-    cores: u16,
-    estimated_commit_bytes: u64,
-    effective_core_footprint: u16,
-    uses_arc_reclaim: bool,
-}
-
 struct CompletionContext {
     active: ActiveBuild,
     started_ms: i64,
@@ -2263,44 +2445,6 @@ fn synthesize_phase_timeline_from_durations(
     (!spans.is_empty()).then_some(spans)
 }
 
-impl RunState {
-    fn compute_ram_fit_flags(
-        &self,
-        ready_drvs: &[DrvPath],
-        active_compute: usize,
-        active_fetch: usize,
-        core_budget: u16,
-        host_mem_total: u64,
-        effective_ram_bytes: u64,
-    ) -> (Vec<bool>, usize) {
-        if active_compute != 0 {
-            return (vec![false; ready_drvs.len()], 0);
-        }
-        let host_threads = self.caps.host_threads.max(1);
-        let fetch_cap = usize::from(self.admission.fetch_cap());
-        let mut fits_ram_flags = Vec::with_capacity(ready_drvs.len());
-        let mut ram_fitting_count = 0usize;
-        for drv in ready_drvs {
-            let node = self.dag.node(drv).expect("ready drv exists");
-            let permitted = self.drain.allows_launch(drv, node.mode).is_ok()
-                && (node.mode != ScheduleMode::Fetch || active_fetch < fetch_cap);
-            let fits = if permitted {
-                let prof = self.profiles.get(&node.pkg_key);
-                let floor = node_floor_cores(node, prof, core_budget, host_threads, host_mem_total);
-                let pred = effective_admit_mem_bytes(&node_sizer_candidate(node, prof), floor);
-                pred <= effective_ram_bytes
-            } else {
-                false
-            };
-            if fits {
-                ram_fitting_count += 1;
-            }
-            fits_ram_flags.push(fits);
-        }
-        (fits_ram_flags, ram_fitting_count)
-    }
-}
-
 fn compute_effective_cores(
     active_builds: &[ActiveBuild],
     admission: &AdmissionController,
@@ -2308,13 +2452,14 @@ fn compute_effective_cores(
 ) -> (u16, u16) {
     let cores_used = active_builds
         .iter()
-        .map(|a| u32::from(a.effective_core_footprint))
+        .map(|a| u32::from(a.active_core_footprint()))
         .sum::<u32>()
         .min(u32::from(u16::MAX)) as u16;
+    let active_compute = active_builds.iter().filter(|a| !a.is_fast_lane()).count();
     let green_budget = admission.core_budget(host_threads);
     let solo_budget = admission.solo_core_budget(host_threads);
-    let core_budget = if cores_used > green_budget {
-        solo_budget.max(cores_used)
+    let core_budget = if active_compute == 1 && cores_used > green_budget {
+        solo_budget
     } else {
         green_budget
     };
@@ -2324,29 +2469,65 @@ fn compute_effective_cores(
 fn node_sizer_candidate<'a>(
     node: &'a DagNode,
     profile: Option<&'a PkgProfile>,
+    reprobe_keys: &BTreeSet<PkgKey>,
+    auto_apply_profiles: bool,
 ) -> SizerCandidate<'a> {
+    let should_reprobe = auto_apply_profiles
+        && node.mode_source != ModeSource::Manual
+        && reprobe_keys.contains(&node.pkg_key);
+    let timing = resolve_node_timing(node.build_kind, profile, auto_apply_profiles);
     SizerCandidate {
         drv_path: &node.drv_path,
         mode: node.mode,
-        cold_prior: node.cold_prior,
+        mode_source: node.mode_source,
+        build_kind: node.build_kind,
         profile,
-        rule_min_cores: Some(node.min_cores),
-        rule_max_cores: Some(node.max_cores),
+        timing,
+        manual_min_cores: node.manual_min_cores,
+        manual_max_cores: node.manual_max_cores,
         retry_cores_cap: node.retry_constraint.as_ref().map(|c| c.cores),
         retry_mem_multiplier: node.retry_mem_multiplier(),
-        critical_path_sec: node.critical_path_sec(),
+        critical_path_sec: node.critical_path_sec,
+        downstream_critical_path_sec: node.downstream_critical_path_sec(),
+        downstream_compute_count: node.downstream_compute_count,
+        downstream_compute_work_sec: node.downstream_compute_work_sec,
+        should_reprobe,
+        is_mem_heavy: node.is_mem_heavy,
     }
 }
 
-fn node_floor_cores(
-    node: &DagNode,
-    profile: Option<&PkgProfile>,
-    core_budget: u16,
-    host_threads: u16,
-    host_mem_total: u64,
-) -> u16 {
-    let cand = node_sizer_candidate(node, profile);
-    resolve_core_bounds(&cand, core_budget, host_threads, host_mem_total).0
+fn node_launch_candidate<'a>(
+    node: &'a DagNode,
+    profile: Option<&'a PkgProfile>,
+    reprobe_keys: &BTreeSet<PkgKey>,
+    auto_apply_profiles: bool,
+    is_lightweight: bool,
+) -> LaunchCandidate<'a> {
+    let should_reprobe = auto_apply_profiles
+        && node.mode_source != ModeSource::Manual
+        && reprobe_keys.contains(&node.pkg_key);
+    let timing = resolve_node_timing(node.build_kind, profile, auto_apply_profiles);
+    LaunchCandidate {
+        drv_path: &node.drv_path,
+        mode: node.mode,
+        mode_source: node.mode_source,
+        build_kind: node.build_kind,
+        is_lightweight,
+        quiet_host: node.quiet_host,
+        profile,
+        timing,
+        manual_min_cores: node.manual_min_cores,
+        manual_max_cores: node.manual_max_cores,
+        force_solo: node.force_solo(),
+        retry_cores_cap: node.retry_constraint.as_ref().map(|c| c.cores),
+        retry_mem_multiplier: node.retry_mem_multiplier(),
+        critical_path_sec: node.critical_path_sec,
+        downstream_critical_path_sec: node.downstream_critical_path_sec(),
+        downstream_compute_count: node.downstream_compute_count,
+        downstream_compute_work_sec: node.downstream_compute_work_sec,
+        should_reprobe,
+        is_mem_heavy: node.is_mem_heavy,
+    }
 }
 
 fn build_sample_record(
@@ -2414,6 +2595,7 @@ fn build_sample_record(
         finished_ms: Some(meta.finished_ms),
         phase_timeline_json,
         log_path: meta.log_path,
+        peak_active_cores: cg.and_then(|c| c.peak_active_cores),
     }
 }
 
@@ -2484,7 +2666,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::types::{CgroupStats, MIB};
+    use crate::types::{Accelerator, CgroupStats, MIB};
 
     #[test]
     fn sanitize_filename_component_blocks_path_traversal_and_special_chars() {
@@ -2566,31 +2748,39 @@ mod tests {
             None,
             1000,
             1_000_000,
+            16,
             None,
         );
 
         // Zero-activity unpopulated cgroup sample must be ignored completely.
-        tracker.record_sample(&CgroupSample {
-            stats: CgroupStats::default(),
-            source: AttributionSource::CgroupV2,
-        });
+        tracker.record_sample(
+            &CgroupSample {
+                stats: CgroupStats::default(),
+                source: AttributionSource::CgroupV2,
+            },
+            0.2,
+        );
         assert!(!tracker.saw_sample());
         assert_eq!(tracker.to_summary().peak_total_mem_bytes, None);
 
         // Real populated sample records peak memory and non-zero summary.
         tracker.record_phase_transition("unpackPhase".into(), 0.0);
         tracker.record_phase_transition("buildPhase".into(), 1.5);
-        tracker.record_sample(&CgroupSample {
-            stats: CgroupStats {
-                anon_bytes: 512 * MIB,
-                pids_current: 4,
-                cpu_user_sec: 2.0,
-                ..Default::default()
+        tracker.record_sample(
+            &CgroupSample {
+                stats: CgroupStats {
+                    anon_bytes: 512 * MIB,
+                    pids_current: 4,
+                    cpu_user_sec: 2.0,
+                    ..Default::default()
+                },
+                source: AttributionSource::CgroupV2,
             },
-            source: AttributionSource::CgroupV2,
-        });
+            2.0,
+        );
         assert!(tracker.saw_sample());
         assert_eq!(tracker.to_summary().peak_total_mem_bytes, Some(512 * MIB));
+        assert_eq!(tracker.to_summary().peak_active_cores, None);
 
         let spans = tracker
             .resolve_phase_timeline(1_005_000, &[], &BTreeMap::new())
@@ -2613,5 +2803,619 @@ mod tests {
             .resolve_phase_timeline(1_005_000, &parsed_timeline, &BTreeMap::new())
             .unwrap();
         assert_eq!(resolved, parsed_timeline);
+    }
+
+    #[test]
+    fn running_tracker_peak_active_cores_2s_window_filters_short_jitter_and_clamps_to_host_threads()
+    {
+        let drv = DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-burst-1.0.drv");
+        let sample_cpu = |cpu_user_sec: f64| CgroupSample {
+            stats: CgroupStats {
+                anon_bytes: 256 * MIB,
+                pids_current: 8,
+                cpu_user_sec,
+                ..Default::default()
+            },
+            source: AttributionSource::CgroupV2,
+        };
+
+        // Short span (< 1.0s) must NOT update peak_active_cores even on a 200ms jitter spike.
+        let mut short_tracker = RunningBuildTracker::new(
+            drv.clone(),
+            PkgKey::from("burst"),
+            BuildCancel::new(),
+            None,
+            1000,
+            1_000_000,
+            16,
+            None,
+        );
+        short_tracker.record_sample(&sample_cpu(0.2), 0.2);
+        short_tracker.record_sample(&sample_cpu(3.0), 0.4);
+        short_tracker.record_sample(&sample_cpu(3.2), 1.0); // span = 0.8s < 1.0s
+        assert_eq!(short_tracker.to_summary().peak_active_cores, None);
+
+        // Steady 8-core compile burst over 2.0s window -> peak_active_cores == 8.0.
+        let mut tracker = RunningBuildTracker::new(
+            drv.clone(),
+            PkgKey::from("burst"),
+            BuildCancel::new(),
+            None,
+            1000,
+            1_000_000,
+            16,
+            None,
+        );
+        let mut cpu = 1.6;
+        tracker.record_sample(&sample_cpu(cpu), 0.2);
+        for step in 1..=15 {
+            let t = 0.2 + 0.2 * f64::from(step);
+            cpu += 1.6; // 8.0 cores * 0.2s
+            tracker.record_sample(&sample_cpu(cpu), t);
+        }
+        let burst_peak = tracker
+            .to_summary()
+            .peak_active_cores
+            .expect("peak recorded after >= 1s span");
+        assert!(
+            (burst_peak - 8.0).abs() < 1e-6,
+            "expected ~8.0 peak cores during compile burst, got {burst_peak:.2}"
+        );
+
+        // Subsequent 1-core link tail for 4 seconds must NOT dilute the recorded peak.
+        for step in 1..=20 {
+            let t = 3.2 + 0.2 * f64::from(step);
+            cpu += 0.2; // 1.0 core * 0.2s
+            tracker.record_sample(&sample_cpu(cpu), t);
+        }
+        let after_tail_peak = tracker.to_summary().peak_active_cores.unwrap();
+        assert!(
+            (after_tail_peak - burst_peak).abs() < 1e-9,
+            "expected peak {burst_peak:.2} preserved after 1c tail, got {after_tail_peak:.2}"
+        );
+
+        // CPU counter overshoot above host_threads (16) is clamped to <= 16.0.
+        tracker.record_sample(&sample_cpu(cpu + 100.0), 9.2);
+        assert_eq!(tracker.to_summary().peak_active_cores, Some(16.0));
+
+        // LogOnly samples never populate peak_active_cores.
+        let mut log_only_tracker = RunningBuildTracker::new(
+            drv,
+            PkgKey::from("logonly"),
+            BuildCancel::new(),
+            None,
+            1000,
+            1_000_000,
+            16,
+            None,
+        );
+        log_only_tracker.record_sample(
+            &CgroupSample {
+                stats: CgroupStats {
+                    anon_bytes: 128 * MIB,
+                    pids_current: 2,
+                    cpu_user_sec: 1.0,
+                    ..Default::default()
+                },
+                source: AttributionSource::LogOnly,
+            },
+            0.2,
+        );
+        log_only_tracker.record_sample(
+            &CgroupSample {
+                stats: CgroupStats {
+                    anon_bytes: 128 * MIB,
+                    pids_current: 2,
+                    cpu_user_sec: 10.0,
+                    ..Default::default()
+                },
+                source: AttributionSource::LogOnly,
+            },
+            2.2,
+        );
+        assert_eq!(log_only_tracker.to_summary().peak_active_cores, None);
+    }
+
+    #[test]
+    fn mid_run_profile_refreshes_candidate_timing_and_preserves_downstream_work() {
+        let drv = DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-gettext-0.22.drv");
+        let node = DagNode {
+            drv_path: drv.clone(),
+            pkg_key: PkgKey::from("gettext"),
+            name: "gettext-0.22".into(),
+            pname: "gettext".into(),
+            version: "0.22".into(),
+            mode: ScheduleMode::Parallel,
+            mode_source: ModeSource::Default,
+            accelerator: Accelerator::None,
+            quiet_host: false,
+            build_kind: BuildKind::Standard,
+            is_lightweight: false,
+            manual_min_cores: None,
+            manual_max_cores: None,
+            timing: BuildKind::Standard.initial_timing(),
+            max_retries: 2,
+            is_mem_heavy: false,
+            matched_rule: None,
+            required_outputs: vec!["out".into()],
+            est_wall_sec: 45.0,
+            critical_path_sec: 145.0,
+            downstream_compute_count: 12,
+            downstream_compute_work_sec: 2_400.0,
+            attempts: 0,
+            prior_tail_hash: None,
+            retry_constraint: None,
+            state: NodeState::Ready,
+        };
+
+        let fresh_profile = PkgProfile {
+            pkg_key: PkgKey::from("gettext"),
+            sample_count: 1,
+            serial_sec: 18.0,
+            parallel_work_sec: 320.0,
+            peak_active_cores: Some(12.0),
+            max_useful_cores: Some(14),
+            peak_commit_bytes: Some(512 * MIB),
+            p95_peak_swap_bytes: Some(0),
+            base_mem_bytes: None,
+            mem_per_core_bytes: None,
+            single_point_ref_cores: Some(12),
+            is_calibrated: false,
+            max_tested_cores: Some(12),
+            oversubscription_max: None,
+            is_oversubscriber: false,
+            observed_mode: Some(ScheduleMode::Parallel),
+            observed_pgo: false,
+            accelerator: Accelerator::None,
+            flaky_rate: 0.0,
+            consecutive_clean_passes: 1,
+            oom_rate: 0.0,
+            last_oom_cores: None,
+            last_oom_host_mem_bytes: None,
+            confidence: 0.33,
+            builds_since_mode_change: 0,
+            last_mode_change_at: None,
+            updated_at: 1_700_000_000,
+        };
+
+        let reprobe = BTreeSet::new();
+        let sc_live = node_sizer_candidate(&node, Some(&fresh_profile), &reprobe, true);
+        assert_eq!(sc_live.timing.serial_sec, 18.0);
+        assert_eq!(sc_live.timing.parallel_work_sec, 320.0);
+        assert_eq!(sc_live.timing.max_useful_cores, Some(14));
+        assert_eq!(sc_live.downstream_compute_count, 12);
+        assert_eq!(sc_live.downstream_compute_work_sec, 2_400.0);
+
+        // With auto_apply_profiles = false, empirical timing still refreshes while empirical
+        // max_useful_cores cap resets to build_kind default (None for Standard).
+        let lc_no_auto = node_launch_candidate(&node, Some(&fresh_profile), &reprobe, false, false);
+        assert_eq!(lc_no_auto.timing.serial_sec, 18.0);
+        assert_eq!(lc_no_auto.timing.parallel_work_sec, 320.0);
+        assert_eq!(lc_no_auto.timing.max_useful_cores, None);
+        assert_eq!(lc_no_auto.downstream_compute_count, 12);
+        assert_eq!(lc_no_auto.downstream_compute_work_sec, 2_400.0);
+    }
+
+    #[test]
+    fn phase_transitions_persist_safe_tail_across_post_fixup_hooks_and_restore_on_install_check() {
+        use crate::config::policy::BudgetsConfig;
+        use crate::dag::graph::DagNodeSpec;
+        use crate::probe::stub::StubProbe;
+        use crate::types::{MemInfo, PressureBand, PsiMetric};
+
+        struct DummyBackend;
+        #[async_trait::async_trait]
+        impl NixBackend for DummyBackend {
+            async fn check_trusted_user(&self) -> Result<crate::types::TrustStatus> {
+                Ok(crate::types::TrustStatus::Trusted)
+            }
+            async fn probe_daemon_config(&self, _cancel: BuildCancel) -> Result<DaemonConfig> {
+                Ok(DaemonConfig::default())
+            }
+            async fn eval_toplevel(
+                &self,
+                _flake_ref: &str,
+                _extra: &NixPassthroughArgs,
+                _cancel: BuildCancel,
+            ) -> Result<DrvPath> {
+                unreachable!()
+            }
+            async fn dry_run_plan(
+                &self,
+                _top_drv: &DrvPath,
+                _extra: &NixPassthroughArgs,
+                _cancel: BuildCancel,
+            ) -> Result<DryRunPlan> {
+                unreachable!()
+            }
+            async fn prefetch_substitutes(
+                &self,
+                _paths: &[StorePath],
+                _extra: &NixPassthroughArgs,
+                _cancel: BuildCancel,
+            ) -> Result<()> {
+                Ok(())
+            }
+            async fn load_derivations(
+                &self,
+                _drvs: &[DrvPath],
+            ) -> Result<BTreeMap<DrvPath, DrvMeta>> {
+                unreachable!()
+            }
+            async fn run_build(
+                &self,
+                _req: BuildRequest,
+                _tx: mpsc::Sender<WorkerEvent>,
+                _cancel: BuildCancel,
+            ) -> Result<BuildOutcome> {
+                unreachable!()
+            }
+            async fn resolve_out_path(
+                &self,
+                _top_drv: &DrvPath,
+                _out_link: &Path,
+                _extra: &NixPassthroughArgs,
+                _cancel: BuildCancel,
+            ) -> Result<StorePath> {
+                unreachable!()
+            }
+        }
+
+        struct NullUi;
+        impl UiSink for NullUi {
+            fn on_event(&mut self, _event: &UiEvent) {}
+            fn on_snapshot(&mut self, _snapshot: &UiSnapshot) {}
+            fn finish(&mut self) {}
+        }
+
+        let drv = DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-qtbase-6.8.drv");
+        let meta = DrvMeta {
+            drv_path: drv.clone(),
+            name: "qtbase-6.8".into(),
+            pname: "qtbase".into(),
+            version: "6.8".into(),
+            system: "x86_64-linux".into(),
+            builder: "/bin/sh".into(),
+            builder_args: Vec::new(),
+            outputs: BTreeMap::new(),
+            input_drvs: BTreeMap::new(),
+            input_srcs: Vec::new(),
+            env: BTreeMap::new(),
+            is_fod: false,
+            required_system_features: Vec::new(),
+            accelerator: Accelerator::None,
+            has_pgo_markers: false,
+        };
+        let mut metas = BTreeMap::new();
+        metas.insert(drv.clone(), meta);
+        let mut specs = BTreeMap::new();
+        specs.insert(
+            drv.clone(),
+            DagNodeSpec {
+                drv_path: drv.clone(),
+                pkg_key: PkgKey::from("qtbase"),
+                mode: ScheduleMode::Parallel,
+                mode_source: ModeSource::Default,
+                accelerator: Accelerator::None,
+                quiet_host: false,
+                build_kind: BuildKind::BigParallel,
+                is_lightweight: false,
+                manual_min_cores: None,
+                manual_max_cores: None,
+                timing: BuildKind::BigParallel.initial_timing(),
+                max_retries: 2,
+                is_mem_heavy: false,
+                matched_rule: None,
+                est_wall_sec: Some(120.0),
+                explicit_outputs: vec!["out".into()],
+            },
+        );
+        let mut dag = BuildDag::new(std::slice::from_ref(&drv), &metas, specs, Some(&drv), 30)
+            .expect("valid single-node DAG");
+        dag.mark_started(
+            &drv,
+            ActiveBuild {
+                drv_path: drv.clone(),
+                pkg_key: PkgKey::from("qtbase"),
+                mode: ScheduleMode::Parallel,
+                mode_source: ModeSource::Default,
+                accelerator: Accelerator::None,
+                quiet_host: false,
+                force_solo: false,
+                is_mem_heavy: false,
+                is_lightweight: false,
+                assigned_cores: 24,
+                effective_core_footprint: 24,
+                predicted_peak_bytes: 8 * crate::types::GIB,
+                live_commit_bytes: 2 * crate::types::GIB,
+                ram_commit_bytes: 2 * crate::types::GIB,
+                est_wall_sec: 120.0,
+                started_unix: 1_700_000_000,
+                elapsed_sec: 60.0,
+                current_phase: Some("buildPhase".into()),
+                in_safe_tail: false,
+                attempt: 1,
+                concurrent_jobs_start: 1,
+                concurrent_jobs_max: 1,
+                pressure_band_at_start: PressureBand::Green,
+                mem_avail_at_start: 64 * crate::types::GIB,
+                preempting: false,
+            },
+        )
+        .expect("mark_started");
+
+        let mut trackers = BTreeMap::new();
+        trackers.insert(
+            drv.clone(),
+            RunningBuildTracker::new(
+                drv.clone(),
+                PkgKey::from("qtbase"),
+                BuildCancel::new(),
+                None,
+                1_700_000_000,
+                1_700_000_000_000,
+                32,
+                None,
+            ),
+        );
+
+        let (worker_tx, _worker_rx) = mpsc::channel(8);
+        let caps = HostCapabilities {
+            host_threads: 32,
+            online_threads: 32,
+            mem_total_bytes: 128 * crate::types::GIB,
+            ..Default::default()
+        };
+        let snapshot = SystemSnapshot {
+            timestamp_unix: 1_700_000_060,
+            mem: MemInfo {
+                mem_total_bytes: 128 * crate::types::GIB,
+                mem_available_bytes: 80 * crate::types::GIB,
+                ..Default::default()
+            },
+            psi_cpu: Some(PsiMetric {
+                some_avg10: 4.5,
+                ..Default::default()
+            }),
+            user_psi_cpu: Some(PsiMetric {
+                some_avg10: 1.2,
+                ..Default::default()
+            }),
+            system_psi_cpu: Some(PsiMetric {
+                some_avg10: 0.4,
+                ..Default::default()
+            }),
+            non_build_busy_cores: Some(2.25),
+            host_cpu_busy_ratio: Some(0.50),
+            host_threads: 32,
+            ..Default::default()
+        };
+
+        let mut state = RunState {
+            run_id: 1,
+            top_drv: drv.clone(),
+            start_instant: TokioInstant::now(),
+            start_unix: 1_700_000_000,
+            start_unix_ms: 1_700_000_000_000,
+            dag,
+            metas,
+            profiles: BTreeMap::new(),
+            reprobe_keys: BTreeSet::new(),
+            caps: caps.clone(),
+            snapshot,
+            admission: AdmissionController::new(BudgetsConfig::default(), caps),
+            drain: DrainController::new(Default::default()),
+            running_trackers: trackers,
+            task_drvs: BTreeMap::new(),
+            join_set: JoinSet::new(),
+            worker_tx,
+            engine_cancel: BuildCancel::new(),
+            intermediate_gcroots: Vec::new(),
+            top_gcroot: None,
+            top_realized_out_path: None,
+            noticed_profiles: BTreeSet::new(),
+            profile_notices: Vec::new(),
+            telemetry_buffer: Vec::new(),
+            last_telemetry_sec: None,
+            last_exhaustion_warn_sec: None,
+            retry_attempts: 0,
+            preemptions: 0,
+            completed_builds: Vec::new(),
+            shutting_down: false,
+            disk_full_aborted: false,
+            probe_warned: false,
+        };
+
+        let mut engine = SchedulerEngine::new(
+            SchedulerConfig::new(PolicyConfig::default(), ".#test", ActivateAction::Build),
+            Arc::new(DummyBackend),
+            Arc::new(StubProbe::default()),
+            Store::open_in_memory().expect("in-memory store"),
+            Box::new(NullUi),
+        );
+
+        let active_footprint = |s: &RunState| match &s.dag.node(&drv).unwrap().state {
+            NodeState::Running(a) => (a.is_in_safe_tail(), a.active_core_footprint()),
+            other => panic!("expected Running, got {other:?}"),
+        };
+
+        // Entering fixupPhase latches safe tail and reports newly entered safe tail.
+        assert!(engine.handle_worker_event_buffered(
+            WorkerEvent::PhaseChanged {
+                drv_path: drv.clone(),
+                phase: "fixupPhase".into(),
+                elapsed_sec: 61.0,
+            },
+            &mut state,
+        ));
+        assert_eq!(active_footprint(&state), (true, 1));
+
+        // Post-fixup hook (`postPatchMkspecs`) keeps safe tail active without snapping back to 24c.
+        assert!(!engine.handle_worker_event_buffered(
+            WorkerEvent::PhaseChanged {
+                drv_path: drv.clone(),
+                phase: "postPatchMkspecs".into(),
+                elapsed_sec: 63.0,
+            },
+            &mut state,
+        ));
+        assert_eq!(active_footprint(&state), (true, 1));
+
+        // Explicit check phase (`installCheckPhase`) exits safe tail and restores full 24c footprint.
+        assert!(!engine.handle_worker_event_buffered(
+            WorkerEvent::PhaseChanged {
+                drv_path: drv.clone(),
+                phase: "installCheckPhase".into(),
+                elapsed_sec: 65.0,
+            },
+            &mut state,
+        ));
+        assert_eq!(active_footprint(&state), (false, 24));
+
+        // Re-entering distPhase latches safe tail again and triggers dispatch wakeup.
+        assert!(engine.handle_worker_event_buffered(
+            WorkerEvent::PhaseChanged {
+                drv_path: drv.clone(),
+                phase: "distPhase".into(),
+                elapsed_sec: 70.0,
+            },
+            &mut state,
+        ));
+        assert_eq!(active_footprint(&state), (true, 1));
+
+        // Verify CPU/contention telemetry fields are persisted into RunTelemetrySample.
+        state.capture_telemetry_sample(70.0);
+        let sample = state.telemetry_buffer.last().expect("telemetry captured");
+        assert_eq!(sample.psi_cpu_some10, Some(4.5));
+        assert_eq!(sample.user_psi_cpu_some10, Some(1.2));
+        assert_eq!(sample.system_psi_cpu_some10, Some(0.4));
+        assert_eq!(sample.non_build_busy_cores, Some(2.25));
+    }
+
+    #[test]
+    fn compute_effective_cores_keeps_budget_anchored_across_solo_overlap_and_yellow_transitions() {
+        use crate::config::policy::BudgetsConfig;
+        use crate::types::{GIB, MemInfo, PressureBand, PsiMetric};
+
+        let make_active =
+            |name: &str, mode: ScheduleMode, is_lightweight: bool, cores: u16| ActiveBuild {
+                drv_path: DrvPath::from(format!(
+                    "/nix/store/0123456789abcdef0123456789abcdef-{name}-1.0.drv"
+                )),
+                pkg_key: PkgKey::from(name),
+                mode,
+                mode_source: ModeSource::Default,
+                accelerator: Accelerator::None,
+                quiet_host: false,
+                force_solo: false,
+                is_mem_heavy: false,
+                is_lightweight,
+                assigned_cores: cores,
+                effective_core_footprint: cores,
+                predicted_peak_bytes: GIB,
+                live_commit_bytes: GIB,
+                ram_commit_bytes: GIB,
+                est_wall_sec: 60.0,
+                started_unix: 1_700_000_000,
+                elapsed_sec: 10.0,
+                current_phase: Some("buildPhase".into()),
+                in_safe_tail: false,
+                attempt: 1,
+                concurrent_jobs_start: 1,
+                concurrent_jobs_max: 1,
+                pressure_band_at_start: PressureBand::Green,
+                mem_avail_at_start: 80 * GIB,
+                preempting: false,
+            };
+
+        let caps = HostCapabilities {
+            host_threads: 32,
+            online_threads: 32,
+            mem_total_bytes: 128 * GIB,
+            psi_mem_io_available: true,
+            ..Default::default()
+        };
+        let green_admission = AdmissionController::new(BudgetsConfig::default(), caps.clone());
+        assert_eq!(green_admission.band(), PressureBand::Green);
+        assert_eq!(green_admission.core_budget(32), 30);
+        assert_eq!(green_admission.solo_core_budget(32), 32);
+
+        let mut yellow_admission = AdmissionController::new(BudgetsConfig::default(), caps);
+        let yellow_snap = SystemSnapshot {
+            timestamp_unix: 1_700_000_010,
+            mem: MemInfo {
+                mem_total_bytes: 128 * GIB,
+                mem_available_bytes: 80 * GIB,
+                ..Default::default()
+            },
+            psi_memory: PsiMetric {
+                some_avg10: 12.0,
+                ..Default::default()
+            },
+            host_threads: 32,
+            ..Default::default()
+        };
+        yellow_admission.update_pressure(&yellow_snap, 10.0);
+        assert_eq!(yellow_admission.band(), PressureBand::Yellow);
+        assert_eq!(yellow_admission.core_budget(32), 16);
+        assert_eq!(yellow_admission.solo_core_budget(32), 16);
+
+        // 1. Single solo build at 32c in Green (green=30, solo=32) -> (32, 32).
+        let solo_32 = make_active("solo-pkg", ScheduleMode::Parallel, false, 32);
+        assert_eq!(
+            compute_effective_cores(std::slice::from_ref(&solo_32), &green_admission, 32),
+            (32, 32)
+        );
+
+        // 2. Single build at 32c after pressure drops to Yellow (green=16, solo=16) -> (32, 16).
+        assert_eq!(
+            compute_effective_cores(std::slice::from_ref(&solo_32), &yellow_admission, 32),
+            (32, 16)
+        );
+
+        // 3. Concurrent builds with temporary installCheckPhase overlap
+        //    (cores_used=36, green=30, solo=32) -> (36, 30), never inflated to 36 or 32.
+        let mut qt_check = make_active("qtbase", ScheduleMode::Parallel, false, 24);
+        qt_check.update_phase(Some("fixupPhase".into()));
+        qt_check.update_phase(Some("installCheckPhase".into()));
+        let concurrent_12 = make_active("peer-pkg", ScheduleMode::Parallel, false, 12);
+        assert_eq!(
+            compute_effective_cores(&[qt_check, concurrent_12], &green_admission, 32),
+            (36, 30)
+        );
+
+        // 4. Concurrent builds when pressure drops to Yellow (cores_used=30, green=16, solo=16)
+        //    -> (30, 16).
+        let peer_a = make_active("peer-a", ScheduleMode::Parallel, false, 15);
+        let peer_b = make_active("peer-b", ScheduleMode::Parallel, false, 15);
+        assert_eq!(
+            compute_effective_cores(&[peer_a.clone(), peer_b], &yellow_admission, 32),
+            (30, 16)
+        );
+
+        // 5. Single build at 15c <= green=30 -> (15, 30).
+        assert_eq!(
+            compute_effective_cores(&[peer_a], &green_admission, 32),
+            (15, 30)
+        );
+
+        // 6. Fast-lane (Fetch + Lightweight) builds alongside a single 32c solo build
+        //    keep active_compute == 1 -> (32, 32).
+        let fetch_job = make_active("src-tarball", ScheduleMode::Fetch, false, 1);
+        let lightweight_job = make_active("wrap-bin", ScheduleMode::Parallel, true, 1);
+        assert_eq!(
+            compute_effective_cores(&[solo_32, fetch_job, lightweight_job], &green_admission, 32),
+            (32, 32)
+        );
+
+        // Extra guard: single build exceeding solo_budget never stretches denominator past solo_budget,
+        // and idle builds report active budget cleanly.
+        let oversub_solo = make_active("oversub", ScheduleMode::Parallel, false, 36);
+        assert_eq!(
+            compute_effective_cores(&[oversub_solo], &green_admission, 32),
+            (36, 32)
+        );
+        assert_eq!(compute_effective_cores(&[], &green_admission, 32), (0, 30));
+        assert_eq!(compute_effective_cores(&[], &yellow_admission, 32), (0, 16));
     }
 }

@@ -1,29 +1,23 @@
+use std::collections::HashMap;
+
 use crate::config::policy::BudgetsConfig;
 use crate::control::drain::DrainController;
 use crate::control::pressure::{PressureConfig, PressureController, is_memory_exhausted};
 use crate::control::sizer::{
-    SizerCandidate, SizerContext, allocate_ready_queue, effective_admit_mem_bytes,
-    max_ram_fitting_cores, resolve_core_bounds,
+    AllocationReason, BatchPlan, SizerCandidate, SizerContext, effective_admit_mem_bytes,
+    effective_core_footprint_for, max_ram_fitting_cores, min_parallel_cores, plan_ready_batch,
+    resolve_core_bounds,
 };
-use crate::profiler::aggregator::predict_admit_mem_bytes;
 use crate::types::{
-    ActiveBuild, AdmissionDecision, CgroupStats, ColdPrior, DeferReason, DrvPath, GIB,
-    HostCapabilities, MIB, PkgProfile, PressureBand, ScheduleMode, SwapKind, SystemSnapshot,
+    ActiveBuild, BuildKind, BuildTiming, CgroupStats, DeferReason, DrainTarget, DrvPath, GIB,
+    HostCapabilities, ModeSource, PkgProfile, PressureBand, SAFE_TAIL_MIN_HELD_RAM_BYTES,
+    ScheduleMode, SwapKind, SystemSnapshot,
 };
 
 pub const MAX_CONCURRENT_FETCHES: u16 = 4;
+pub const MAX_CONCURRENT_LIGHTWEIGHT: u16 = 4;
 pub const ARC_PACE_MIN_COMMIT_BYTES: u64 = GIB;
-pub const TAIL_PHASE_MIN_FORECAST_BYTES: u64 = 512 * MIB;
-
-/// Phases strictly after compilation, linking, testing, and installation where outputs are only
-/// patched, stripped, or archived. Explicitly excludes `installPhase`, which can run heavy
-/// parallel compilation or documentation generation.
-pub fn is_safe_tail_phase(phase: Option<&str>) -> bool {
-    matches!(
-        phase,
-        Some("fixupPhase" | "distPhase" | "stripPhase" | "pythonOutputDistPhase")
-    )
-}
+pub const TAIL_PHASE_MIN_FORECAST_BYTES: u64 = SAFE_TAIL_MIN_HELD_RAM_BYTES;
 
 /// Computes canonical physical-RAM commit for an active build's cgroup sample across all swap
 /// topologies (`anon_commit + zswap + swap_current * zram_ram_factor`).
@@ -83,41 +77,70 @@ pub struct HeadroomSnapshot {
 }
 
 #[derive(Clone, Debug)]
-pub struct AdmissionCandidate<'a> {
+pub struct LaunchCandidate<'a> {
     pub drv_path: &'a DrvPath,
     pub mode: ScheduleMode,
-    pub cold_prior: ColdPrior,
+    pub mode_source: ModeSource,
+    pub build_kind: BuildKind,
+    pub is_lightweight: bool,
     pub quiet_host: bool,
     pub profile: Option<&'a PkgProfile>,
-    pub rule_min_cores: Option<u16>,
-    pub rule_max_cores: Option<u16>,
+    pub timing: BuildTiming,
+    pub manual_min_cores: Option<u16>,
+    pub manual_max_cores: Option<u16>,
     pub force_solo: bool,
     pub retry_cores_cap: Option<u16>,
     /// Memory multiplier from `RetryConstraint` (`1.0` normally; `1.25..=2.0` after OOM retries).
     pub retry_mem_multiplier: f64,
     pub critical_path_sec: f64,
-    /// Total launch-eligible ready compute derivations (used for Strict Solo Bottleneck detection).
-    pub ready_compute_count: usize,
-    /// Subsequent ready compute peers for water-filling lookahead `Q_k`.
-    pub lookahead_peers: &'a [SizerCandidate<'a>],
-    /// True when another launch-eligible ready job fits directly in `E_ram` (preferred over solo swap spill).
-    pub has_other_ram_fitting_ready: bool,
+    pub downstream_critical_path_sec: f64,
+    pub downstream_compute_count: usize,
+    pub downstream_compute_work_sec: f64,
+    pub should_reprobe: bool,
+    pub is_mem_heavy: bool,
 }
 
-impl<'a> AdmissionCandidate<'a> {
+impl<'a> LaunchCandidate<'a> {
     pub fn as_sizer_candidate(&self) -> SizerCandidate<'a> {
         SizerCandidate {
             drv_path: self.drv_path,
             mode: self.mode,
-            cold_prior: self.cold_prior,
+            mode_source: self.mode_source,
+            build_kind: self.build_kind,
             profile: self.profile,
-            rule_min_cores: self.rule_min_cores,
-            rule_max_cores: self.rule_max_cores,
+            timing: self.timing,
+            manual_min_cores: self.manual_min_cores,
+            manual_max_cores: self.manual_max_cores,
             retry_cores_cap: self.retry_cores_cap,
             retry_mem_multiplier: self.retry_mem_multiplier,
             critical_path_sec: self.critical_path_sec,
+            downstream_critical_path_sec: self.downstream_critical_path_sec,
+            downstream_compute_count: self.downstream_compute_count,
+            downstream_compute_work_sec: self.downstream_compute_work_sec,
+            should_reprobe: self.should_reprobe,
+            is_mem_heavy: self.is_mem_heavy,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedLaunch {
+    pub drv_path: DrvPath,
+    pub mode: ScheduleMode,
+    pub is_lightweight: bool,
+    pub cores: u16,
+    pub estimated_commit_bytes: u64,
+    pub effective_core_footprint: u16,
+    pub uses_arc_reclaim: bool,
+    pub solo_with_swap: bool,
+    pub forced_progress: bool,
+    pub reason: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct DispatchPlan {
+    pub launches: Vec<PlannedLaunch>,
+    pub defer_reason: Option<DeferReason>,
 }
 
 /// Closed-loop PSI + swap-topology + discounted-ARC + in-RAM conservation admission controller.
@@ -237,6 +260,16 @@ impl AdmissionController {
         }
     }
 
+    /// Maximum concurrent `is_lightweight` fast-lane builds: `min(4, max_jobs, uid_cap)` (>= 1).
+    pub fn lightweight_cap(&self) -> usize {
+        let base = usize::from(MAX_CONCURRENT_LIGHTWEIGHT).min(usize::from(self.max_jobs()));
+        let capped = match self.caps.effective_uid_cap() {
+            Some(uid_cap) => base.min(usize::from(uid_cap)),
+            None => base,
+        };
+        capped.max(1)
+    }
+
     pub fn preempt_in_flight(&self) -> Option<&DrvPath> {
         self.preempt_in_flight.as_ref()
     }
@@ -296,12 +329,14 @@ impl AdmissionController {
     fn needs_arc_ramp_pacing(
         &self,
         mode: ScheduleMode,
+        is_lightweight: bool,
         estimated_commit_bytes: u64,
         direct_remaining_bytes: u64,
         arc_reclaimable_bytes: u64,
         host_mem_total_bytes: u64,
     ) -> bool {
         if mode == ScheduleMode::Fetch
+            || is_lightweight
             || estimated_commit_bytes < self.config.arc_pace_min_commit_bytes
         {
             return false;
@@ -358,7 +393,7 @@ impl AdmissionController {
             } else {
                 job.ram_commit_bytes
             };
-            let remaining_forecast = if is_safe_tail_phase(job.current_phase.as_deref()) {
+            let remaining_forecast = if job.is_in_safe_tail() {
                 job.predicted_peak_bytes
                     .min(ram_used.max(TAIL_PHASE_MIN_FORECAST_BYTES))
             } else {
@@ -381,13 +416,11 @@ impl AdmissionController {
     }
 
     /// Evaluates whether a build should be preempted in `Critical` state.
-    /// Requires `active_compute >= 2`, no preemption already in flight, 30s post-preemption
-    /// cooldown elapsed, and 15s continuous `Critical` persistence.
+    /// Requires `active_compute >= 2` (excluding `Fetch` and `is_lightweight` fast-lane builds),
+    /// no preemption already in flight, 30s post-preemption cooldown elapsed, and 15s continuous
+    /// `Critical` persistence.
     pub fn check_preemption(&mut self, active: &[ActiveBuild], now_sec: f64) -> Option<DrvPath> {
-        let active_compute = active
-            .iter()
-            .filter(|j| j.mode != ScheduleMode::Fetch)
-            .count();
+        let active_compute = active.iter().filter(|j| !j.is_fast_lane()).count();
         if self.band() != PressureBand::Critical || active_compute <= 1 {
             return None;
         }
@@ -424,12 +457,19 @@ impl AdmissionController {
     }
 
     /// Records a launched build for Yellow pacing and Green ARC-ramp pacing.
-    /// `Fetch` fast-lane launches do not arm Yellow compute pacing or reset solo timers.
-    pub fn record_launch(&mut self, mode: ScheduleMode, now_sec: f64, uses_arc_reclaim: bool) {
+    /// Fast-lane (`Fetch` and `is_lightweight`) launches do not arm Yellow compute pacing or
+    /// reset solo starvation/PSI timers.
+    pub fn record_launch(
+        &mut self,
+        mode: ScheduleMode,
+        is_lightweight: bool,
+        now_sec: f64,
+        uses_arc_reclaim: bool,
+    ) {
         if uses_arc_reclaim {
             self.last_arc_launch_at = Some(now_sec);
         }
-        if mode == ScheduleMode::Fetch {
+        if mode == ScheduleMode::Fetch || is_lightweight {
             return;
         }
         self.last_launch_at = Some(now_sec);
@@ -437,43 +477,89 @@ impl AdmissionController {
         self.solo_starvation_since = None;
     }
 
-    /// Evaluates whether `cand` can be admitted now using UID-bounded Fetch fast-laning,
-    /// queue-aware water-filling core sizing, dynamic `is_mem_heavy` co-schedule gating,
-    /// cold-ARC ramp pacing, unified in-RAM conservation, and disk-only solo swap progress.
-    pub fn evaluate(
+    pub fn record_planned_launch(&mut self, launch: &PlannedLaunch, now_sec: f64) {
+        self.record_launch(
+            launch.mode,
+            launch.is_lightweight,
+            now_sec,
+            launch.uses_arc_reclaim,
+        );
+    }
+
+    /// Three-phase atomic batch dispatch planner:
+    /// 1. Fast-lane (`Fetch` + `Lightweight`) and `Exclusive`/`force_solo` solo gates,
+    /// 2. Eligible compute filtering + pure stateless `sizer::plan_ready_batch`,
+    /// 3. Ordered commit against running virtual headroom and Yellow/ARC pacing (falling back
+    ///    to disk-only solo swap spill + 120s starvation guard on an empty compute host).
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_next_launches(
         &mut self,
-        cand: &AdmissionCandidate<'_>,
-        snapshot: &SystemSnapshot,
+        ready_fetch: &[LaunchCandidate<'_>],
+        ready_lightweight: &[LaunchCandidate<'_>],
+        ready_compute: &[LaunchCandidate<'_>],
+        unstarted_compute: &[SizerCandidate<'_>],
         active: &[ActiveBuild],
+        snapshot: &SystemSnapshot,
         drain: &mut DrainController,
+        auto_apply_profiles: bool,
         now_sec: f64,
-    ) -> AdmissionDecision {
+    ) -> DispatchPlan {
         let active_fetch = active
             .iter()
             .filter(|j| j.mode == ScheduleMode::Fetch)
             .count();
-        let active_compute = active.len().saturating_sub(active_fetch);
+        let active_lightweight = active
+            .iter()
+            .filter(|j| j.mode != ScheduleMode::Fetch && j.is_lightweight)
+            .count();
+        let active_compute = active.iter().filter(|j| !j.is_fast_lane()).count();
+        let active_total = active.len();
 
         if active_compute > 0 {
             self.solo_psi_grace_since = None;
             self.solo_starvation_since = None;
         }
 
-        if let Err(reason) = self.check_launch_gates(
-            cand,
-            snapshot,
-            active,
-            active_compute,
-            active_fetch,
-            drain,
-            now_sec,
-        ) {
-            return AdmissionDecision::Defer(reason);
+        if ready_fetch.is_empty() && ready_lightweight.is_empty() && ready_compute.is_empty() {
+            return DispatchPlan::default();
         }
 
-        let headroom = self.compute_headroom(snapshot, active);
-        if cand.mode == ScheduleMode::Fetch {
-            return self.evaluate_fetch(cand, snapshot, headroom);
+        if active.iter().any(|j| j.mode.is_exclusive() || j.force_solo) {
+            return DispatchPlan {
+                launches: Vec::new(),
+                defer_reason: Some(DeferReason::ExclusiveDraining),
+            };
+        }
+
+        if active.is_empty() && is_memory_exhausted(snapshot) {
+            return DispatchPlan {
+                launches: Vec::new(),
+                defer_reason: Some(DeferReason::MemoryExhaustedHalt),
+            };
+        }
+
+        match self.band() {
+            PressureBand::Red if !active.is_empty() => {
+                return DispatchPlan {
+                    launches: Vec::new(),
+                    defer_reason: Some(DeferReason::PressureRed),
+                };
+            }
+            PressureBand::Critical if !active.is_empty() => {
+                return DispatchPlan {
+                    launches: Vec::new(),
+                    defer_reason: Some(DeferReason::PressureCritical),
+                };
+            }
+            _ => {}
+        }
+
+        let uid_cap = self.caps.effective_uid_cap().map(usize::from);
+        if uid_cap.is_some_and(|cap| active_total >= cap) {
+            return DispatchPlan {
+                launches: Vec::new(),
+                defer_reason: Some(DeferReason::UidPoolExhausted),
+            };
         }
 
         let host_threads = if snapshot.host_threads > 0 {
@@ -486,148 +572,538 @@ impl AdmissionController {
         } else {
             self.caps.mem_total_bytes
         };
+        let headroom = self.compute_headroom(snapshot, active);
+        let pool_cores = self.core_budget(host_threads);
+        let solo_cores = self.solo_core_budget(host_threads);
+        let mut last_defer: Option<DeferReason> = None;
+
+        // Phase 1A: Exclusive build gate (never batched; blocks Fetch/Lightweight via DrainTarget).
+        // Prefer the currently targeted Exclusive derivation so a newer higher-CP Exclusive sibling
+        // cannot deadlock against `DrainTarget::Exclusive(target)`.
+        let targeted_excl = match drain.target() {
+            DrainTarget::Exclusive(target_drv) => ready_compute
+                .iter()
+                .find(|c| c.drv_path == target_drv && c.mode.is_exclusive()),
+            _ => None,
+        };
+        if let Some(excl) =
+            targeted_excl.or_else(|| ready_compute.iter().find(|c| c.mode.is_exclusive()))
+        {
+            let has_other_fit = self.has_other_ram_fitting_ready(
+                excl.drv_path,
+                ready_fetch,
+                ready_lightweight,
+                ready_compute,
+                active_fetch,
+                active_lightweight,
+                drain,
+                headroom.effective_ram_bytes,
+                pool_cores,
+                host_threads,
+                host_mem_total,
+                auto_apply_profiles,
+            );
+            match self.evaluate_exclusive_or_force_solo(
+                excl,
+                snapshot,
+                active,
+                active_compute,
+                headroom,
+                solo_cores,
+                host_threads,
+                host_mem_total,
+                auto_apply_profiles,
+                has_other_fit,
+                drain,
+                now_sec,
+            ) {
+                Ok(launch) => {
+                    return DispatchPlan {
+                        launches: vec![launch],
+                        defer_reason: None,
+                    };
+                }
+                Err(reason) => {
+                    return DispatchPlan {
+                        launches: Vec::new(),
+                        defer_reason: Some(reason),
+                    };
+                }
+            }
+        }
+
+        // Phase 1B: Top-ready `force_solo` retry on an idle host (never batched).
+        if active.is_empty()
+            && let Some(top_solo) = ready_compute
+                .first()
+                .filter(|c| c.force_solo && !c.mode.is_exclusive())
+        {
+            let has_other_fit = self.has_other_ram_fitting_ready(
+                top_solo.drv_path,
+                ready_fetch,
+                ready_lightweight,
+                ready_compute,
+                active_fetch,
+                active_lightweight,
+                drain,
+                headroom.effective_ram_bytes,
+                pool_cores,
+                host_threads,
+                host_mem_total,
+                auto_apply_profiles,
+            );
+            match self.evaluate_exclusive_or_force_solo(
+                top_solo,
+                snapshot,
+                active,
+                active_compute,
+                headroom,
+                solo_cores,
+                host_threads,
+                host_mem_total,
+                auto_apply_profiles,
+                has_other_fit,
+                drain,
+                now_sec,
+            ) {
+                Ok(launch) => {
+                    return DispatchPlan {
+                        launches: vec![launch],
+                        defer_reason: None,
+                    };
+                }
+                Err(reason) => {
+                    if matches!(drain.target(), DrainTarget::ReservedGiant(_)) {
+                        return DispatchPlan {
+                            launches: Vec::new(),
+                            defer_reason: Some(reason),
+                        };
+                    }
+                    last_defer.get_or_insert(reason);
+                }
+            }
+        }
+
+        // Phase 1C: Fast-lane dispatch (`Fetch` then `Lightweight`).
+        // Both are gated by DrainController, Red/Critical, MemoryExhaustedHalt, uid_cap,
+        // per-lane caps, and admit_budget_bytes, and are exempt from Yellow/ARC pacing.
+        let mut launches = Vec::new();
+        let mut rem_admit_bytes = headroom.admit_budget_bytes;
+        let mut rem_direct_bytes = headroom
+            .direct_ram_bytes
+            .saturating_sub(headroom.unmaterialized_bytes);
+        let mut planned_total = active_total;
+        let mut planned_fetch = active_fetch;
+        let mut planned_lightweight = active_lightweight;
+
+        let fetch_cap = usize::from(self.fetch_cap());
+        for cand in ready_fetch {
+            if uid_cap.is_some_and(|cap| planned_total >= cap) {
+                last_defer.get_or_insert(DeferReason::UidPoolExhausted);
+                break;
+            }
+            if planned_fetch >= fetch_cap {
+                last_defer.get_or_insert(DeferReason::FetchCapReached);
+                break;
+            }
+            if let Err(reason) = drain.allows_launch(cand.drv_path, cand.mode) {
+                last_defer.get_or_insert(reason);
+                continue;
+            }
+            let predicted = effective_admit_mem_bytes(&cand.as_sizer_candidate(), 1);
+            if predicted > rem_admit_bytes && snapshot.mem.mem_total_bytes > 0 {
+                last_defer.get_or_insert(DeferReason::MemHeadroomInsufficient);
+                continue;
+            }
+            launches.push(PlannedLaunch {
+                drv_path: cand.drv_path.clone(),
+                mode: cand.mode,
+                is_lightweight: false,
+                cores: 1,
+                estimated_commit_bytes: predicted,
+                effective_core_footprint: 0,
+                uses_arc_reclaim: false,
+                solo_with_swap: false,
+                forced_progress: false,
+                reason: "fetch_fast_lane",
+            });
+            rem_admit_bytes = rem_admit_bytes.saturating_sub(predicted);
+            rem_direct_bytes = rem_direct_bytes.saturating_sub(predicted);
+            planned_total += 1;
+            planned_fetch += 1;
+        }
+
+        let lw_cap = self.lightweight_cap();
+        for cand in ready_lightweight {
+            if uid_cap.is_some_and(|cap| planned_total >= cap) {
+                last_defer.get_or_insert(DeferReason::UidPoolExhausted);
+                break;
+            }
+            if planned_lightweight >= lw_cap {
+                break;
+            }
+            if cand.mode != ScheduleMode::Parallel
+                || cand.force_solo
+                || cand.retry_cores_cap.is_some()
+            {
+                continue;
+            }
+            if let Err(reason) = drain.allows_launch(cand.drv_path, cand.mode) {
+                last_defer.get_or_insert(reason);
+                continue;
+            }
+            let predicted = effective_admit_mem_bytes(&cand.as_sizer_candidate(), 1);
+            if predicted > rem_admit_bytes && snapshot.mem.mem_total_bytes > 0 {
+                last_defer.get_or_insert(DeferReason::MemHeadroomInsufficient);
+                continue;
+            }
+            launches.push(PlannedLaunch {
+                drv_path: cand.drv_path.clone(),
+                mode: cand.mode,
+                is_lightweight: true,
+                cores: 1,
+                estimated_commit_bytes: predicted,
+                effective_core_footprint: 0,
+                uses_arc_reclaim: false,
+                solo_with_swap: false,
+                forced_progress: false,
+                reason: "lightweight_fast_lane",
+            });
+            rem_admit_bytes = rem_admit_bytes.saturating_sub(predicted);
+            rem_direct_bytes = rem_direct_bytes.saturating_sub(predicted);
+            planned_total += 1;
+            planned_lightweight += 1;
+        }
+
+        if ready_compute.is_empty() {
+            return DispatchPlan {
+                defer_reason: if launches.is_empty() {
+                    last_defer
+                } else {
+                    None
+                },
+                launches,
+            };
+        }
+
+        // Phase 2: Compute capacity gates + candidate filtering + pure batch planning.
+        let remaining_uids = uid_cap.map_or(usize::MAX, |cap| cap.saturating_sub(planned_total));
+        if remaining_uids == 0 {
+            return DispatchPlan {
+                defer_reason: if launches.is_empty() {
+                    last_defer.or(Some(DeferReason::UidPoolExhausted))
+                } else {
+                    Some(DeferReason::UidPoolExhausted)
+                },
+                launches,
+            };
+        }
+
+        let max_compute_jobs = usize::from(self.max_jobs());
+        let slots_avail = max_compute_jobs
+            .saturating_sub(active_compute)
+            .min(remaining_uids);
+        if slots_avail == 0 {
+            return DispatchPlan {
+                defer_reason: Some(DeferReason::MaxJobsReached),
+                launches,
+            };
+        }
+
+        if self.band() == PressureBand::Yellow
+            && self
+                .last_launch_at
+                .is_some_and(|t| now_sec - t < self.config.yellow_pace_sec)
+        {
+            return DispatchPlan {
+                defer_reason: Some(DeferReason::YellowPacing),
+                launches,
+            };
+        }
+
+        let active_has_heavy = active.iter().any(|j| !j.is_fast_lane() && j.is_mem_heavy);
         let cores_used = active
             .iter()
-            .map(|j| u32::from(j.effective_core_footprint))
+            .map(|j| u32::from(j.active_core_footprint()))
             .sum::<u32>()
             .min(u32::from(u16::MAX)) as u16;
+        let cores_avail = pool_cores.saturating_sub(cores_used);
 
-        let sizer_cand = cand.as_sizer_candidate();
-        let mut queue: Vec<SizerCandidate<'_>> = Vec::with_capacity(1 + cand.lookahead_peers.len());
-        queue.push(sizer_cand.clone());
-        queue.extend(
-            cand.lookahead_peers
-                .iter()
-                .filter(|p| p.drv_path != cand.drv_path)
-                .cloned(),
-        );
+        let mut eligible_compute: Vec<&LaunchCandidate<'_>> =
+            Vec::with_capacity(ready_compute.len());
+        let mut sizer_ready: Vec<SizerCandidate<'_>> = Vec::with_capacity(ready_compute.len());
 
-        // Account for UIDs already occupied by active Fetch workers so water-filling allocates
-        // all `B_green` cores across the compute jobs that can actually launch under `uid_cap`.
-        let effective_max_compute_jobs = match self.caps.effective_uid_cap() {
-            Some(uid_cap) => {
-                let remaining_uids = usize::from(uid_cap).saturating_sub(active.len());
-                let max_by_uid = active_compute
-                    .saturating_add(remaining_uids)
-                    .min(usize::from(u16::MAX)) as u16;
-                self.max_jobs().min(max_by_uid).max(1)
+        for cand in ready_compute {
+            if cand.mode == ScheduleMode::Fetch
+                || cand.is_lightweight
+                || cand.mode.is_exclusive()
+                || cand.force_solo
+            {
+                if cand.force_solo && !active.is_empty() {
+                    last_defer.get_or_insert(DeferReason::HeavyCoScheduleBlocked);
+                }
+                continue;
             }
-            None => self.max_jobs(),
-        };
+            if let Err(reason) = drain.allows_launch(cand.drv_path, cand.mode) {
+                last_defer.get_or_insert(reason);
+                continue;
+            }
 
-        let ready_compute = cand.ready_compute_count.max(queue.len());
+            let mut sc = cand.as_sizer_candidate();
+            let bounds = resolve_core_bounds(
+                &sc,
+                pool_cores,
+                host_threads,
+                host_mem_total,
+                auto_apply_profiles,
+            );
+            let min_c = min_parallel_cores(&sc, bounds, pool_cores, headroom.effective_ram_bytes);
+            let min_pred = effective_admit_mem_bytes(&sc, min_c);
+            let dynamically_heavy =
+                cand.is_mem_heavy || self.caps.is_mem_heavy(min_pred, cand.profile);
+            sc.is_mem_heavy = dynamically_heavy;
+
+            if self.band() == PressureBand::Yellow && active_has_heavy && dynamically_heavy {
+                last_defer.get_or_insert(DeferReason::HeavyCoScheduleBlocked);
+                continue;
+            }
+
+            eligible_compute.push(cand);
+            sizer_ready.push(sc);
+        }
+
+        if eligible_compute.is_empty() {
+            // If only non-top `force_solo` retries remain on an empty host, allow solo evaluation.
+            if active.is_empty()
+                && launches.is_empty()
+                && let Some(solo) = ready_compute
+                    .iter()
+                    .find(|c| c.force_solo && drain.allows_launch(c.drv_path, c.mode).is_ok())
+            {
+                match self.evaluate_exclusive_or_force_solo(
+                    solo,
+                    snapshot,
+                    active,
+                    active_compute,
+                    headroom,
+                    solo_cores,
+                    host_threads,
+                    host_mem_total,
+                    auto_apply_profiles,
+                    false,
+                    drain,
+                    now_sec,
+                ) {
+                    Ok(launch) => {
+                        return DispatchPlan {
+                            launches: vec![launch],
+                            defer_reason: None,
+                        };
+                    }
+                    Err(reason) => last_defer = Some(reason),
+                }
+            }
+            return DispatchPlan {
+                defer_reason: last_defer,
+                launches,
+            };
+        }
+
         let sizer_ctx = SizerContext {
             host_threads,
             host_mem_total_bytes: host_mem_total,
-            pressure_band: self.band(),
-            budgets: self.budgets.clone(),
-            max_jobs: effective_max_compute_jobs,
-            active_compute,
-            ready_compute,
-            cores_used,
-            admit_budget_bytes: headroom.admit_budget_bytes,
-        };
-
-        let Some(alloc) = allocate_ready_queue(&queue, &sizer_ctx).into_iter().next() else {
-            return AdmissionDecision::Defer(DeferReason::CoreBudgetFull);
-        };
-
-        let pool_budget = if alloc.is_strict_solo {
-            self.solo_core_budget(host_threads)
-        } else {
-            self.core_budget(host_threads)
-        };
-        let cores_avail = pool_budget.saturating_sub(cores_used);
-        let min_cores = alloc.floor_cores;
-        let target_cores = alloc.target_cores.min(cores_avail);
-        if target_cores < min_cores {
-            return AdmissionDecision::Defer(DeferReason::CoreBudgetFull);
-        }
-
-        match self.try_admit_in_ram(
-            cand,
-            &sizer_cand,
-            min_cores,
-            target_cores,
-            pool_budget,
+            pool_cores,
+            solo_cores,
             cores_avail,
-            headroom,
-            host_mem_total,
-            active,
-            active_compute > 0,
-            now_sec,
-        ) {
-            Ok(decision) => {
-                self.solo_psi_grace_since = None;
-                self.solo_starvation_since = None;
-                return decision;
+            slots_avail,
+            active_compute,
+            effective_ram_bytes: headroom.effective_ram_bytes,
+            admit_budget_bytes: rem_admit_bytes,
+            allow_multiple_heavy_in_batch: self.band() != PressureBand::Yellow,
+            auto_apply_profiles,
+        };
+
+        let batch_plan = plan_ready_batch(&sizer_ready, unstarted_compute, active, &sizer_ctx);
+
+        // Phase 3: Commit planned batch in order against virtual headroom and pacing.
+        match batch_plan {
+            BatchPlan::WaitForCores { .. } => DispatchPlan {
+                launches,
+                defer_reason: Some(DeferReason::WaitingForCores),
+            },
+            BatchPlan::Launch(allocs) => {
+                let by_drv: HashMap<&DrvPath, &LaunchCandidate<'_>> = eligible_compute
+                    .iter()
+                    .copied()
+                    .map(|c| (c.drv_path, c))
+                    .collect();
+
+                let batch_pool = if allocs
+                    .first()
+                    .is_some_and(|a| a.reason == AllocationReason::Solo)
+                {
+                    solo_cores
+                } else {
+                    pool_cores
+                };
+                let mut rem_cores = batch_pool.saturating_sub(cores_used);
+                let mut armed_yellow_pace = false;
+                let mut armed_arc_pace = self
+                    .last_arc_launch_at
+                    .is_some_and(|t| now_sec - t < self.config.arc_pace_sec);
+                let mut planned_has_heavy = active_has_heavy;
+                let mut committed_compute = 0usize;
+
+                for alloc in allocs {
+                    let Some(&cand) = by_drv.get(&alloc.drv_path) else {
+                        continue;
+                    };
+                    if self.band() == PressureBand::Yellow && armed_yellow_pace {
+                        last_defer = Some(DeferReason::YellowPacing);
+                        break;
+                    }
+
+                    let sc = cand.as_sizer_candidate();
+                    let cores = alloc.cores.max(1);
+                    let estimated_commit = effective_admit_mem_bytes(&sc, cores);
+                    let footprint = effective_core_footprint_for(&sc, cores, batch_pool);
+
+                    if estimated_commit > rem_admit_bytes {
+                        last_defer.get_or_insert(DeferReason::MemHeadroomInsufficient);
+                        continue;
+                    }
+                    if (active_compute > 0 || committed_compute > 0) && footprint > rem_cores {
+                        last_defer.get_or_insert(DeferReason::CoreBudgetFull);
+                        continue;
+                    }
+
+                    let is_heavy = self.caps.is_mem_heavy(estimated_commit, cand.profile);
+                    if self.band() == PressureBand::Yellow && planned_has_heavy && is_heavy {
+                        last_defer.get_or_insert(DeferReason::HeavyCoScheduleBlocked);
+                        continue;
+                    }
+
+                    let uses_arc_reclaim = self.needs_arc_ramp_pacing(
+                        cand.mode,
+                        false,
+                        estimated_commit,
+                        rem_direct_bytes,
+                        headroom.arc_reclaimable_bytes,
+                        host_mem_total,
+                    );
+                    if uses_arc_reclaim && armed_arc_pace {
+                        last_defer = Some(DeferReason::ArcRampPacing);
+                        if committed_compute > 0 {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let reason = match alloc.reason {
+                        AllocationReason::Solo => "solo_fits_ram_budget",
+                        AllocationReason::Batch => "batch_fits_ram_budget",
+                        AllocationReason::Backfill => "backfill_fits_ram_budget",
+                    };
+                    launches.push(PlannedLaunch {
+                        drv_path: cand.drv_path.clone(),
+                        mode: cand.mode,
+                        is_lightweight: false,
+                        cores,
+                        estimated_commit_bytes: estimated_commit,
+                        effective_core_footprint: footprint,
+                        uses_arc_reclaim,
+                        solo_with_swap: false,
+                        forced_progress: false,
+                        reason,
+                    });
+                    rem_admit_bytes = rem_admit_bytes.saturating_sub(estimated_commit);
+                    rem_direct_bytes = rem_direct_bytes.saturating_sub(estimated_commit);
+                    rem_cores = rem_cores.saturating_sub(footprint);
+                    committed_compute += 1;
+                    if is_heavy {
+                        planned_has_heavy = true;
+                    }
+                    if self.band() == PressureBand::Yellow {
+                        armed_yellow_pace = true;
+                    }
+                    if uses_arc_reclaim {
+                        armed_arc_pace = true;
+                    }
+                }
+
+                if committed_compute > 0 {
+                    self.solo_psi_grace_since = None;
+                    self.solo_starvation_since = None;
+                }
+
+                DispatchPlan {
+                    defer_reason: if committed_compute == 0 {
+                        last_defer
+                    } else {
+                        None
+                    },
+                    launches,
+                }
             }
-            Err(DeferReason::MemHeadroomInsufficient) => {}
-            Err(other) => return AdmissionDecision::Defer(other),
-        }
+            BatchPlan::Empty => {
+                if active_compute == 0 && launches.is_empty() {
+                    let top = eligible_compute[0];
+                    match self.evaluate_solo_progress(
+                        top,
+                        snapshot,
+                        headroom,
+                        solo_cores,
+                        host_threads,
+                        host_mem_total,
+                        auto_apply_profiles,
+                        now_sec,
+                    ) {
+                        Ok(launch) => {
+                            return DispatchPlan {
+                                launches: vec![launch],
+                                defer_reason: None,
+                            };
+                        }
+                        Err(reason) => {
+                            return DispatchPlan {
+                                launches,
+                                defer_reason: Some(reason),
+                            };
+                        }
+                    }
+                }
 
-        if active_compute > 0 || cand.has_other_ram_fitting_ready {
-            return AdmissionDecision::Defer(DeferReason::MemHeadroomInsufficient);
-        }
-
-        let (_, solo_max_cores) = resolve_core_bounds(
-            &sizer_cand,
-            self.solo_core_budget(host_threads),
-            host_threads,
-            host_mem_total,
-        );
-        self.evaluate_solo_progress(
-            cand,
-            &sizer_cand,
-            snapshot,
-            min_cores,
-            target_cores,
-            solo_max_cores,
-            pool_budget,
-            headroom,
-            host_mem_total,
-            now_sec,
-        )
-    }
-
-    fn evaluate_fetch(
-        &self,
-        cand: &AdmissionCandidate<'_>,
-        snapshot: &SystemSnapshot,
-        headroom: HeadroomSnapshot,
-    ) -> AdmissionDecision {
-        let predicted_bytes = predict_admit_mem_bytes(cand.profile, cand.cold_prior, 1);
-        if predicted_bytes > headroom.admit_budget_bytes && snapshot.mem.mem_total_bytes > 0 {
-            return AdmissionDecision::Defer(DeferReason::MemHeadroomInsufficient);
-        }
-
-        // Exempt lightweight Fetch jobs from ZFS ARC ramp pacing so warm ARC never stalls fetches.
-        AdmissionDecision::Admit {
-            cores: 1,
-            estimated_commit_bytes: predicted_bytes,
-            effective_core_footprint: 0,
-            uses_arc_reclaim: false,
-            solo_with_swap: false,
-            forced_progress: false,
-            reason: "fetch_fast_lane",
+                let reason = if cores_avail == 0 {
+                    DeferReason::CoreBudgetFull
+                } else {
+                    DeferReason::MemHeadroomInsufficient
+                };
+                DispatchPlan {
+                    launches,
+                    defer_reason: last_defer.or(Some(reason)),
+                }
+            }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn check_launch_gates(
-        &self,
-        cand: &AdmissionCandidate<'_>,
+    fn evaluate_exclusive_or_force_solo(
+        &mut self,
+        cand: &LaunchCandidate<'_>,
         snapshot: &SystemSnapshot,
         active: &[ActiveBuild],
         active_compute: usize,
-        active_fetch: usize,
+        headroom: HeadroomSnapshot,
+        solo_cores: u16,
+        host_threads: u16,
+        host_mem_total: u64,
+        auto_apply_profiles: bool,
+        has_other_ram_fitting_ready: bool,
         drain: &mut DrainController,
         now_sec: f64,
-    ) -> Result<(), DeferReason> {
+    ) -> Result<PlannedLaunch, DeferReason> {
         drain.allows_launch(cand.drv_path, cand.mode)?;
-        if active.iter().any(|j| j.mode.is_exclusive() || j.force_solo) {
-            return Err(DeferReason::ExclusiveDraining);
-        }
+
         if cand.mode.is_exclusive() {
             drain.check_exclusive_ready(
                 snapshot,
@@ -636,186 +1112,220 @@ impl AdmissionController {
                 cand.quiet_host,
                 now_sec,
             )?;
-        } else if cand.force_solo && !active.is_empty() {
+        } else if !active.is_empty() {
             return Err(DeferReason::HeavyCoScheduleBlocked);
         }
 
-        if active.is_empty() && is_memory_exhausted(snapshot) {
-            return Err(DeferReason::MemoryExhaustedHalt);
-        }
-
-        // Enforce static `nixbld` UID pool ceiling across compute + fetch combined.
-        if let Some(uid_cap) = self.caps.effective_uid_cap()
-            && active.len() >= usize::from(uid_cap)
+        if self.band() == PressureBand::Yellow
+            && self
+                .last_launch_at
+                .is_some_and(|t| now_sec - t < self.config.yellow_pace_sec)
         {
-            return Err(DeferReason::UidPoolExhausted);
+            return Err(DeferReason::YellowPacing);
         }
 
-        if cand.mode == ScheduleMode::Fetch {
-            if active_fetch >= usize::from(self.fetch_cap()) {
-                return Err(DeferReason::FetchCapReached);
+        let sc = cand.as_sizer_candidate();
+        let bounds = resolve_core_bounds(
+            &sc,
+            solo_cores,
+            host_threads,
+            host_mem_total,
+            auto_apply_profiles,
+        );
+
+        if let Some(cores) = max_ram_fitting_cores(
+            &sc,
+            bounds.min_cores,
+            bounds.max_cores,
+            headroom.admit_budget_bytes,
+        ) {
+            let estimated_commit = effective_admit_mem_bytes(&sc, cores);
+            let footprint = effective_core_footprint_for(&sc, cores, solo_cores);
+            let direct_rem = headroom
+                .direct_ram_bytes
+                .saturating_sub(headroom.unmaterialized_bytes);
+            let uses_arc_reclaim = self.needs_arc_ramp_pacing(
+                cand.mode,
+                false,
+                estimated_commit,
+                direct_rem,
+                headroom.arc_reclaimable_bytes,
+                host_mem_total,
+            );
+            if uses_arc_reclaim
+                && self
+                    .last_arc_launch_at
+                    .is_some_and(|t| now_sec - t < self.config.arc_pace_sec)
+            {
+                return Err(DeferReason::ArcRampPacing);
             }
-        } else if active_compute >= usize::from(self.max_jobs()) {
-            return Err(DeferReason::MaxJobsReached);
+            self.solo_psi_grace_since = None;
+            self.solo_starvation_since = None;
+            return Ok(PlannedLaunch {
+                drv_path: cand.drv_path.clone(),
+                mode: cand.mode,
+                is_lightweight: false,
+                cores,
+                estimated_commit_bytes: estimated_commit,
+                effective_core_footprint: footprint,
+                uses_arc_reclaim,
+                solo_with_swap: false,
+                forced_progress: false,
+                reason: if cand.mode.is_exclusive() {
+                    "exclusive_solo"
+                } else {
+                    "force_solo"
+                },
+            });
         }
 
-        match self.band() {
-            PressureBand::Red if !active.is_empty() => Err(DeferReason::PressureRed),
-            PressureBand::Critical if !active.is_empty() => Err(DeferReason::PressureCritical),
-            PressureBand::Yellow if cand.mode != ScheduleMode::Fetch => {
-                if self
-                    .last_launch_at
-                    .is_some_and(|t| now_sec - t < self.config.yellow_pace_sec)
-                {
-                    return Err(DeferReason::YellowPacing);
-                }
-                Ok(())
-            }
-            _ => Ok(()),
+        if active_compute > 0 || has_other_ram_fitting_ready {
+            return Err(DeferReason::MemHeadroomInsufficient);
         }
+
+        self.evaluate_solo_progress(
+            cand,
+            snapshot,
+            headroom,
+            solo_cores,
+            host_threads,
+            host_mem_total,
+            auto_apply_profiles,
+            now_sec,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn try_admit_in_ram(
+    fn has_other_ram_fitting_ready(
         &self,
-        cand: &AdmissionCandidate<'_>,
-        sizer_cand: &SizerCandidate<'_>,
-        min_cores: u16,
-        target_cores: u16,
-        pool_budget: u16,
-        cores_avail: u16,
-        headroom: HeadroomSnapshot,
-        host_mem_total_bytes: u64,
-        active: &[ActiveBuild],
-        has_active_compute: bool,
-        now_sec: f64,
-    ) -> Result<AdmissionDecision, DeferReason> {
-        // In Yellow, never co-schedule two dynamically heavy builds on this host.
-        if self.band() == PressureBand::Yellow && active.iter().any(|j| j.is_mem_heavy) {
-            let floor_pred = effective_admit_mem_bytes(sizer_cand, min_cores);
-            if self.caps.is_mem_heavy(floor_pred, cand.profile) {
-                return Err(DeferReason::HeavyCoScheduleBlocked);
+        exclude_drv: &DrvPath,
+        ready_fetch: &[LaunchCandidate<'_>],
+        ready_lightweight: &[LaunchCandidate<'_>],
+        ready_compute: &[LaunchCandidate<'_>],
+        active_fetch: usize,
+        active_lightweight: usize,
+        drain: &DrainController,
+        effective_ram_bytes: u64,
+        pool_cores: u16,
+        host_threads: u16,
+        host_mem_total: u64,
+        auto_apply_profiles: bool,
+    ) -> bool {
+        if active_fetch < usize::from(self.fetch_cap()) {
+            for c in ready_fetch {
+                if c.drv_path != exclude_drv
+                    && drain.allows_launch(c.drv_path, c.mode).is_ok()
+                    && effective_admit_mem_bytes(&c.as_sizer_candidate(), 1) <= effective_ram_bytes
+                {
+                    return true;
+                }
             }
         }
-
-        let (cores, estimated_commit, effective_core_footprint) = self.fit_candidate_in_budget(
-            cand,
-            sizer_cand,
-            min_cores,
-            target_cores,
-            pool_budget,
-            cores_avail,
-            headroom.admit_budget_bytes,
-            has_active_compute,
-        )?;
-
-        if self.band() == PressureBand::Yellow
-            && active.iter().any(|j| j.is_mem_heavy)
-            && self.caps.is_mem_heavy(estimated_commit, cand.profile)
-        {
-            return Err(DeferReason::HeavyCoScheduleBlocked);
+        if active_lightweight < self.lightweight_cap() {
+            for c in ready_lightweight {
+                if c.drv_path != exclude_drv
+                    && drain.allows_launch(c.drv_path, c.mode).is_ok()
+                    && effective_admit_mem_bytes(&c.as_sizer_candidate(), 1) <= effective_ram_bytes
+                {
+                    return true;
+                }
+            }
         }
-
-        let direct_remaining_bytes = headroom
-            .direct_ram_bytes
-            .saturating_sub(headroom.unmaterialized_bytes);
-        let uses_arc_reclaim = self.needs_arc_ramp_pacing(
-            cand.mode,
-            estimated_commit,
-            direct_remaining_bytes,
-            headroom.arc_reclaimable_bytes,
-            host_mem_total_bytes,
-        );
-
-        // Pace ARC-backed launches even in `Green` so cold-ARC starts never stampede reclaim.
-        if uses_arc_reclaim
-            && self
-                .last_arc_launch_at
-                .is_some_and(|t| now_sec - t < self.config.arc_pace_sec)
-        {
-            return Err(DeferReason::ArcRampPacing);
+        for c in ready_compute {
+            if c.drv_path != exclude_drv && drain.allows_launch(c.drv_path, c.mode).is_ok() {
+                let sc = c.as_sizer_candidate();
+                let bounds = resolve_core_bounds(
+                    &sc,
+                    pool_cores,
+                    host_threads,
+                    host_mem_total,
+                    auto_apply_profiles,
+                );
+                let min_c = min_parallel_cores(&sc, bounds, pool_cores, effective_ram_bytes);
+                if effective_admit_mem_bytes(&sc, min_c) <= effective_ram_bytes {
+                    return true;
+                }
+            }
         }
-
-        Ok(AdmissionDecision::Admit {
-            cores,
-            estimated_commit_bytes: estimated_commit,
-            effective_core_footprint,
-            uses_arc_reclaim,
-            solo_with_swap: false,
-            forced_progress: false,
-            reason: "fits_ram_budget",
-        })
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
     fn evaluate_solo_progress(
         &mut self,
-        cand: &AdmissionCandidate<'_>,
-        sizer_cand: &SizerCandidate<'_>,
+        cand: &LaunchCandidate<'_>,
         snapshot: &SystemSnapshot,
-        min_cores: u16,
-        target_cores: u16,
-        max_cores: u16,
-        pool_budget: u16,
         headroom: HeadroomSnapshot,
-        host_mem_total_bytes: u64,
+        solo_cores: u16,
+        host_threads: u16,
+        host_mem_total: u64,
+        auto_apply_profiles: bool,
         now_sec: f64,
-    ) -> AdmissionDecision {
+    ) -> Result<PlannedLaunch, DeferReason> {
+        let sc = cand.as_sizer_candidate();
+        let bounds = resolve_core_bounds(
+            &sc,
+            solo_cores,
+            host_threads,
+            host_mem_total,
+            auto_apply_profiles,
+        );
         let direct_remaining_bytes = headroom
             .direct_ram_bytes
             .saturating_sub(headroom.unmaterialized_bytes);
 
-        // Step 2: solo spill into disk swap headroom ONLY (0 on ZramOnly and swapless hosts).
-        // Uses `admit_budget_bytes` so any active Fetch unmaterialized reserve stays conserved.
+        // Step 1: solo spill into disk swap headroom ONLY (0 on ZramOnly and swapless hosts).
         if headroom.solo_swap_headroom_bytes > 0 {
-            let max_solo_cores = (target_cores / 2).max(2).min(max_cores).max(1);
-            let solo_min_cores = min_cores.min(max_solo_cores);
+            let max_solo_cores = (bounds.max_cores / 2).max(2).min(bounds.max_cores).max(1);
+            let solo_min_cores = bounds.min_cores.min(max_solo_cores);
             let ram_plus_swap = headroom
                 .admit_budget_bytes
                 .saturating_add(headroom.solo_swap_headroom_bytes);
 
-            if let Some(solo_cores) =
-                max_ram_fitting_cores(sizer_cand, solo_min_cores, max_solo_cores, ram_plus_swap)
+            if let Some(assigned) =
+                max_ram_fitting_cores(&sc, solo_min_cores, max_solo_cores, ram_plus_swap)
             {
                 self.solo_starvation_since = None;
                 if matches!(self.band(), PressureBand::Red | PressureBand::Critical) {
                     let since = *self.solo_psi_grace_since.get_or_insert(now_sec);
                     if now_sec - since < self.config.solo_swap_psi_grace_sec {
-                        return AdmissionDecision::Defer(
-                            if self.band() == PressureBand::Critical {
-                                DeferReason::PressureCritical
-                            } else {
-                                DeferReason::PressureRed
-                            },
-                        );
+                        return Err(if self.band() == PressureBand::Critical {
+                            DeferReason::PressureCritical
+                        } else {
+                            DeferReason::PressureRed
+                        });
                     }
                 } else {
                     self.solo_psi_grace_since = None;
                 }
 
-                let solo_predicted_bytes = effective_admit_mem_bytes(sizer_cand, solo_cores);
+                let solo_predicted_bytes = effective_admit_mem_bytes(&sc, assigned);
                 let effective_core_footprint =
-                    compute_core_footprint(cand, solo_cores, pool_budget);
+                    effective_core_footprint_for(&sc, assigned, solo_cores);
                 let uses_arc_reclaim = self.needs_arc_ramp_pacing(
                     cand.mode,
+                    false,
                     solo_predicted_bytes,
                     direct_remaining_bytes,
                     headroom.arc_reclaimable_bytes,
-                    host_mem_total_bytes,
+                    host_mem_total,
                 );
-                return AdmissionDecision::Admit {
-                    cores: solo_cores,
+                return Ok(PlannedLaunch {
+                    drv_path: cand.drv_path.clone(),
+                    mode: cand.mode,
+                    is_lightweight: false,
+                    cores: assigned,
                     estimated_commit_bytes: solo_predicted_bytes,
                     effective_core_footprint,
                     uses_arc_reclaim,
                     solo_with_swap: true,
                     forced_progress: false,
                     reason: "solo_with_swap",
-                };
+                });
             }
         }
 
-        // Step 2 did not fit; clear its PSI grace timer before evaluating Step 3 starvation wait.
+        // Step 2: per-derivation starvation guard (120s) when swap headroom cannot satisfy peak.
         self.solo_psi_grace_since = None;
         let since = match &self.solo_starvation_since {
             Some((tracked_drv, started)) if tracked_drv == cand.drv_path => *started,
@@ -832,23 +1342,26 @@ impl AdmissionController {
             SwapKind::None => !is_memory_exhausted(snapshot),
         };
         if now_sec - since >= self.config.max_starvation_wait_sec && swap_safe {
-            // Bound forced-progress cores strictly to 2 (diskless/zram) or 4 (disk swap) for OOM
-            // safety even if a manual rule requested a higher `minCores`.
             let max_force_cores = match snapshot.mem.swap.kind() {
                 SwapKind::None | SwapKind::ZramOnly => 2,
                 SwapKind::DiskOnly | SwapKind::Hybrid => 4,
             };
-            let forced_cores = max_cores.clamp(1, max_force_cores);
-            let forced_predicted_bytes = effective_admit_mem_bytes(sizer_cand, forced_cores);
-            let effective_core_footprint = compute_core_footprint(cand, forced_cores, pool_budget);
+            let forced_cores = bounds.max_cores.clamp(1, max_force_cores);
+            let forced_predicted_bytes = effective_admit_mem_bytes(&sc, forced_cores);
+            let effective_core_footprint =
+                effective_core_footprint_for(&sc, forced_cores, solo_cores);
             let uses_arc_reclaim = self.needs_arc_ramp_pacing(
                 cand.mode,
+                false,
                 forced_predicted_bytes,
                 direct_remaining_bytes,
                 headroom.arc_reclaimable_bytes,
-                host_mem_total_bytes,
+                host_mem_total,
             );
-            return AdmissionDecision::Admit {
+            return Ok(PlannedLaunch {
+                drv_path: cand.drv_path.clone(),
+                mode: cand.mode,
+                is_lightweight: false,
                 cores: forced_cores,
                 estimated_commit_bytes: forced_predicted_bytes,
                 effective_core_footprint,
@@ -856,75 +1369,27 @@ impl AdmissionController {
                 solo_with_swap: headroom.solo_swap_headroom_bytes > 0,
                 forced_progress: true,
                 reason: "solo_starvation_force_admit",
-            };
+            });
         }
 
-        AdmissionDecision::Defer(DeferReason::MemHeadroomInsufficient)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn fit_candidate_in_budget(
-        &self,
-        cand: &AdmissionCandidate<'_>,
-        sizer_cand: &SizerCandidate<'_>,
-        min_cores: u16,
-        target_cores: u16,
-        pool_budget: u16,
-        cores_avail: u16,
-        admit_budget_bytes: u64,
-        has_active_compute: bool,
-    ) -> Result<(u16, u64, u16), DeferReason> {
-        let is_oversubscriber = cand.profile.is_some_and(|p| p.is_oversubscriber);
-        if is_oversubscriber {
-            let assigned_cores = target_cores;
-            let footprint = compute_core_footprint(cand, assigned_cores, pool_budget);
-            if has_active_compute && footprint > cores_avail {
-                return Err(DeferReason::CoreBudgetFull);
-            }
-            let predicted_bytes = effective_admit_mem_bytes(sizer_cand, assigned_cores);
-            if predicted_bytes <= admit_budget_bytes {
-                return Ok((assigned_cores, predicted_bytes, footprint));
-            }
-            return Err(DeferReason::MemHeadroomInsufficient);
-        }
-
-        let Some(assigned_cores) =
-            max_ram_fitting_cores(sizer_cand, min_cores, target_cores, admit_budget_bytes)
-        else {
-            return Err(DeferReason::MemHeadroomInsufficient);
-        };
-        let predicted_bytes = effective_admit_mem_bytes(sizer_cand, assigned_cores);
-        let footprint = compute_core_footprint(cand, assigned_cores, pool_budget);
-        if has_active_compute && footprint > cores_avail {
-            return Err(DeferReason::CoreBudgetFull);
-        }
-
-        Ok((assigned_cores, predicted_bytes, footprint))
+        Err(DeferReason::MemHeadroomInsufficient)
     }
 }
 
 /// Selects the preemption victim in `Critical` state:
-/// non-exclusive, non-`force_solo`, non-fetch active builds with
+/// non-exclusive, non-`force_solo`, non-fast-lane (`!is_fast_lane()`) active compute builds with
 /// `live_commit_bytes >= min_victim_bytes` (1 GiB), preferring smallest `elapsed_sec` (least work
 /// lost) and tie-breaking by largest `live_commit_bytes`. Falls back to largest `live_commit_bytes`
 /// if none exceeds 1 GiB. Never preempts when `active_compute <= 1`.
 pub fn select_preemption_victim(active: &[ActiveBuild], min_victim_bytes: u64) -> Option<DrvPath> {
-    let active_compute = active
-        .iter()
-        .filter(|j| j.mode != ScheduleMode::Fetch)
-        .count();
+    let active_compute = active.iter().filter(|j| !j.is_fast_lane()).count();
     if active_compute <= 1 {
         return None;
     }
 
     let eligible: Vec<&ActiveBuild> = active
         .iter()
-        .filter(|j| {
-            !j.mode.is_exclusive()
-                && !j.force_solo
-                && j.mode != ScheduleMode::Fetch
-                && !j.preempting
-        })
+        .filter(|j| !j.mode.is_exclusive() && !j.force_solo && !j.is_fast_lane() && !j.preempting)
         .collect();
     if eligible.is_empty() {
         return None;
@@ -959,43 +1424,22 @@ pub fn select_preemption_victim(active: &[ActiveBuild], min_victim_bytes: u64) -
     }
 }
 
-fn compute_core_footprint(cand: &AdmissionCandidate<'_>, cores: u16, pool_budget: u16) -> u16 {
-    if cand.mode == ScheduleMode::Fetch {
-        return 0;
-    }
-    let Some(prof) = cand.profile else {
-        return cores;
-    };
-    if !prof.is_oversubscriber {
-        return cores;
-    }
-
-    // Prefer measured CPU parallelism directly so a build whose P50 parallelism <= assigned cores
-    // never falls through to multiplying by PID/thread ratio.
-    let empirical = if let Some(par) = prof.build_parallelism_p50 {
-        par.ceil().clamp(0.0, f64::from(u16::MAX)) as u16
-    } else if let Some(ratio) = prof.oversubscription_max
-        && ratio > 1.0
-    {
-        (f64::from(cores) * ratio).ceil().min(f64::from(u16::MAX)) as u16
-    } else {
-        cores
-    };
-
-    empirical.clamp(cores, pool_budget.max(cores))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::policy::QuietGateConfig;
     use crate::types::{
-        Accelerator, DaemonConfig, MIB, MemInfo, ModeSource, PkgKey, PsiMetric, SwapInfo, ZfsArc,
+        Accelerator, DaemonConfig, MIB, MemInfo, PkgKey, PsiMetric, SwapInfo, ZfsArc,
     };
+
+    fn drv(name: &str) -> DrvPath {
+        DrvPath::from(format!("/nix/store/{name:0<32}-{name}.drv"))
+    }
 
     fn workstation_caps(static_uids: Option<u16>) -> HostCapabilities {
         HostCapabilities {
             host_threads: 32,
+            online_threads: 32,
             mem_total_bytes: 128 * GIB,
             swap_kind: SwapKind::DiskOnly,
             zfs_present: true,
@@ -1008,6 +1452,11 @@ mod tests {
                 static_build_users: static_uids,
                 ..Default::default()
             },
+            daemon_cpu_weight: None,
+            user_slice_cpu_weight: None,
+            daemon_nice: None,
+            daemon_cpu_sched_policy: None,
+            daemon_io_weight: None,
         }
     }
 
@@ -1033,7 +1482,10 @@ mod tests {
             psi_io: PsiMetric::default(),
             build_io_psi: None,
             psi_cpu: Some(PsiMetric::default()),
+            user_psi_cpu: None,
+            system_psi_cpu: None,
             host_cpu_busy_ratio: Some(0.05),
+            non_build_busy_cores: None,
             zfs_arc: (arc_gib > 0).then_some(ZfsArc {
                 size_bytes: arc_gib * GIB,
                 c_min_bytes: 4 * GIB,
@@ -1051,6 +1503,7 @@ mod tests {
     fn active_job(
         name: &str,
         mode: ScheduleMode,
+        is_lightweight: bool,
         cores: u16,
         predicted_gib: u64,
         live_gib: u64,
@@ -1059,7 +1512,7 @@ mod tests {
         is_mem_heavy: bool,
     ) -> ActiveBuild {
         ActiveBuild {
-            drv_path: DrvPath::from(format!("/nix/store/{name:0<32}-{name}.drv")),
+            drv_path: drv(name),
             pkg_key: PkgKey::from(name),
             mode,
             mode_source: ModeSource::Default,
@@ -1067,8 +1520,9 @@ mod tests {
             quiet_host: mode.is_exclusive(),
             force_solo: mode.is_exclusive(),
             is_mem_heavy,
+            is_lightweight,
             assigned_cores: cores,
-            effective_core_footprint: if mode == ScheduleMode::Fetch {
+            effective_core_footprint: if mode == ScheduleMode::Fetch || is_lightweight {
                 0
             } else {
                 cores
@@ -1076,9 +1530,11 @@ mod tests {
             predicted_peak_bytes: predicted_gib * GIB,
             live_commit_bytes: live_gib * GIB,
             ram_commit_bytes: ram_gib * GIB,
+            est_wall_sec: 120.0,
             started_unix: 1_700_000_000,
             elapsed_sec,
             current_phase: Some("buildPhase".into()),
+            in_safe_tail: false,
             attempt: 1,
             concurrent_jobs_start: 1,
             concurrent_jobs_max: 2,
@@ -1089,43 +1545,85 @@ mod tests {
     }
 
     fn candidate<'a>(
-        drv: &'a DrvPath,
+        drv_path: &'a DrvPath,
         mode: ScheduleMode,
-        cold_prior: ColdPrior,
-    ) -> AdmissionCandidate<'a> {
-        AdmissionCandidate {
-            drv_path: drv,
+        build_kind: BuildKind,
+    ) -> LaunchCandidate<'a> {
+        let timing = build_kind.initial_timing();
+        let is_lightweight = build_kind == BuildKind::Lightweight && mode == ScheduleMode::Parallel;
+        LaunchCandidate {
+            drv_path,
             mode,
-            cold_prior,
+            mode_source: ModeSource::Default,
+            build_kind,
+            is_lightweight,
             quiet_host: mode.is_exclusive(),
             profile: None,
-            rule_min_cores: None,
-            rule_max_cores: None,
-            force_solo: false,
+            timing,
+            manual_min_cores: None,
+            manual_max_cores: None,
+            force_solo: mode.is_exclusive(),
             retry_cores_cap: None,
             retry_mem_multiplier: 1.0,
-            critical_path_sec: 100.0,
-            ready_compute_count: 1,
-            lookahead_peers: &[],
-            has_other_ram_fitting_ready: false,
+            critical_path_sec: timing.wall_sec_at(4).max(1.0),
+            downstream_critical_path_sec: 0.0,
+            downstream_compute_count: 0,
+            downstream_compute_work_sec: 0.0,
+            should_reprobe: false,
+            is_mem_heavy: matches!(
+                build_kind,
+                BuildKind::Cuda | BuildKind::Rocm | BuildKind::ExclusivePgo
+            ),
         }
     }
 
+    fn plan_compute_only(
+        ctrl: &mut AdmissionController,
+        compute: &[LaunchCandidate<'_>],
+        active: &[ActiveBuild],
+        snap: &SystemSnapshot,
+        drain: &mut DrainController,
+        now_sec: f64,
+    ) -> DispatchPlan {
+        let unstarted: Vec<SizerCandidate<'_>> = compute
+            .iter()
+            .map(LaunchCandidate::as_sizer_candidate)
+            .collect();
+        ctrl.plan_next_launches(
+            &[],
+            &[],
+            compute,
+            &unstarted,
+            active,
+            snap,
+            drain,
+            true,
+            now_sec,
+        )
+    }
+
     #[test]
-    fn fetch_fast_lane_bypasses_compute_max_jobs_uses_zero_cores_and_enforces_uid_and_fetch_caps() {
-        // Host with J_max = 8 and static UID pool = 10.
+    fn fast_lane_fetch_and_lightweight_enforce_all_five_invariants() {
+        // Host with max_jobs = 8 and static UID pool = 10.
         let mut ctrl =
             AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(10)));
+        assert_eq!(ctrl.fetch_cap(), 4);
+        assert_eq!(ctrl.lightweight_cap(), 4);
+
         let mut drain = DrainController::new(QuietGateConfig::default());
         let snap = workstation_snapshot(80, 0, 0.0);
-        let drv = DrvPath::from("/nix/store/11111111111111111111111111111111-src.drv");
+        let d_fetch = drv("src");
+        let d_lw1 = drv("lw1");
+        let d_lw2 = drv("lw2");
 
-        // All 8 compute slots full (using all 28 compute cores): Fetch STILL admits with 0 cores!
-        let mut active: Vec<ActiveBuild> = (0..8)
+        // All 8 compute slots full (using all 28 compute cores): Fetch & Lightweight STILL admit
+        // with 0 core footprint up to remaining UID slots (10 - 8 = 2)!
+        let active_full: Vec<ActiveBuild> = (0..8)
             .map(|i| {
                 active_job(
                     &format!("c{i}"),
                     ScheduleMode::Parallel,
+                    false,
                     4,
                     2,
                     1,
@@ -1135,240 +1633,360 @@ mod tests {
                 )
             })
             .collect();
-        match ctrl.evaluate(
-            &candidate(&drv, ScheduleMode::Fetch, ColdPrior::Fetch),
+        let plan = ctrl.plan_next_launches(
+            &[candidate(&d_fetch, ScheduleMode::Fetch, BuildKind::Fetch)],
+            &[
+                candidate(&d_lw1, ScheduleMode::Parallel, BuildKind::Lightweight),
+                candidate(&d_lw2, ScheduleMode::Parallel, BuildKind::Lightweight),
+            ],
+            &[],
+            &[],
+            &active_full,
             &snap,
-            &active,
             &mut drain,
+            true,
             0.0,
-        ) {
-            AdmissionDecision::Admit {
-                cores,
-                effective_core_footprint,
-                reason,
-                ..
-            } => {
-                assert_eq!(cores, 1);
-                assert_eq!(effective_core_footprint, 0);
-                assert_eq!(reason, "fetch_fast_lane");
-            }
-            other => panic!("expected Fetch fast-lane admit, got {other:?}"),
-        }
-
-        // Fill the remaining 2 UID slots with fetches -> 10/10 UIDs used -> UidPoolExhausted.
-        active.push(active_job(
-            "f0",
-            ScheduleMode::Fetch,
-            1,
-            0,
-            0,
-            0,
-            1.0,
-            false,
-        ));
-        active.push(active_job(
-            "f1",
-            ScheduleMode::Fetch,
-            1,
-            0,
-            0,
-            0,
-            1.0,
-            false,
-        ));
-        assert_eq!(
-            ctrl.evaluate(
-                &candidate(&drv, ScheduleMode::Fetch, ColdPrior::Fetch),
-                &snap,
-                &active,
-                &mut drain,
-                1.0
-            ),
-            AdmissionDecision::Defer(DeferReason::UidPoolExhausted)
         );
+        assert_eq!(plan.launches.len(), 2);
+        assert_eq!(plan.launches[0].drv_path, d_fetch);
+        assert_eq!(plan.launches[0].effective_core_footprint, 0);
+        assert!(!plan.launches[0].is_lightweight);
+        assert_eq!(plan.launches[1].drv_path, d_lw1);
+        assert_eq!(plan.launches[1].cores, 1);
+        assert_eq!(plan.launches[1].effective_core_footprint, 0);
+        assert!(plan.launches[1].is_lightweight);
 
-        // With ample UIDs (32) and J_max = 8, fetch_cap = min(4, 8) = 4.
-        let mut ctrl32 =
-            AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
-        assert_eq!(ctrl32.fetch_cap(), 4);
-        let four_fetches: Vec<ActiveBuild> = (0..4)
-            .map(|i| {
-                active_job(
-                    &format!("f{i}"),
-                    ScheduleMode::Fetch,
-                    1,
-                    0,
-                    0,
-                    0,
-                    1.0,
-                    false,
-                )
-            })
-            .collect();
-        assert_eq!(
-            ctrl32.evaluate(
-                &candidate(&drv, ScheduleMode::Fetch, ColdPrior::Fetch),
-                &snap,
-                &four_fetches,
-                &mut drain,
-                2.0
-            ),
-            AdmissionDecision::Defer(DeferReason::FetchCapReached)
-        );
-
-        // On a 4T/8 GiB VM (J_max = 2), fetch_cap scales down to min(4, 2) = 2.
-        let small_vm_caps = HostCapabilities {
+        // lightweight_cap scales down on small hosts (4T/8G -> max_jobs = 2 -> cap = 2).
+        let small_caps = HostCapabilities {
             host_threads: 4,
             mem_total_bytes: 8 * GIB,
             swap_kind: SwapKind::DiskOnly,
             psi_mem_io_available: true,
             ..Default::default()
         };
-        let mut small_ctrl = AdmissionController::new(BudgetsConfig::default(), small_vm_caps);
+        let small_ctrl = AdmissionController::new(BudgetsConfig::default(), small_caps);
+        assert_eq!(small_ctrl.lightweight_cap(), 2);
         assert_eq!(small_ctrl.fetch_cap(), 2);
-        assert_eq!(
-            small_ctrl.evaluate(
-                &candidate(&drv, ScheduleMode::Fetch, ColdPrior::Fetch),
-                &snap,
-                &four_fetches[..2],
-                &mut drain,
-                2.5
-            ),
-            AdmissionDecision::Defer(DeferReason::FetchCapReached)
-        );
 
-        // When effective_ram_bytes saturates to 0 (MemAvailable <= reserve_bytes), Fetch MUST
-        // defer on MemHeadroomInsufficient rather than bypassing RAM checks.
-        let zero_effective_snap = workstation_snapshot(4, 0, 0.0); // 4 GiB < 6.4 GiB reserve -> E_ram = 0
-        assert_eq!(zero_effective_snap.effective_ram_bytes(0.70), 0);
-        assert_eq!(
-            ctrl32.evaluate(
-                &candidate(&drv, ScheduleMode::Fetch, ColdPrior::Fetch),
-                &zero_effective_snap,
-                &[],
-                &mut drain,
-                3.0
-            ),
-            AdmissionDecision::Defer(DeferReason::MemHeadroomInsufficient)
+        // Active Lightweight does NOT break Strict Solo for a lone ready compute build!
+        let mut ctrl32 =
+            AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
+        let active_lw = vec![active_job(
+            "lw-running",
+            ScheduleMode::Parallel,
+            true,
+            1,
+            0,
+            0,
+            0,
+            0.5,
+            false,
+        )];
+        let d_big = drv("llvm");
+        let solo_plan = plan_compute_only(
+            &mut ctrl32,
+            &[candidate(
+                &d_big,
+                ScheduleMode::Parallel,
+                BuildKind::BigParallel,
+            )],
+            &active_lw,
+            &snap,
+            &mut drain,
+            1.0,
         );
+        assert_eq!(solo_plan.launches.len(), 1);
+        assert_eq!(solo_plan.launches[0].cores, 32);
+
+        // DrainController ReservedGiant blocks Lightweight (while keeping non-force_solo Fetch).
+        let d_giant = drv("giant");
+        drain.update_reservation(
+            Some(crate::control::drain::TopReadyJob {
+                drv_path: &d_giant,
+                min_mem_bytes: 40 * GIB,
+                force_solo: false,
+            }),
+            60 * GIB,
+            20 * GIB,
+            1,
+            0.0,
+        );
+        drain.update_reservation(
+            Some(crate::control::drain::TopReadyJob {
+                drv_path: &d_giant,
+                min_mem_bytes: 40 * GIB,
+                force_solo: false,
+            }),
+            60 * GIB,
+            20 * GIB,
+            1,
+            60.0,
+        );
+        let drained_plan = ctrl32.plan_next_launches(
+            &[candidate(&d_fetch, ScheduleMode::Fetch, BuildKind::Fetch)],
+            &[candidate(
+                &d_lw1,
+                ScheduleMode::Parallel,
+                BuildKind::Lightweight,
+            )],
+            &[],
+            &[],
+            &active_lw,
+            &snap,
+            &mut drain,
+            true,
+            61.0,
+        );
+        assert_eq!(drained_plan.launches.len(), 1);
+        assert_eq!(drained_plan.launches[0].drv_path, d_fetch);
+
+        // In Yellow pressure: Lightweight is exempt from YellowPacing AND does not arm it!
+        let mut yellow_ctrl =
+            AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
+        let mut yellow_drain = DrainController::new(QuietGateConfig::default());
+        let mut yellow_snap = workstation_snapshot(80, 0, 0.0);
+        yellow_snap.psi_memory.some_avg10 = 12.0;
+        yellow_ctrl.update_pressure(&yellow_snap, 0.0);
+        assert_eq!(yellow_ctrl.band(), PressureBand::Yellow);
+
+        yellow_ctrl.record_launch(ScheduleMode::Parallel, false, 0.0, false);
+        let lw_during_pace = yellow_ctrl.plan_next_launches(
+            &[],
+            &[candidate(
+                &d_lw1,
+                ScheduleMode::Parallel,
+                BuildKind::Lightweight,
+            )],
+            &[candidate(
+                &d_big,
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+            )],
+            &[],
+            &[],
+            &yellow_snap,
+            &mut yellow_drain,
+            true,
+            2.0,
+        );
+        assert_eq!(lw_during_pace.launches.len(), 1);
+        assert_eq!(lw_during_pace.launches[0].drv_path, d_lw1);
+        assert_eq!(lw_during_pace.defer_reason, Some(DeferReason::YellowPacing));
+
+        // Recording the Lightweight launch must NOT reset the Yellow pacing clock!
+        yellow_ctrl.record_planned_launch(&lw_during_pace.launches[0], 9.0);
+        let after_pace = plan_compute_only(
+            &mut yellow_ctrl,
+            &[candidate(
+                &d_big,
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+            )],
+            &[],
+            &yellow_snap,
+            &mut yellow_drain,
+            10.5,
+        );
+        assert_eq!(after_pace.launches.len(), 1);
+
+        // 1 heavy compute + 1 Lightweight in Critical must NEVER trigger preemption!
+        let mut crit_ctrl =
+            AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
+        let mut crit_snap = workstation_snapshot(10, 0, 0.50);
+        crit_snap.psi_memory.full_avg10 = 30.0;
+        crit_ctrl.update_pressure(&crit_snap, 0.0);
+        assert_eq!(crit_ctrl.band(), PressureBand::Critical);
+        let one_heavy_one_lw = vec![
+            active_job(
+                "h1",
+                ScheduleMode::Parallel,
+                false,
+                8,
+                20,
+                18,
+                18,
+                100.0,
+                true,
+            ),
+            active_job("lw", ScheduleMode::Parallel, true, 1, 0, 0, 0, 1.0, false),
+        ];
+        assert_eq!(crit_ctrl.check_preemption(&one_heavy_one_lw, 20.0), None);
+        assert_eq!(select_preemption_victim(&one_heavy_one_lw, GIB), None);
     }
 
     #[test]
-    fn active_force_solo_build_blocks_all_siblings_and_is_immune_to_preemption() {
+    fn atomic_batch_dispatch_launches_balanced_wave_and_paces_second_item_on_warm_arc() {
+        let mut ctrl =
+            AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
+        let mut drain = DrainController::new(QuietGateConfig::default());
+        let d1 = drv("big1");
+        let d2 = drv("big2");
+
+        // Ample direct RAM: both BigParallel jobs launch atomically at [15c, 15c] on B_green=30.
+        let cold_snap = workstation_snapshot(80, 0, 0.0);
+        let cands = vec![
+            candidate(&d1, ScheduleMode::Parallel, BuildKind::BigParallel),
+            candidate(&d2, ScheduleMode::Parallel, BuildKind::BigParallel),
+        ];
+        let plan = plan_compute_only(&mut ctrl, &cands, &[], &cold_snap, &mut drain, 0.0);
+        assert_eq!(plan.launches.len(), 2);
+        assert_eq!(plan.launches[0].cores, 15);
+        assert_eq!(plan.launches[1].cores, 15);
+
+        // Warm ZFS ARC (direct_ram == 0, 50 GiB reclaimable): item 0 launches at its balanced
+        // 15c width while item 1 stops cleanly on ArcRampPacing for 9s!
+        let warm_arc = workstation_snapshot(6, 54, 0.0);
+        let warm_plan = plan_compute_only(&mut ctrl, &cands, &[], &warm_arc, &mut drain, 0.0);
+        assert_eq!(warm_plan.launches.len(), 1);
+        assert_eq!(warm_plan.launches[0].drv_path, d1);
+        assert_eq!(warm_plan.launches[0].cores, 15);
+        assert!(warm_plan.launches[0].uses_arc_reclaim);
+        ctrl.record_planned_launch(&warm_plan.launches[0], 0.0);
+
+        // At t=4s, item 1 is still ARC-paced; at t=9s it admits into the reserved 15 cores.
+        let active_one = vec![active_job(
+            "big1",
+            ScheduleMode::Parallel,
+            false,
+            15,
+            16,
+            1,
+            1,
+            4.0,
+            false,
+        )];
+        let paced = plan_compute_only(
+            &mut ctrl,
+            &cands[1..],
+            &active_one,
+            &warm_arc,
+            &mut drain,
+            4.0,
+        );
+        assert!(paced.launches.is_empty());
+        assert_eq!(paced.defer_reason, Some(DeferReason::ArcRampPacing));
+
+        let unpaced = plan_compute_only(
+            &mut ctrl,
+            &cands[1..],
+            &active_one,
+            &warm_arc,
+            &mut drain,
+            9.0,
+        );
+        assert_eq!(unpaced.launches.len(), 1);
+        assert_eq!(unpaced.launches[0].drv_path, d2);
+        assert_eq!(unpaced.launches[0].cores, 15);
+    }
+
+    #[test]
+    fn stateless_tail_phase_core_release_and_restore_on_install_check_phase() {
         let mut ctrl =
             AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
         let mut drain = DrainController::new(QuietGateConfig::default());
         let snap = workstation_snapshot(80, 0, 0.0);
-        let sibling = DrvPath::from("/nix/store/11111111111111111111111111111111-sib.drv");
-        let fetch = DrvPath::from("/nix/store/22222222222222222222222222222222-src.drv");
 
-        let mut solo_retry = active_job("retry", ScheduleMode::Flaky, 4, 8, 6, 6, 10.0, false);
-        solo_retry.force_solo = true;
-
-        assert_eq!(
-            ctrl.evaluate(
-                &candidate(&sibling, ScheduleMode::Parallel, ColdPrior::Standard),
-                &snap,
-                std::slice::from_ref(&solo_retry),
-                &mut drain,
-                0.0
-            ),
-            AdmissionDecision::Defer(DeferReason::ExclusiveDraining)
+        // Active 24c build leaves 4c free (below BigParallel's 7c floor -> WaitingForCores).
+        let mut running = active_job(
+            "orca",
+            ScheduleMode::Parallel,
+            false,
+            24,
+            10,
+            4,
+            4,
+            60.0,
+            false,
         );
-        assert_eq!(
-            ctrl.evaluate(
-                &candidate(&fetch, ScheduleMode::Fetch, ColdPrior::Fetch),
-                &snap,
-                std::slice::from_ref(&solo_retry),
-                &mut drain,
-                0.0
-            ),
-            AdmissionDecision::Defer(DeferReason::ExclusiveDraining)
+        let d_next = drv("next-big");
+        let next_cands = vec![candidate(
+            &d_next,
+            ScheduleMode::Parallel,
+            BuildKind::BigParallel,
+        )];
+
+        let waiting = plan_compute_only(
+            &mut ctrl,
+            &next_cands,
+            std::slice::from_ref(&running),
+            &snap,
+            &mut drain,
+            1.0,
         );
+        assert!(waiting.launches.is_empty());
+        assert_eq!(waiting.defer_reason, Some(DeferReason::WaitingForCores));
 
-        let normal = active_job("normal", ScheduleMode::Parallel, 8, 12, 8, 8, 120.0, false);
-        // Even though `solo_retry` has smaller elapsed_sec (10s < 120s), `force_solo` protects it.
-        assert_eq!(
-            select_preemption_victim(&[solo_retry, normal.clone()], GIB),
-            Some(normal.drv_path)
+        // Entering fixupPhase dynamically drops active_core_footprint() from 24 -> 1 (29c free!).
+        running.update_phase(Some("fixupPhase".into()));
+        assert_eq!(running.active_core_footprint(), 1);
+        let released = plan_compute_only(
+            &mut ctrl,
+            &next_cands,
+            std::slice::from_ref(&running),
+            &snap,
+            &mut drain,
+            2.0,
         );
-    }
+        assert_eq!(released.launches.len(), 1);
+        assert_eq!(released.launches[0].cores, 29);
 
-    #[test]
-    fn unified_unmat_uses_zram_ram_factor_and_respects_5s_warmup() {
-        let ctrl = AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
+        // Benign post-fixup hook (`postPatchMkspecs`) keeps safe-tail core release active!
+        running.update_phase(Some("postPatchMkspecs".into()));
+        assert!(running.is_in_safe_tail());
+        assert_eq!(running.active_core_footprint(), 1);
+        let hook_released = plan_compute_only(
+            &mut ctrl,
+            &next_cands,
+            std::slice::from_ref(&running),
+            &snap,
+            &mut drain,
+            2.5,
+        );
+        assert_eq!(hook_released.launches.len(), 1);
+        assert_eq!(hook_released.launches[0].cores, 29);
 
-        // ZramOnly host: 8 GiB zram, 4 GiB used, 1 GiB physical RAM -> zram_ram_factor = 0.25.
-        let zram_snap = SystemSnapshot {
-            mem: MemInfo {
-                mem_total_bytes: 32 * GIB,
-                mem_available_bytes: 16 * GIB,
-                swap: SwapInfo {
-                    zram_total_bytes: 8 * GIB,
-                    zram_used_bytes: 4 * GIB,
-                    zram_mem_used_bytes: GIB,
-                    ..Default::default()
-                },
-            },
-            host_threads: 16,
-            ..Default::default()
-        };
-
-        let cg_stats = CgroupStats {
-            anon_bytes: 6 * GIB,
-            swap_current_bytes: 4 * GIB,
-            ..Default::default()
-        };
-        let ram_commit = sample_ram_commit_bytes(&cg_stats, &zram_snap);
-        // 6 GiB anon + 0.25 * 4 GiB zram = 7 GiB materialized in physical RAM.
-        assert_eq!(ram_commit, 7 * GIB);
-
-        let mut job = active_job("a", ScheduleMode::Parallel, 8, 10, 10, 0, 30.0, false);
-        job.ram_commit_bytes = ram_commit;
-        let hr = ctrl.compute_headroom(&zram_snap, &[job]);
-        assert_eq!(hr.unmaterialized_bytes, 3 * GIB);
-        assert_eq!(hr.solo_swap_headroom_bytes, 0);
-
-        // Fresh job (< 5s warmup) forces ram_used = 0.
-        let j_fresh = active_job("b", ScheduleMode::Parallel, 8, 10, 7, 7, 2.0, false);
-        let hr_fresh = ctrl.compute_headroom(&zram_snap, &[j_fresh]);
-        assert_eq!(hr_fresh.unmaterialized_bytes, 10 * GIB);
+        // Transitioning into installCheckPhase restores active_core_footprint() back to 24!
+        running.update_phase(Some("installCheckPhase".into()));
+        assert!(!running.is_in_safe_tail());
+        assert_eq!(running.active_core_footprint(), 24);
+        let restored = plan_compute_only(
+            &mut ctrl,
+            &next_cands,
+            std::slice::from_ref(&running),
+            &snap,
+            &mut drain,
+            3.0,
+        );
+        assert!(restored.launches.is_empty());
+        assert_eq!(restored.defer_reason, Some(DeferReason::WaitingForCores));
     }
 
     #[test]
     fn solo_giant_uses_disk_swap_only_and_zram_only_caps_force_admit_at_2_cores() {
-        let drv = DrvPath::from("/nix/store/11111111111111111111111111111111-cuda.drv");
+        let d_cuda = drv("cuda");
         let mut drain = DrainController::new(QuietGateConfig::default());
 
-        // DiskOnly host: CUDA cold prior (4G + 2.2G/c). E_ram = 1.6G, E_swap = 11.9G -> total 13.5G.
-        // Fits solo-with-swap at 4 cores (4G + 8.8G = 12.8G <= 13.5G < 4G + 11.0G = 15.0G).
+        // DiskOnly host: CUDA (4G + 2253M/c). E_ram = 1.6G, E_swap = 11.9G -> total 13.5G.
         let mut ctrl =
             AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
         let mut tight_disk = workstation_snapshot(8, 0, 0.0);
         tight_disk.mem.swap.disk_total_bytes = 28 * GIB;
         tight_disk.mem.swap.disk_used_bytes = 0;
-        match ctrl.evaluate(
-            &candidate(&drv, ScheduleMode::Parallel, ColdPrior::Cuda),
-            &tight_disk,
+
+        let plan = plan_compute_only(
+            &mut ctrl,
+            &[candidate(&d_cuda, ScheduleMode::Parallel, BuildKind::Cuda)],
             &[],
+            &tight_disk,
             &mut drain,
             0.0,
-        ) {
-            AdmissionDecision::Admit {
-                cores,
-                solo_with_swap,
-                forced_progress,
-                ..
-            } => {
-                assert_eq!(cores, 4);
-                assert!(solo_with_swap);
-                assert!(!forced_progress);
-            }
-            other => panic!("expected solo_with_swap admit, got {other:?}"),
-        }
+        );
+        assert_eq!(plan.launches.len(), 1);
+        assert_eq!(plan.launches[0].cores, 4);
+        assert!(plan.launches[0].solo_with_swap);
+        assert!(!plan.launches[0].forced_progress);
 
-        // ZramOnly host with 16 GiB zram and only 4 GiB available RAM: solo_swap_headroom == 0,
-        // so it must NOT use zram as solo swap headroom, and after 120s starvation caps force-admit to 2 cores.
+        // ZramOnly host: solo_swap_headroom == 0; defers at t=10s and force-admits at 2c at t=130s.
         let zram_caps = HostCapabilities {
             host_threads: 16,
             mem_total_bytes: 16 * GIB,
@@ -1391,78 +2009,181 @@ mod tests {
             host_threads: 16,
             ..Default::default()
         };
-        assert_eq!(
-            zram_ctrl.evaluate(
-                &candidate(&drv, ScheduleMode::Parallel, ColdPrior::Cuda),
-                &zram_snap,
-                &[],
-                &mut drain,
-                10.0,
-            ),
-            AdmissionDecision::Defer(DeferReason::MemHeadroomInsufficient)
-        );
-        match zram_ctrl.evaluate(
-            &candidate(&drv, ScheduleMode::Parallel, ColdPrior::Cuda),
-            &zram_snap,
+        let defer = plan_compute_only(
+            &mut zram_ctrl,
+            &[candidate(&d_cuda, ScheduleMode::Parallel, BuildKind::Cuda)],
             &[],
+            &zram_snap,
+            &mut drain,
+            10.0,
+        );
+        assert!(defer.launches.is_empty());
+        assert_eq!(
+            defer.defer_reason,
+            Some(DeferReason::MemHeadroomInsufficient)
+        );
+
+        let forced = plan_compute_only(
+            &mut zram_ctrl,
+            &[candidate(&d_cuda, ScheduleMode::Parallel, BuildKind::Cuda)],
+            &[],
+            &zram_snap,
             &mut drain,
             130.0,
-        ) {
-            AdmissionDecision::Admit {
-                cores,
-                solo_with_swap,
-                forced_progress,
-                ..
-            } => {
-                assert_eq!(cores, 2);
-                assert!(!solo_with_swap);
-                assert!(forced_progress);
-            }
-            other => panic!("expected diskless 2-core forced progress, got {other:?}"),
-        }
+        );
+        assert_eq!(forced.launches.len(), 1);
+        assert_eq!(forced.launches[0].cores, 2);
+        assert!(!forced.launches[0].solo_with_swap);
+        assert!(forced.launches[0].forced_progress);
     }
 
     #[test]
-    fn yellow_blocks_dynamic_heavy_co_scheduling_and_critical_preemption_ignores_fetch_and_exclusive()
-     {
+    fn unified_unmat_uses_zram_ram_factor_and_tail_phase_releases_reserve() {
+        let ctrl = AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
+        let zram_snap = SystemSnapshot {
+            mem: MemInfo {
+                mem_total_bytes: 32 * GIB,
+                mem_available_bytes: 16 * GIB,
+                swap: SwapInfo {
+                    zram_total_bytes: 8 * GIB,
+                    zram_used_bytes: 4 * GIB,
+                    zram_mem_used_bytes: GIB,
+                    ..Default::default()
+                },
+            },
+            host_threads: 16,
+            ..Default::default()
+        };
+
+        let cg_stats = CgroupStats {
+            anon_bytes: 6 * GIB,
+            swap_current_bytes: 4 * GIB,
+            ..Default::default()
+        };
+        let ram_commit = sample_ram_commit_bytes(&cg_stats, &zram_snap);
+        assert_eq!(ram_commit, 7 * GIB);
+
+        let mut job = active_job(
+            "a",
+            ScheduleMode::Parallel,
+            false,
+            8,
+            10,
+            10,
+            0,
+            30.0,
+            false,
+        );
+        job.ram_commit_bytes = ram_commit;
+        let hr = ctrl.compute_headroom(&zram_snap, std::slice::from_ref(&job));
+        assert_eq!(hr.unmaterialized_bytes, 3 * GIB);
+
+        // Tail phase releases unmaterialized peak reserve; installPhase retains it.
+        job.predicted_peak_bytes = 32 * GIB;
+        job.ram_commit_bytes = 2 * GIB;
+        job.update_phase(Some("installPhase".into()));
+        assert_eq!(
+            ctrl.compute_headroom(&zram_snap, std::slice::from_ref(&job))
+                .unmaterialized_bytes,
+            30 * GIB
+        );
+        job.update_phase(Some("fixupPhase".into()));
+        assert_eq!(
+            ctrl.compute_headroom(&zram_snap, std::slice::from_ref(&job))
+                .unmaterialized_bytes,
+            0
+        );
+        // Custom post-fixup hook preserves safe-tail RAM release; installCheckPhase restores it.
+        job.update_phase(Some("postPatchMkspecs".into()));
+        assert_eq!(
+            ctrl.compute_headroom(&zram_snap, std::slice::from_ref(&job))
+                .unmaterialized_bytes,
+            0
+        );
+        job.update_phase(Some("installCheckPhase".into()));
+        assert_eq!(
+            ctrl.compute_headroom(&zram_snap, std::slice::from_ref(&job))
+                .unmaterialized_bytes,
+            30 * GIB
+        );
+    }
+
+    #[test]
+    fn yellow_blocks_heavy_co_scheduling_and_critical_preemption_works_with_cooldown() {
         let mut ctrl =
             AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
         let mut drain = DrainController::new(QuietGateConfig::default());
-        let drv = DrvPath::from("/nix/store/11111111111111111111111111111111-heavy2.drv");
+        let d_heavy2 = drv("heavy2");
 
         let mut yellow_snap = workstation_snapshot(80, 40, 0.0);
         yellow_snap.psi_memory.some_avg10 = 12.0;
         ctrl.update_pressure(&yellow_snap, 0.0);
         assert_eq!(ctrl.band(), PressureBand::Yellow);
 
-        let active_heavy = active_job("h1", ScheduleMode::Parallel, 8, 24, 10, 10, 30.0, true);
-        let mut heavy_cand = candidate(&drv, ScheduleMode::Parallel, ColdPrior::Cuda);
-        heavy_cand.ready_compute_count = 2;
-        assert_eq!(
-            ctrl.evaluate(
-                &heavy_cand,
-                &yellow_snap,
-                std::slice::from_ref(&active_heavy),
-                &mut drain,
-                5.0
-            ),
-            AdmissionDecision::Defer(DeferReason::HeavyCoScheduleBlocked)
+        let active_heavy = active_job(
+            "h1",
+            ScheduleMode::Parallel,
+            false,
+            8,
+            24,
+            10,
+            10,
+            30.0,
+            true,
         );
+        let plan = plan_compute_only(
+            &mut ctrl,
+            &[candidate(
+                &d_heavy2,
+                ScheduleMode::Parallel,
+                BuildKind::Cuda,
+            )],
+            std::slice::from_ref(&active_heavy),
+            &yellow_snap,
+            &mut drain,
+            5.0,
+        );
+        assert!(plan.launches.is_empty());
+        assert_eq!(plan.defer_reason, Some(DeferReason::HeavyCoScheduleBlocked));
 
         let mut crit = workstation_snapshot(10, 0, 0.50);
         crit.psi_memory.full_avg10 = 30.0;
         ctrl.update_pressure(&crit, 10.0);
         assert_eq!(ctrl.band(), PressureBand::Critical);
 
-        let big1 = active_job("big1", ScheduleMode::Parallel, 8, 20, 18, 18, 120.0, true);
-        let big2 = active_job("big2", ScheduleMode::Parallel, 8, 20, 12, 12, 40.0, true);
-        let fetch = active_job("fetch", ScheduleMode::Fetch, 1, 0, 0, 0, 2.0, false);
-        let excl = active_job("pgo", ScheduleMode::Exclusive, 16, 20, 15, 15, 10.0, true);
-
-        // Single compute + fetch must NOT preempt.
-        assert_eq!(
-            ctrl.check_preemption(&[big1.clone(), fetch.clone()], 30.0),
-            None
+        let big1 = active_job(
+            "big1",
+            ScheduleMode::Parallel,
+            false,
+            8,
+            20,
+            18,
+            18,
+            120.0,
+            true,
+        );
+        let big2 = active_job(
+            "big2",
+            ScheduleMode::Parallel,
+            false,
+            8,
+            20,
+            12,
+            12,
+            40.0,
+            true,
+        );
+        let fetch = active_job("fetch", ScheduleMode::Fetch, false, 1, 0, 0, 0, 2.0, false);
+        let excl = active_job(
+            "pgo",
+            ScheduleMode::Exclusive,
+            false,
+            16,
+            20,
+            15,
+            15,
+            10.0,
+            true,
         );
 
         let active = vec![big1, big2.clone(), fetch, excl];
@@ -1477,340 +2198,72 @@ mod tests {
     }
 
     #[test]
-    fn cold_arc_ramp_pacing_and_memory_exhausted_halt_work_as_specified() {
+    fn memory_exhaustion_retry_multiplier_slice_fallback_and_per_drv_starvation_work() {
         let mut ctrl =
             AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
         let mut drain = DrainController::new(QuietGateConfig::default());
-        let snap = workstation_snapshot(8, 100, 0.0);
-        let drv1 = DrvPath::from("/nix/store/11111111111111111111111111111111-a.drv");
-        let drv2 = DrvPath::from("/nix/store/22222222222222222222222222222222-b.drv");
+        let d_a = drv("giant-a");
+        let d_b = drv("giant-b");
 
-        let d1 = ctrl.evaluate(
-            &candidate(&drv1, ScheduleMode::Parallel, ColdPrior::Standard),
-            &snap,
-            &[],
-            &mut drain,
-            0.0,
-        );
-        let uses_arc = match d1 {
-            AdmissionDecision::Admit {
-                uses_arc_reclaim, ..
-            } => uses_arc_reclaim,
-            other => panic!("expected Admit, got {other:?}"),
-        };
-        assert!(uses_arc);
-        ctrl.record_launch(ScheduleMode::Parallel, 0.0, uses_arc);
-
-        assert_eq!(
-            ctrl.evaluate(
-                &candidate(&drv2, ScheduleMode::Parallel, ColdPrior::Standard),
-                &snap,
-                &[],
-                &mut drain,
-                4.0
-            ),
-            AdmissionDecision::Defer(DeferReason::ArcRampPacing)
-        );
-        assert!(matches!(
-            ctrl.evaluate(
-                &candidate(&drv2, ScheduleMode::Parallel, ColdPrior::Standard),
-                &snap,
-                &[],
-                &mut drain,
-                9.0
-            ),
-            AdmissionDecision::Admit { .. }
-        ));
-
+        // MemoryExhaustedHalt pauses dispatch when active is empty and RAM/swap are exhausted.
         let exhausted = workstation_snapshot(2, 0, 0.92);
-        assert_eq!(
-            ctrl.evaluate(
-                &candidate(&drv2, ScheduleMode::Parallel, ColdPrior::BigParallel),
-                &exhausted,
-                &[],
-                &mut drain,
-                20.0
-            ),
-            AdmissionDecision::Defer(DeferReason::MemoryExhaustedHalt)
-        );
-    }
-
-    #[test]
-    fn water_filling_lookahead_strict_solo_and_retry_mem_multiplier_work_end_to_end() {
-        let mut ctrl =
-            AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
-        let mut drain = DrainController::new(QuietGateConfig::default());
-        let snap = workstation_snapshot(80, 0, 0.0);
-        let d1 = DrvPath::from("/nix/store/11111111111111111111111111111111-a.drv");
-        let d2 = DrvPath::from("/nix/store/22222222222222222222222222222222-b.drv");
-
-        // Strict solo bottleneck gets 32 cores (B_solo).
-        match ctrl.evaluate(
-            &candidate(&d1, ScheduleMode::Parallel, ColdPrior::Standard),
-            &snap,
+        let halted = plan_compute_only(
+            &mut ctrl,
+            &[candidate(
+                &d_a,
+                ScheduleMode::Parallel,
+                BuildKind::BigParallel,
+            )],
             &[],
+            &exhausted,
             &mut drain,
             0.0,
-        ) {
-            AdmissionDecision::Admit { cores, .. } => assert_eq!(cores, 32),
-            other => panic!("expected strict solo 32c admit, got {other:?}"),
-        }
+        );
+        assert!(halted.launches.is_empty());
+        assert_eq!(halted.defer_reason, Some(DeferReason::MemoryExhaustedHalt));
 
-        // With 1 equal peer in lookahead, splits B_green (28) into 14 + 14.
-        let peer = SizerCandidate {
-            drv_path: &d2,
-            mode: ScheduleMode::Parallel,
-            cold_prior: ColdPrior::Standard,
-            profile: None,
-            rule_min_cores: None,
-            rule_max_cores: None,
-            retry_cores_cap: None,
-            retry_mem_multiplier: 1.0,
-            critical_path_sec: 100.0,
-        };
-        let mut c = candidate(&d1, ScheduleMode::Parallel, ColdPrior::Standard);
-        c.ready_compute_count = 2;
-        c.lookahead_peers = std::slice::from_ref(&peer);
-        match ctrl.evaluate(&c, &snap, &[], &mut drain, 1.0) {
-            AdmissionDecision::Admit { cores, .. } => assert_eq!(cores, 14),
-            other => panic!("expected water-filled 14c admit, got {other:?}"),
-        }
-
-        // Retry memory multiplier scales predicted commit and right-sizes cores downward.
+        // Retry memory multiplier scales predicted commit and right-sizes solo cores downward.
         let tight = workstation_snapshot(18, 0, 0.0); // E_ram = 18 - 6.4 = 11.6 GiB
-        let mut retry_cand = candidate(&d1, ScheduleMode::Parallel, ColdPrior::BigParallel);
-        retry_cand.retry_mem_multiplier = 1.5; // BigParallel: (1G + 1G*c) * 1.5 <= 11.6G -> c <= 6
-        match ctrl.evaluate(&retry_cand, &tight, &[], &mut drain, 2.0) {
-            AdmissionDecision::Admit {
-                cores,
-                estimated_commit_bytes,
-                ..
-            } => {
-                assert_eq!(cores, 6);
-                assert_eq!(estimated_commit_bytes, (7 * GIB * 3) / 2);
-            }
-            other => panic!("expected retry-multiplied 6c admit, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn warm_arc_exempts_fetch_and_small_commits_and_scales_reclaim_threshold_with_ram() {
-        let mut ctrl =
-            AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
-        let mut drain = DrainController::new(QuietGateConfig::default());
-        // Warm ZFS ARC leaves MemAvailable <= reserve_bytes (direct_ram_bytes == 0), while 50 GiB
-        // reclaimable ARC supplies ample effective_ram_bytes.
-        let warm_arc = workstation_snapshot(6, 54, 0.0);
-        assert_eq!(ctrl.compute_headroom(&warm_arc, &[]).direct_ram_bytes, 0);
-
-        let big_drv = DrvPath::from("/nix/store/11111111111111111111111111111111-big.drv");
-        let fetch_drv = DrvPath::from("/nix/store/22222222222222222222222222222222-src.drv");
-        let trivial_drv = DrvPath::from("/nix/store/33333333333333333333333333333333-unit.drv");
-        let small_drv = DrvPath::from("/nix/store/44444444444444444444444444444444-serial.drv");
-
-        // Large build (>= 1 GiB) uses ARC reclaim and arms the 9s ARC ramp timer.
-        match ctrl.evaluate(
-            &candidate(&big_drv, ScheduleMode::Parallel, ColdPrior::Standard),
-            &warm_arc,
-            &[],
-            &mut drain,
-            0.0,
-        ) {
-            AdmissionDecision::Admit {
-                uses_arc_reclaim, ..
-            } => assert!(uses_arc_reclaim),
-            other => panic!("expected ARC-backed admit, got {other:?}"),
-        }
-        ctrl.record_launch(ScheduleMode::Parallel, 0.0, true);
-
-        // Fetch (128 MiB) must NOT stall on ArcRampPacing 1s later.
-        match ctrl.evaluate(
-            &candidate(&fetch_drv, ScheduleMode::Fetch, ColdPrior::Fetch),
-            &warm_arc,
-            &[],
-            &mut drain,
-            1.0,
-        ) {
-            AdmissionDecision::Admit {
-                uses_arc_reclaim, ..
-            } => assert!(!uses_arc_reclaim),
-            other => panic!("expected exempt Fetch admit, got {other:?}"),
-        }
-
-        // Under Yellow pressure, recording a Fetch launch must NOT trigger 10s YellowPacing
-        // for a ready compute build immediately afterward.
-        let mut yellow_ctrl =
-            AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
-        let mut yellow_drain = DrainController::new(QuietGateConfig::default());
-        let yellow_snap = SystemSnapshot {
-            mem: MemInfo {
-                mem_total_bytes: 128 * GIB,
-                mem_available_bytes: 96 * GIB,
-                ..Default::default()
-            },
-            psi_memory: PsiMetric {
-                some_avg10: 12.0,
-                ..Default::default()
-            },
-            host_threads: 32,
-            ..Default::default()
-        };
-        yellow_ctrl.update_pressure(&yellow_snap, 0.0);
-        assert_eq!(yellow_ctrl.band(), PressureBand::Yellow);
-        assert!(matches!(
-            yellow_ctrl.evaluate(
-                &candidate(&fetch_drv, ScheduleMode::Fetch, ColdPrior::Fetch),
-                &yellow_snap,
-                &[],
-                &mut yellow_drain,
-                0.0,
-            ),
-            AdmissionDecision::Admit { cores: 1, .. }
-        ));
-        let compute_drv =
-            DrvPath::from("/nix/store/cccccccccccccccccccccccccccccccc-yellow-compute.drv");
-        yellow_ctrl.record_launch(ScheduleMode::Fetch, 0.0, false);
-        assert!(matches!(
-            yellow_ctrl.evaluate(
-                &candidate(&compute_drv, ScheduleMode::Parallel, ColdPrior::Standard),
-                &yellow_snap,
-                &[],
-                &mut yellow_drain,
-                0.5,
-            ),
-            AdmissionDecision::Admit { .. }
-        ));
-
-        // Trivial build (128 MiB < 1 GiB) and Serial build (512 MiB < 1 GiB) are also exempt.
-        let mut triv_cand = candidate(&trivial_drv, ScheduleMode::Parallel, ColdPrior::Trivial);
-        triv_cand.rule_max_cores = Some(1);
-        match ctrl.evaluate(&triv_cand, &warm_arc, &[], &mut drain, 2.0) {
-            AdmissionDecision::Admit {
-                uses_arc_reclaim,
-                cores,
-                ..
-            } => {
-                assert!(!uses_arc_reclaim);
-                assert_eq!(cores, 1);
-            }
-            other => panic!("expected exempt Trivial admit, got {other:?}"),
-        }
-        match ctrl.evaluate(
-            &candidate(&small_drv, ScheduleMode::Serial, ColdPrior::Serial),
-            &warm_arc,
-            &[],
-            &mut drain,
-            3.0,
-        ) {
-            AdmissionDecision::Admit {
-                uses_arc_reclaim, ..
-            } => assert!(!uses_arc_reclaim),
-            other => panic!("expected exempt small Serial admit, got {other:?}"),
-        }
-
-        // Host-RAM scaling of `arc_pace_min_reclaim_bytes`: min(4 GiB, 0.10 * host_ram).
-        assert_eq!(ctrl.scaled_arc_pace_min_reclaim_bytes(128 * GIB), 4 * GIB);
+        let mut retry_cand = candidate(&d_a, ScheduleMode::Parallel, BuildKind::BigParallel);
+        retry_cand.retry_mem_multiplier = 1.5; // (1G + 1G*c) * 1.5 <= 11.6G -> c <= 6
+        let retry_plan = plan_compute_only(&mut ctrl, &[retry_cand], &[], &tight, &mut drain, 1.0);
+        assert_eq!(retry_plan.launches.len(), 1);
+        assert_eq!(retry_plan.launches[0].cores, 6);
         assert_eq!(
-            ctrl.scaled_arc_pace_min_reclaim_bytes(16 * GIB),
-            (16 * GIB) / 10
-        );
-        assert_eq!(
-            ctrl.scaled_arc_pace_min_reclaim_bytes(8 * GIB),
-            (8 * GIB) / 10
-        );
-    }
-
-    #[test]
-    fn tail_phase_releases_unmaterialized_reserve_but_install_phase_retains_it() {
-        let ctrl = AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
-        let snap = workstation_snapshot(64, 0, 0.0);
-
-        // Active heavy build: predicted 32 GiB, currently using 2 GiB RAM.
-        let mut job = active_job("heavy", ScheduleMode::Parallel, 16, 32, 2, 2, 120.0, true);
-
-        // In buildPhase: holds full 30 GiB unmaterialized reserve.
-        job.current_phase = Some("buildPhase".into());
-        assert_eq!(
-            ctrl.compute_headroom(&snap, std::slice::from_ref(&job))
-                .unmaterialized_bytes,
-            30 * GIB
+            retry_plan.launches[0].estimated_commit_bytes,
+            (7 * GIB * 3) / 2
         );
 
-        // In installPhase: MUST still hold full 30 GiB reserve (heavy docs/install builds!).
-        job.current_phase = Some("installPhase".into());
-        assert!(!is_safe_tail_phase(job.current_phase.as_deref()));
-        assert_eq!(
-            ctrl.compute_headroom(&snap, std::slice::from_ref(&job))
-                .unmaterialized_bytes,
-            30 * GIB
+        // Slice RAM fallback runs ONLY when per-drv cgroup attribution is unavailable.
+        let mut slice_snap = workstation_snapshot(64, 0, 0.0);
+        slice_snap.nix_build_slice_ram_commit_bytes = Some(8 * GIB);
+        let zero_ram_job = active_job(
+            "idle",
+            ScheduleMode::Parallel,
+            false,
+            8,
+            10,
+            0,
+            0,
+            20.0,
+            false,
         );
-
-        // In every safe tail phase: releases unmaterialized peak reserve (ram_used >= 512 MiB -> 0).
-        for tail_phase in [
-            "fixupPhase",
-            "distPhase",
-            "stripPhase",
-            "pythonOutputDistPhase",
-        ] {
-            job.current_phase = Some(tail_phase.into());
-            assert!(is_safe_tail_phase(job.current_phase.as_deref()));
-            assert_eq!(
-                ctrl.compute_headroom(&snap, std::slice::from_ref(&job))
-                    .unmaterialized_bytes,
-                0,
-                "expected 0 unmaterialized reserve in {tail_phase} when ram_used=2 GiB"
-            );
-        }
-
-        // When ram_used < 512 MiB in a tail phase, caps remaining forecast at 512 MiB.
-        job.current_phase = Some("fixupPhase".into());
-        job.ram_commit_bytes = 100 * MIB;
         assert_eq!(
-            ctrl.compute_headroom(&snap, std::slice::from_ref(&job))
-                .unmaterialized_bytes,
-            412 * MIB
-        );
-
-        // Small build (predicted 128 MiB) in fixupPhase never inflates above its predicted peak.
-        let mut tiny = active_job("tiny", ScheduleMode::Parallel, 1, 0, 0, 0, 20.0, false);
-        tiny.predicted_peak_bytes = 128 * MIB;
-        tiny.ram_commit_bytes = 28 * MIB;
-        tiny.current_phase = Some("fixupPhase".into());
-        assert_eq!(
-            ctrl.compute_headroom(&snap, std::slice::from_ref(&tiny))
-                .unmaterialized_bytes,
-            100 * MIB
-        );
-    }
-
-    #[test]
-    fn slice_fallback_only_runs_without_per_drv_cgroups_and_starvation_timer_is_per_drv() {
-        let mut snap = workstation_snapshot(64, 0, 0.0);
-        snap.nix_build_slice_ram_commit_bytes = Some(8 * GIB);
-        let zero_ram_job = active_job("idle", ScheduleMode::Parallel, 8, 10, 0, 0, 20.0, false);
-
-        // With per-drv cgroups enabled, slice fallback must NOT credit daemon RSS to the job.
-        let ctrl_cg =
-            AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
-        assert_eq!(
-            ctrl_cg
-                .compute_headroom(&snap, std::slice::from_ref(&zero_ram_job))
+            ctrl.compute_headroom(&slice_snap, std::slice::from_ref(&zero_ram_job))
                 .unmaterialized_bytes,
             10 * GIB
         );
-
-        // Without per-drv cgroups, slice fallback credits slice RAM proportionally.
         let mut no_cg_caps = workstation_caps(Some(32));
         no_cg_caps.cgroup_attribution_available = false;
         let ctrl_no_cg = AdmissionController::new(BudgetsConfig::default(), no_cg_caps);
         assert_eq!(
             ctrl_no_cg
-                .compute_headroom(&snap, std::slice::from_ref(&zero_ram_job))
+                .compute_headroom(&slice_snap, std::slice::from_ref(&zero_ram_job))
                 .unmaterialized_bytes,
             2 * GIB
         );
 
-        // Per-derivation solo starvation timer: giant B must NOT inherit giant A's elapsed timer.
+        // Per-derivation solo starvation timer: giant B must NOT inherit giant A's elapsed clock.
         let zram_caps = HostCapabilities {
             host_threads: 16,
             mem_total_bytes: 16 * GIB,
@@ -1818,8 +2271,7 @@ mod tests {
             psi_mem_io_available: true,
             ..Default::default()
         };
-        let mut ctrl = AdmissionController::new(BudgetsConfig::default(), zram_caps);
-        let mut drain = DrainController::new(QuietGateConfig::default());
+        let mut zram_ctrl = AdmissionController::new(BudgetsConfig::default(), zram_caps);
         let zram_snap = SystemSnapshot {
             mem: MemInfo {
                 mem_total_bytes: 16 * GIB,
@@ -1834,54 +2286,105 @@ mod tests {
             host_threads: 16,
             ..Default::default()
         };
-        let drv_a = DrvPath::from("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-giant-a.drv");
-        let drv_b = DrvPath::from("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-giant-b.drv");
+        let r1 = plan_compute_only(
+            &mut zram_ctrl,
+            &[candidate(&d_a, ScheduleMode::Parallel, BuildKind::Cuda)],
+            &[],
+            &zram_snap,
+            &mut drain,
+            0.0,
+        );
+        assert_eq!(r1.defer_reason, Some(DeferReason::MemHeadroomInsufficient));
+        // Switching to d_b at t=115 resets the timer to 115.
+        let r2 = plan_compute_only(
+            &mut zram_ctrl,
+            &[candidate(&d_b, ScheduleMode::Parallel, BuildKind::Cuda)],
+            &[],
+            &zram_snap,
+            &mut drain,
+            115.0,
+        );
+        assert_eq!(r2.defer_reason, Some(DeferReason::MemHeadroomInsufficient));
+        let r3 = plan_compute_only(
+            &mut zram_ctrl,
+            &[candidate(&d_b, ScheduleMode::Parallel, BuildKind::Cuda)],
+            &[],
+            &zram_snap,
+            &mut drain,
+            130.0,
+        );
+        assert_eq!(r3.defer_reason, Some(DeferReason::MemHeadroomInsufficient));
+        let r4 = plan_compute_only(
+            &mut zram_ctrl,
+            &[candidate(&d_b, ScheduleMode::Parallel, BuildKind::Cuda)],
+            &[],
+            &zram_snap,
+            &mut drain,
+            235.0,
+        );
+        assert_eq!(r4.launches.len(), 1);
+        assert!(r4.launches[0].forced_progress);
+    }
 
-        assert_eq!(
-            ctrl.evaluate(
-                &candidate(&drv_a, ScheduleMode::Parallel, ColdPrior::Cuda),
-                &zram_snap,
-                &[],
-                &mut drain,
-                0.0,
-            ),
-            AdmissionDecision::Defer(DeferReason::MemHeadroomInsufficient)
-        );
-        // Switching to drv_b at t=115s resets the starvation clock to 115s.
-        assert_eq!(
-            ctrl.evaluate(
-                &candidate(&drv_b, ScheduleMode::Parallel, ColdPrior::Cuda),
-                &zram_snap,
-                &[],
-                &mut drain,
-                115.0,
-            ),
-            AdmissionDecision::Defer(DeferReason::MemHeadroomInsufficient)
-        );
-        // At t=130s, drv_b has only waited 15s (not 130s!), so it must still defer.
-        assert_eq!(
-            ctrl.evaluate(
-                &candidate(&drv_b, ScheduleMode::Parallel, ColdPrior::Cuda),
-                &zram_snap,
-                &[],
-                &mut drain,
-                130.0,
-            ),
-            AdmissionDecision::Defer(DeferReason::MemHeadroomInsufficient)
-        );
-        // At t=235s (120s since t=115s), drv_b force-admits cleanly.
-        assert!(matches!(
-            ctrl.evaluate(
-                &candidate(&drv_b, ScheduleMode::Parallel, ColdPrior::Cuda),
-                &zram_snap,
-                &[],
-                &mut drain,
-                235.0,
-            ),
-            AdmissionDecision::Admit {
-                forced_progress: true,
-                ..
-            }
-        ));
+    #[test]
+    fn targeted_exclusive_prevents_deadlock_when_higher_cp_exclusive_arrives() {
+        let mut ctrl =
+            AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
+        let snap = workstation_snapshot(96, 0, 0.0);
+        let excl_1 = drv("excl-1");
+        let excl_2 = drv("excl-2");
+
+        let mut drain = DrainController::new(QuietGateConfig::default());
+        assert!(drain.request_exclusive(excl_1.clone()));
+
+        let mut c2 = candidate(&excl_2, ScheduleMode::Exclusive, BuildKind::ExclusivePgo);
+        c2.critical_path_sec = 4000.0;
+        let mut c1 = candidate(&excl_1, ScheduleMode::Exclusive, BuildKind::ExclusivePgo);
+        c1.critical_path_sec = 1800.0;
+
+        // Higher-CP `excl_2` leads `ready_compute`, yet `DrainTarget::Exclusive(excl_1)` is armed:
+        // admission must select and launch `excl_1` cleanly instead of deadlocking on `excl_2`.
+        let plan = plan_compute_only(&mut ctrl, &[c2, c1], &[], &snap, &mut drain, 0.0);
+        assert_eq!(plan.defer_reason, None);
+        assert_eq!(plan.launches.len(), 1);
+        assert_eq!(plan.launches[0].drv_path, excl_1);
+        assert_eq!(plan.launches[0].cores, 32);
+    }
+
+    #[test]
+    fn idle_host_solo_selection_commits_against_solo_cores_even_when_siblings_ready() {
+        let mut ctrl =
+            AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
+        let mut drain = DrainController::new(QuietGateConfig::default());
+        let snap = workstation_snapshot(96, 0, 0.0);
+
+        let d_giant = drv("office-suite");
+        let d_helper = drv("perl-xs-helper");
+
+        let mut giant = candidate(&d_giant, ScheduleMode::Parallel, BuildKind::BigParallel);
+        giant.timing = BuildTiming {
+            serial_sec: 90.0,
+            parallel_work_sec: 37_500.0,
+            max_useful_cores: None,
+        };
+        giant.critical_path_sec = giant.timing.wall_sec_at(7);
+
+        let mut helper = candidate(&d_helper, ScheduleMode::Serial, BuildKind::SingleCore);
+        helper.timing = BuildTiming {
+            serial_sec: 10.6,
+            parallel_work_sec: 0.0,
+            max_useful_cores: Some(1),
+        };
+        helper.critical_path_sec = 10.6;
+
+        // Idle host with 2 ready compute derivations: giant chooses Solo at solo_cores (32c,
+        // NOT capped to green_cores = 30c) and commits cleanly in Phase 3.
+        let plan = plan_compute_only(&mut ctrl, &[giant, helper], &[], &snap, &mut drain, 0.0);
+        assert_eq!(plan.defer_reason, None);
+        assert_eq!(plan.launches.len(), 1);
+        assert_eq!(plan.launches[0].drv_path, d_giant);
+        assert_eq!(plan.launches[0].cores, 32);
+        assert_eq!(plan.launches[0].effective_core_footprint, 32);
+        assert_eq!(plan.launches[0].reason, "solo_fits_ram_budget");
     }
 }

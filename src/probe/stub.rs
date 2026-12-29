@@ -43,7 +43,10 @@ impl StubProbe {
             psi_io: PsiMetric::default(),
             build_io_psi: None,
             psi_cpu: None,
+            user_psi_cpu: None,
+            system_psi_cpu: None,
             host_cpu_busy_ratio: None,
+            non_build_busy_cores: None,
             zfs_arc: None,
             loadavg_1m: 0.5,
             host_threads,
@@ -123,7 +126,13 @@ pub fn stub_diagnostics() -> ProbeDiagnostics {
         journalctl_kernel_readable: false,
         swap_info: SwapInfo::default(),
         host_threads: host_thread_count(),
+        online_threads: host_thread_count(),
         mem_total_bytes: detect_non_linux_mem_total_bytes(),
+        daemon_cpu_weight: None,
+        user_slice_cpu_weight: None,
+        daemon_nice: None,
+        daemon_cpu_sched_policy: None,
+        daemon_io_weight: None,
         warnings: vec![format!(
             "running on {}; Linux cgroup v2, PSI, ZFS ARC, and kernel OOM probes are disabled (using StubProbe)",
             std::env::consts::OS
@@ -132,8 +141,10 @@ pub fn stub_diagnostics() -> ProbeDiagnostics {
 }
 
 fn capabilities_from_snapshot(snapshot: &SystemSnapshot) -> HostCapabilities {
+    let threads = snapshot.host_threads.max(1);
     HostCapabilities {
-        host_threads: snapshot.host_threads.max(1),
+        host_threads: threads,
+        online_threads: threads,
         mem_total_bytes: snapshot.mem.mem_total_bytes,
         swap_kind: snapshot.mem.swap.kind(),
         zfs_present: snapshot.zfs_arc.is_some(),
@@ -142,6 +153,11 @@ fn capabilities_from_snapshot(snapshot: &SystemSnapshot) -> HostCapabilities {
         dedicated_build_slice: false,
         cgroup_attribution_available: false,
         daemon: DaemonConfig::default(),
+        daemon_cpu_weight: None,
+        user_slice_cpu_weight: None,
+        daemon_nice: None,
+        daemon_cpu_sched_policy: None,
+        daemon_io_weight: None,
     }
 }
 
@@ -179,17 +195,27 @@ mod tests {
 
         let caps = probe.host_capabilities().await;
         assert!(caps.host_threads >= 1);
+        assert_eq!(caps.online_threads, caps.host_threads);
+        assert_eq!(caps.effective_online_threads(), caps.host_threads);
         assert!(caps.mem_total_bytes > 0);
         assert_eq!(caps.swap_kind, SwapKind::DiskOnly);
         assert!(!caps.psi_mem_io_available);
         assert!(!caps.psi_cpu_available);
+        assert_eq!(caps.daemon_cpu_weight, None);
+        assert_eq!(caps.user_slice_cpu_weight, None);
+        assert_eq!(caps.daemon_nice, None);
+        assert_eq!(caps.daemon_cpu_sched_policy, None);
+        assert_eq!(caps.daemon_io_weight, None);
 
         let snap = probe.sample_system().await.unwrap();
         assert_eq!(snap.mem.mem_total_bytes, caps.mem_total_bytes);
         assert!(snap.mem.mem_available_bytes > 0);
         assert!(snap.zfs_arc.is_none());
         assert!(snap.psi_cpu.is_none());
+        assert!(snap.user_psi_cpu.is_none());
+        assert!(snap.system_psi_cpu.is_none());
         assert!(snap.host_cpu_busy_ratio.is_none());
+        assert!(snap.non_build_busy_cores.is_none());
         assert!(snap.nix_build_slice_oom_kills.is_none());
         assert!(snap.host_threads >= 1);
 

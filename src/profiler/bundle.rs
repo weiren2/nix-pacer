@@ -10,7 +10,7 @@ use crate::profiler::aggregator::{ROLLING_WINDOW, aggregate_profile};
 use crate::store::db::Store;
 use crate::types::{BuildSample, EnumParseError, PkgKey, PkgProfile};
 
-pub const PROFILE_BUNDLE_SCHEMA_VERSION: &str = "pacer-profile-bundle/v1";
+pub const PROFILE_BUNDLE_SCHEMA_VERSION: &str = "pacer-profile-bundle/v2";
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -146,7 +146,7 @@ pub fn compile_pkg_glob(pattern: &str) -> Result<Regex> {
 }
 
 /// Exports profiles and up to `ROLLING_WINDOW` non-preempted samples per `pkg_key` into a
-/// scrubbed `pacer-profile-bundle/v1` payload (no local run IDs, log paths, or hostnames).
+/// scrubbed `pacer-profile-bundle/v2` payload (no local run IDs, log paths, or hostnames).
 pub fn export_profile_bundle(
     store: &Store,
     pkg_globs: &[String],
@@ -578,6 +578,7 @@ mod tests {
             finished_ms: Some(finished_at * 1000),
             phase_timeline_json: None,
             log_path: Some("/home/alice/.local/state/pacer/logs/run-99-secret.log".into()),
+            peak_active_cores: Some(f64::from(cores) * 0.90),
         }
     }
 
@@ -628,13 +629,14 @@ mod tests {
         let bundle = export_profile_bundle_for_target(
             &store,
             &["python3-*".to_owned()],
-            "0.2.0-dev",
+            "0.3.0-dev",
             "x86_64",
             "linux",
             2200,
         )
         .unwrap();
 
+        assert_eq!(bundle.schema_version, "pacer-profile-bundle/v2");
         assert_eq!(bundle.schema_version, PROFILE_BUNDLE_SCHEMA_VERSION);
         assert_eq!(bundle.profiles.len(), 1);
         assert_eq!(bundle.profiles[0].pkg_key.as_str(), "python3-torch+cuda");
@@ -643,8 +645,10 @@ mod tests {
         assert!(bundle.samples.iter().all(|s| s.sample_id.is_none()));
         assert!(bundle.samples.iter().all(|s| s.log_path.is_none()));
         assert!(bundle.samples.iter().all(|s| !s.preempted));
+        assert!(bundle.samples.iter().all(|s| s.peak_active_cores.is_some()));
 
         let serialized = serde_json::to_string_pretty(&bundle).unwrap();
+        assert!(serialized.contains("\"peak_active_cores\""));
         assert!(!serialized.contains("private-box"));
         assert!(!serialized.contains("/home/alice"));
         assert!(!serialized.contains("run-99-secret.log"));
@@ -657,16 +661,19 @@ mod tests {
         let shared_4c = sample_for("pkg-shared", 4, 8, 1000, "s1");
         let shared_16c = sample_for("pkg-shared", 16, 20, 1100, "s2");
         seed_pkg(&src, "pkg-shared", &[shared_4c.clone(), shared_16c], 1200);
-        let new_8c = sample_for("pkg-new", 8, 6, 1300, "n1");
+        let mut new_8c = sample_for("pkg-new", 8, 6, 1300, "n1");
+        new_8c.peak_active_cores = Some(3.2);
         seed_pkg(&src, "pkg-new", &[new_8c], 1400);
 
         let bundle =
-            export_profile_bundle_for_target(&src, &[], "0.2.0-dev", "x86_64", "linux", 1500)
+            export_profile_bundle_for_target(&src, &[], "0.3.0-dev", "x86_64", "linux", 1500)
                 .unwrap();
+        let json = serde_json::to_string(&bundle).unwrap();
+        let bundle: ProfileBundle = serde_json::from_str(&json).unwrap();
 
-        // Schema mismatch fails cleanly.
+        // Schema mismatch (including legacy v1) fails cleanly.
         let mut bad_schema = bundle.clone();
-        bad_schema.schema_version = "pacer-profile-bundle/v99".to_owned();
+        bad_schema.schema_version = "pacer-profile-bundle/v1".to_owned();
         let mut dst = Store::open_in_memory().unwrap();
         let opts_x86 = ImportOptions {
             strategy: ImportStrategy::Merge,
@@ -705,6 +712,17 @@ mod tests {
         assert_eq!(repeat.inserted_samples, 0);
         assert_eq!(repeat.deduped_samples, 3);
         assert_eq!(repeat.skipped_packages, 2);
+
+        // Verify imported v3 profile fields (`serial_sec`, `parallel_work_sec`, `peak_active_cores`,
+        // `max_useful_cores`) were recomputed cleanly on import.
+        let imported_new = dst
+            .get_pkg_profile(&PkgKey::from("pkg-new"))
+            .unwrap()
+            .unwrap();
+        assert!(imported_new.serial_sec > 0.0);
+        assert!(imported_new.parallel_work_sec > 0.0);
+        assert_eq!(imported_new.peak_active_cores, Some(3.2));
+        assert_eq!(imported_new.max_useful_cores, Some(4));
 
         // Verify local-recompute preservation: adding 1 new local build sample for `pkg-new`
         // keeps the imported sample in the rolling window instead of wiping it out!
@@ -760,7 +778,7 @@ mod tests {
         seed_pkg(&store, "nixos-system-private-box", &[host_sample], 1500);
 
         let default_bundle =
-            export_profile_bundle_for_target(&store, &[], "0.2.0-dev", "x86_64", "linux", 2000)
+            export_profile_bundle_for_target(&store, &[], "0.3.0-dev", "x86_64", "linux", 2000)
                 .unwrap();
         assert_eq!(default_bundle.profiles.len(), 1);
         assert_eq!(default_bundle.profiles[0].pkg_key.as_str(), "llvm");
@@ -779,7 +797,7 @@ mod tests {
         let opt_in_bundle = export_profile_bundle_for_target(
             &store,
             &["nixos-system-*".to_owned()],
-            "0.2.0-dev",
+            "0.3.0-dev",
             "x86_64",
             "linux",
             2000,

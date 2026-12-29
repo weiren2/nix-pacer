@@ -10,7 +10,9 @@ pub use advisor::{
 };
 pub use aggregator::{
     EWMA_ALPHA, MODE_CHANGE_COOLDOWN, ROLLING_WINDOW, admission_margin_factor, aggregate_profile,
-    fit_theil_sen, predict_admit_mem_bytes, predict_mem_bytes, profile_confidence,
+    aggregate_profile_with_fallback, estimate_sample_timing, fit_theil_sen,
+    is_strictly_serial_phase, predict_admit_mem_bytes, predict_mem_bytes, profile_confidence,
+    sample_effective_peak_cores, sample_is_saturated, should_reprobe_parallelism,
 };
 pub use bundle::{
     ImportOptions, ImportStrategy, ImportSummary, PROFILE_BUNDLE_SCHEMA_VERSION, ProfileBundle,

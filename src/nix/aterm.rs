@@ -106,11 +106,12 @@ pub fn parse_drv_bytes(drv_path: DrvPath, bytes: &[u8]) -> Result<DrvMeta, Aterm
     let system = parser.parse_string()?;
 
     parser.expect_byte(b',')?;
-    let _builder = parser.parse_string()?;
+    let builder = parser.parse_string()?;
 
     parser.expect_byte(b',')?;
+    let mut builder_args = Vec::new();
     parser.parse_list(|p| {
-        let _arg = p.parse_string()?;
+        builder_args.push(p.parse_string()?);
         Ok(())
     })?;
 
@@ -169,6 +170,8 @@ pub fn parse_drv_bytes(drv_path: DrvPath, bytes: &[u8]) -> Result<DrvMeta, Aterm
         pname,
         version,
         system,
+        builder,
+        builder_args,
         outputs,
         input_drvs,
         input_srcs,
@@ -422,7 +425,7 @@ mod tests {
     use crate::config::matcher::{PolicyMatcher, detect_big_parallel};
     use crate::config::policy::PolicyConfig;
     use crate::profiler::identity::pkg_key;
-    use crate::types::{Accelerator, ColdPrior, ModeSource, ScheduleMode};
+    use crate::types::{Accelerator, BuildKind, ModeSource, ScheduleMode};
 
     fn aterm_escape(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
@@ -474,6 +477,17 @@ mod tests {
         assert_eq!(meta.pname, "openssl");
         assert_eq!(meta.version, "3.4.0");
         assert_eq!(meta.system, "x86_64-linux");
+        assert_eq!(
+            meta.builder,
+            "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-bash-5.2/bin/bash"
+        );
+        assert_eq!(
+            meta.builder_args,
+            vec![
+                "-e".to_owned(),
+                "/nix/store/dddddddddddddddddddddddddddddddd-default-builder.sh".to_owned(),
+            ]
+        );
         assert!(!meta.is_fod);
         assert_eq!(meta.accelerator, Accelerator::None);
         assert!(!meta.has_pgo_markers);
@@ -586,10 +600,23 @@ mod tests {
         assert_eq!(meta.name, "escaped-1.0");
         assert_eq!(meta.pname, "escaped");
         assert_eq!(meta.version, "1.0");
+        assert_eq!(meta.builder, "/bin/sh");
+        assert_eq!(
+            meta.builder_args,
+            vec!["-c".to_owned(), r#"echo "hi""#.to_owned()]
+        );
         assert_eq!(
             meta.env.get("buildPhase").unwrap(),
             "line1\n\t\"quoted\" \\ slash\r\nline2"
         );
+
+        let builtin_drv =
+            DrvPath::from("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-fetch-src.drv");
+        let builtin_raw = r#"Derive([("out","/nix/store/22222222222222222222222222222222-fetch-src","sha256","0123456789abcdef")],[],[],"builtin","builtin:fetchurl",[],[("name","fetch-src")])"#;
+        let builtin_meta = parse_drv_str(builtin_drv, builtin_raw).unwrap();
+        assert_eq!(builtin_meta.builder, "builtin:fetchurl");
+        assert!(builtin_meta.builder_args.is_empty());
+        assert!(builtin_meta.is_fod);
     }
 
     #[test]
@@ -663,7 +690,7 @@ mod tests {
         assert_eq!(resolved.mode, ScheduleMode::Exclusive);
         assert_eq!(resolved.mode_source, ModeSource::Heuristic);
         assert!(resolved.quiet_host);
-        assert_eq!(resolved.cold_prior, ColdPrior::ExclusivePgo);
+        assert_eq!(resolved.build_kind, BuildKind::ExclusivePgo);
 
         // Also verify preConfigurePhases alone (without profilingPhase body) triggers PGO.
         let phase_only_json = serde_json::json!({

@@ -334,5 +334,19 @@ mod tests {
         let fail_text = String::from_utf8(fail_ui.into_inner()).unwrap();
         assert!(fail_text.contains("log=/tmp/run-3-broken-a1.log"));
         assert!(fail_text.contains("| missing symbol"));
+
+        let mut oversub_ui = PlainUi::with_fixed_timestamp(Vec::new(), "12:34:58");
+        oversub_ui.on_snapshot(&UiSnapshot {
+            total_nodes: 8,
+            realized: 2,
+            pressure_band: PressureBand::Yellow,
+            mem_avail_bytes: 64 * GIB,
+            cores_used: 30,
+            core_budget: 16,
+            elapsed_sec: 12.0,
+            ..Default::default()
+        });
+        let oversub_text = String::from_utf8(oversub_ui.into_inner()).unwrap();
+        assert!(oversub_text.contains("STATUS [YELLOW] RAM avail 64.0 GiB | Cores 30/16"));
     }
 }

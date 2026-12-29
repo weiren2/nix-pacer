@@ -68,7 +68,7 @@ pub struct BudgetsConfig {
 }
 
 impl BudgetsConfig {
-    /// Concurrent green core budget: bounded sub-linear OS reserve (`T - clamp(T/8, 1, 4)` when `T > 4`).
+    /// Concurrent green core budget: `T` when `T <= 4`, else `max(1, T - clamp(T / 16, 1, 4))`.
     pub fn resolved_green_cores(&self, host_threads: u16) -> u16 {
         let threads = host_threads.max(1);
         if let Some(cores) = self.cores {
@@ -77,7 +77,7 @@ impl BudgetsConfig {
         if threads <= 4 {
             threads
         } else {
-            let reserve = (threads / 8).clamp(1, 4);
+            let reserve = (threads / 16).clamp(1, 4);
             threads.saturating_sub(reserve).max(1)
         }
     }
@@ -96,12 +96,15 @@ impl BudgetsConfig {
         }
     }
 
+    /// Yellow pressure core budget: decoupled from the green reserve (`min(B_green, max(1, T / 2))`)
+    /// unless overridden by `yellow_core_budget`.
     pub fn resolved_yellow_cores(&self, host_threads: u16) -> u16 {
-        let green = self.resolved_green_cores(host_threads);
+        let threads = host_threads.max(1);
+        let green = self.resolved_green_cores(threads);
         if let Some(yellow) = self.yellow_core_budget {
-            yellow.resolve(host_threads).clamp(1, green)
+            yellow.resolve(threads).clamp(1, green)
         } else {
-            ((u32::from(green) * 4) / 7).max(1) as u16
+            (threads / 2).max(1).min(green)
         }
     }
 
@@ -493,14 +496,29 @@ mod tests {
         assert_eq!(cfg.budgets.resolved_green_cores(8), 7);
         assert_eq!(cfg.budgets.resolved_solo_cores(8), 8);
         assert_eq!(cfg.budgets.resolved_yellow_cores(8), 4);
-        assert_eq!(cfg.budgets.resolved_green_cores(32), 28);
+        assert_eq!(cfg.budgets.resolved_green_cores(12), 11);
+        assert_eq!(cfg.budgets.resolved_yellow_cores(12), 6);
+        assert_eq!(cfg.budgets.resolved_green_cores(16), 15);
+        assert_eq!(cfg.budgets.resolved_yellow_cores(16), 8);
+        assert_eq!(cfg.budgets.resolved_green_cores(24), 23);
+        assert_eq!(cfg.budgets.resolved_yellow_cores(24), 12);
+        assert_eq!(cfg.budgets.resolved_green_cores(32), 30);
         assert_eq!(cfg.budgets.resolved_solo_cores(32), 32);
         assert_eq!(cfg.budgets.resolved_yellow_cores(32), 16);
+        assert_eq!(cfg.budgets.resolved_green_cores(48), 45);
+        assert_eq!(cfg.budgets.resolved_yellow_cores(48), 24);
         assert_eq!(cfg.budgets.resolved_green_cores(64), 60);
-        assert_eq!(cfg.budgets.resolved_yellow_cores(64), 34);
+        assert_eq!(cfg.budgets.resolved_yellow_cores(64), 32);
         assert_eq!(cfg.budgets.resolved_green_cores(128), 124);
         assert_eq!(cfg.budgets.resolved_solo_cores(128), 128);
-        assert_eq!(cfg.budgets.resolved_yellow_cores(128), 70);
+        assert_eq!(cfg.budgets.resolved_yellow_cores(128), 64);
+
+        // Decoupled yellow budget still clamps to explicit `cores` when `cores < T / 2`.
+        let tight = BudgetsConfig {
+            cores: Some(CoreSpec::Absolute(8)),
+            ..Default::default()
+        };
+        assert_eq!(tight.resolved_yellow_cores(32), 8);
 
         assert_eq!(cfg.quiet_gate.resolved_max_cpu_busy_ratio(), 0.15);
         assert_eq!(cfg.quiet_gate.resolved_max_cpu_psi_some10(), 5.0);

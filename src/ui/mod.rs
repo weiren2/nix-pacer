@@ -184,6 +184,7 @@ pub const fn format_defer_reason(reason: DeferReason) -> &'static str {
         DeferReason::QuietHostBusy => "waiting for quiet host CPU",
         DeferReason::ReservedGiantDraining => "draining siblings for reserved giant build",
         DeferReason::MemoryExhaustedHalt => "memory and swap near exhaustion",
+        DeferReason::WaitingForCores => "waiting for cores",
     }
 }
 
@@ -205,6 +206,22 @@ pub fn collect_build_badges(
     if quiet_host {
         badges.push("quiet");
     }
+    badges
+}
+
+/// Collects concise attribute badges (`lightweight`, `heavy`, `cuda`, `rocm`, `quiet`) for
+/// `pacer plan` rows in deterministic order.
+pub fn collect_plan_badges(
+    accelerator: Accelerator,
+    quiet_host: bool,
+    is_mem_heavy: bool,
+    is_lightweight: bool,
+) -> Vec<&'static str> {
+    let mut badges = Vec::with_capacity(4);
+    if is_lightweight {
+        badges.push("lightweight");
+    }
+    badges.extend(collect_build_badges(accelerator, quiet_host, is_mem_heavy));
     badges
 }
 
@@ -354,6 +371,7 @@ mod tests {
             DeferReason::QuietHostBusy,
             DeferReason::ReservedGiantDraining,
             DeferReason::MemoryExhaustedHalt,
+            DeferReason::WaitingForCores,
         ] {
             assert!(!format_defer_reason(reason).is_empty());
         }
@@ -361,6 +379,10 @@ mod tests {
         assert!(format_defer_reason(DeferReason::QuietHostBusy).contains("quiet"));
         assert!(format_defer_reason(DeferReason::FetchCapReached).contains("fetch"));
         assert!(format_defer_reason(DeferReason::UidPoolExhausted).contains("UID"));
+        assert_eq!(
+            format_defer_reason(DeferReason::WaitingForCores),
+            "waiting for cores"
+        );
 
         assert_eq!(
             collect_build_badges(Accelerator::None, false, false),
@@ -373,6 +395,14 @@ mod tests {
         assert_eq!(
             collect_build_badges(Accelerator::Rocm, true, true),
             vec!["heavy", "rocm", "quiet"]
+        );
+        assert_eq!(
+            collect_plan_badges(Accelerator::None, false, false, true),
+            vec!["lightweight"]
+        );
+        assert_eq!(
+            collect_plan_badges(Accelerator::Cuda, false, true, false),
+            vec!["heavy", "cuda"]
         );
     }
 }

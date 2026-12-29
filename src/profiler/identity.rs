@@ -13,6 +13,21 @@ const EXCLUDED_LINUX_PREFIXES: [&str; 4] = [
     "linux-api-headers",
 ];
 
+/// Structural Nixpkgs post-version sub-derivation suffixes (AppImage extractors, FHS sandboxes,
+/// desktop items, and wrappers) preserved even when `pname` matches the parent package so fast
+/// wrapper sub-derivations do not collide with the real package build profile.
+const STRUCTURAL_SUBDRV_SUFFIXES: [&str; 9] = [
+    "extracted",
+    "fhs",
+    "fhsenv",
+    "rootfs",
+    "bwrap",
+    "init",
+    "desktop",
+    "wrapper",
+    "wrapped",
+];
+
 struct IdentityPatterns {
     python: Regex,
     perl: Regex,
@@ -69,7 +84,7 @@ static PATTERNS: LazyLock<IdentityPatterns> = LazyLock::new(|| {
         )
         .unwrap(),
         trailing_ver_semantic: Regex::new(
-            r"^(.+)-[0-9]+(?:\.[0-9]+)*-(unwrapped|lto|static|debug|minimal|bin|docs)$",
+            r"^(.+)-[0-9]+(?:\.[0-9]+)*-((?:unwrapped|lto|static|debug|minimal|bin|docs|extracted|fhs|fhsenv|rootfs|bwrap|init|desktop|wrapper|wrapped)(?:-(?:extracted|fhs|fhsenv|rootfs|bwrap|init|desktop|wrapper|wrapped))*)$",
         )
         .unwrap(),
         // Require a commit/date tail so real package names like `python3.13-git` or `nix-prefetch-git`
@@ -138,21 +153,92 @@ fn extract_raw_base(meta: &DrvMeta) -> String {
         return full_name.to_owned();
     }
 
-    let Some(pname) = pname_opt else {
-        return parse_drv_name(full_name).0.to_owned();
+    let base = match pname_opt {
+        None => parse_drv_name(full_name).0.to_owned(),
+        Some(pname) => {
+            // Nixpkgs language builders (e.g. `buildPythonPackage`) keep `pname = "torch"` or
+            // `"python-dateutil"` while prefixing `name = "python3.13-..."`. Re-attach the
+            // versioned interpreter prefix unless `pname` already carries an interpreter namespace.
+            if let Some(cap) = PATTERNS.name_interp_prefix.captures(full_name)
+                && let Some(prefix) = cap.get(1)
+                && !has_interpreter_namespace(pname)
+            {
+                format!("{}-{pname}", prefix.as_str())
+            } else {
+                pname.to_owned()
+            }
+        }
     };
 
-    // Nixpkgs language builders (e.g. `buildPythonPackage`) keep `pname = "torch"` or
-    // `"python-dateutil"` while prefixing `name = "python3.13-..."`. Re-attach the versioned
-    // interpreter prefix unless `pname` already carries a versioned/major interpreter namespace.
-    if let Some(cap) = PATTERNS.name_interp_prefix.captures(full_name)
-        && let Some(prefix) = cap.get(1)
-        && !has_interpreter_namespace(pname)
-    {
-        return format!("{}-{pname}", prefix.as_str());
+    let explicit_version = meta
+        .env
+        .get("version")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(suffix) = extract_structural_subdrv_suffix(full_name, pname_opt, explicit_version) {
+        let dashed_suffix = format!("-{suffix}");
+        if !base.ends_with(&dashed_suffix) {
+            return format!("{base}{dashed_suffix}");
+        }
     }
 
-    pname.to_owned()
+    base
+}
+
+fn is_structural_subdrv_segment(seg: &str) -> bool {
+    STRUCTURAL_SUBDRV_SUFFIXES.contains(&seg)
+}
+
+fn is_structural_suffix_chain(tail: &str) -> bool {
+    !tail.is_empty() && tail.split('-').all(is_structural_subdrv_segment)
+}
+
+/// Extracts a trailing structural Nixpkgs sub-derivation suffix (`-extracted`, `-fhs`,
+/// `-fhsenv`, `-rootfs`, `-bwrap`, `-init`, `-desktop`, `-wrapper`, `-wrapped`, or chains such as
+/// `-fhsenv-rootfs`) from `full_name` when it appears after the version (or after `pname` when
+/// `full_name` omits the version).
+fn extract_structural_subdrv_suffix<'a>(
+    full_name: &'a str,
+    pname: Option<&str>,
+    explicit_version: Option<&str>,
+) -> Option<&'a str> {
+    let (_, ver_and_tail) = parse_drv_name(full_name);
+
+    if !ver_and_tail.is_empty() {
+        // If `env["version"]` explicitly accounts for the entire post-pname portion of
+        // `full_name`, there is no distinct post-version sub-derivation suffix.
+        if explicit_version.is_some_and(|v| ver_and_tail == v) {
+            return None;
+        }
+        // Walk backward across trailing `-<segment>` suffixes while every consumed segment is a
+        // known structural sub-derivation tag and a non-empty version prefix remains before it.
+        let mut split_at: Option<usize> = None;
+        let mut cursor = ver_and_tail.len();
+        while let Some(dash) = ver_and_tail[..cursor].rfind('-') {
+            let seg = &ver_and_tail[dash + 1..cursor];
+            if dash > 0 && is_structural_subdrv_segment(seg) {
+                split_at = Some(dash + 1);
+                cursor = dash;
+            } else {
+                break;
+            }
+        }
+        return split_at.map(|idx| &ver_and_tail[idx..]);
+    }
+
+    // No numeric version in `full_name` (e.g., `pname = "slack"`, `name = "slack-wrapper"`).
+    if let Some(pname) = pname
+        && let Some(tail) = full_name
+            .strip_prefix(pname)
+            .and_then(|rest| rest.strip_prefix('-'))
+        && is_structural_suffix_chain(tail)
+    {
+        return Some(tail);
+    }
+
+    None
 }
 
 fn has_interpreter_namespace(pname: &str) -> bool {
@@ -310,6 +396,8 @@ mod tests {
             pname: pname.to_owned(),
             version: String::new(),
             system: "x86_64-linux".to_owned(),
+            builder: String::new(),
+            builder_args: Vec::new(),
             outputs: BTreeMap::new(),
             input_drvs: BTreeMap::new(),
             input_srcs: Vec::new(),
@@ -637,6 +725,98 @@ mod tests {
         assert_eq!(
             pkg_key(&meta("", "chromium-unwrapped-134.0.6998.88")).as_str(),
             "chromium-unwrapped"
+        );
+    }
+
+    #[test]
+    fn preserves_structural_subderivation_suffixes_without_breaking_normal_keys() {
+        // Real build vs. AppImage/FHS/desktop/wrapper sub-derivations that share `pname`.
+        assert_eq!(
+            pkg_key(&meta("obsidian", "obsidian-1.7.7")).as_str(),
+            "obsidian"
+        );
+        assert_eq!(
+            pkg_key(&meta("obsidian", "obsidian-1.7.7-extracted")).as_str(),
+            "obsidian-extracted"
+        );
+        assert_eq!(
+            pkg_key(&meta("plexamp", "plexamp-4.11.2-fhs")).as_str(),
+            "plexamp-fhs"
+        );
+        assert_eq!(
+            pkg_key(&meta("plexamp", "plexamp-4.11.2-fhsenv")).as_str(),
+            "plexamp-fhsenv"
+        );
+        assert_eq!(
+            pkg_key(&meta("plexamp", "plexamp-4.11.2-rootfs")).as_str(),
+            "plexamp-rootfs"
+        );
+        assert_eq!(
+            pkg_key(&meta("plexamp", "plexamp-4.11.2-fhsenv-rootfs")).as_str(),
+            "plexamp-fhsenv-rootfs"
+        );
+        assert_eq!(
+            pkg_key(&meta("slack", "slack-4.41.97-bwrap")).as_str(),
+            "slack-bwrap"
+        );
+        assert_eq!(
+            pkg_key(&meta("slack", "slack-4.41.97-init")).as_str(),
+            "slack-init"
+        );
+        assert_eq!(
+            pkg_key(&meta("spotify", "spotify-1.2.50-desktop")).as_str(),
+            "spotify-desktop"
+        );
+        assert_eq!(
+            pkg_key(&meta("firefox", "firefox-135.0-wrapper")).as_str(),
+            "firefox-wrapper"
+        );
+        assert_eq!(
+            pkg_key(&meta("ranger-fm", "python3.13-ranger-fm-1.9.4-wrapped")).as_str(),
+            "python3-ranger-fm-wrapped"
+        );
+
+        // Also preserved when `pname` is absent (e.g. `appimageTools.extract` / `runCommand`).
+        assert_eq!(
+            pkg_key(&meta("", "obsidian-1.7.7-extracted")).as_str(),
+            "obsidian-extracted"
+        );
+        assert_eq!(
+            pkg_key(&meta("", "slack-4.41.97-fhsenv-rootfs")).as_str(),
+            "slack-fhsenv-rootfs"
+        );
+
+        // Versionless wrapper derivation sharing `pname` with the real package.
+        assert_eq!(
+            pkg_key(&meta("slack", "slack-wrapper")).as_str(),
+            "slack-wrapper"
+        );
+
+        // Already-suffixed `pname` must not duplicate the suffix.
+        assert_eq!(
+            pkg_key(&meta("foo-wrapper", "foo-wrapper-1.0")).as_str(),
+            "foo-wrapper"
+        );
+        assert_eq!(
+            pkg_key(&meta("foo-wrapper", "foo-wrapper-1.0-wrapper")).as_str(),
+            "foo-wrapper"
+        );
+
+        // Explicit `env["version"]` matching the entire post-pname suffix stays clean.
+        let mut with_ver = meta("tool", "tool-1.0-init");
+        with_ver.env.insert("version".into(), "1.0-init".into());
+        assert_eq!(pkg_key(&with_ver).as_str(), "tool");
+
+        // Explicit `env["version"] = "1.0"` with extra `-init` suffix preserves `-init`.
+        let mut with_extra = meta("tool", "tool-1.0-init");
+        with_extra.env.insert("version".into(), "1.0".into());
+        assert_eq!(pkg_key(&with_extra).as_str(), "tool-init");
+
+        // Packages whose own name is a structural word stay untouched.
+        assert_eq!(pkg_key(&meta("bwrap", "bwrap-0.10.0")).as_str(), "bwrap");
+        assert_eq!(
+            pkg_key(&meta("desktop-file-utils", "desktop-file-utils-0.27")).as_str(),
+            "desktop-file-utils"
         );
     }
 }

@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::config::matcher::{PolicyMatcher, is_empirical_applicable};
 use crate::config::policy::{PolicyConfig, PolicyRule};
 use crate::types::{
-    Accelerator, BuildSample, CoreSpec, DetectedFlags, EnumParseError, ModeSource, PkgKey,
-    PkgProfile, ScheduleMode,
+    Accelerator, BuildSample, BuildTiming, CoreSpec, DetectedFlags, EnumParseError, ModeSource,
+    PkgKey, PkgProfile, ScheduleMode,
 };
 use crate::ui::{format_bytes, format_duration};
 
@@ -110,14 +110,19 @@ pub struct ReportRow {
     pub observed_mode: Option<ScheduleMode>,
     pub accelerator: Accelerator,
     pub sample_count: u32,
-    pub ewma_wall_sec: f64,
+    pub serial_sec: f64,
+    pub parallel_work_sec: f64,
+    pub est_wall_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_active_cores: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_useful_cores: Option<u16>,
     pub peak_commit_bytes: Option<u64>,
     pub p95_peak_swap_bytes: Option<u64>,
     pub base_mem_bytes: Option<u64>,
     pub mem_per_core_bytes: Option<u64>,
     pub is_calibrated: bool,
-    pub build_parallelism_p50: Option<f64>,
-    pub core_efficiency: Option<f64>,
+    pub max_tested_cores: Option<u16>,
     pub oversubscription_max: Option<f64>,
     pub is_oversubscriber: bool,
     pub flaky_rate: f64,
@@ -171,6 +176,7 @@ pub fn format_report(
         .map(|p| {
             let (effective_mode, mode_source) =
                 resolve_effective_mode(p, matcher.as_ref(), policy.auto_apply_profiles);
+            let ref_cores = report_ref_cores(p);
             ReportRow {
                 pkg_key: p.pkg_key.clone(),
                 effective_mode,
@@ -178,14 +184,17 @@ pub fn format_report(
                 observed_mode: p.observed_mode,
                 accelerator: p.accelerator,
                 sample_count: p.sample_count,
-                ewma_wall_sec: p.ewma_wall_sec,
+                serial_sec: p.serial_sec,
+                parallel_work_sec: p.parallel_work_sec,
+                est_wall_sec: p.est_wall_sec_at(ref_cores),
+                peak_active_cores: p.peak_active_cores,
+                max_useful_cores: p.max_useful_cores,
                 peak_commit_bytes: p.peak_commit_bytes,
                 p95_peak_swap_bytes: p.p95_peak_swap_bytes,
                 base_mem_bytes: p.base_mem_bytes,
                 mem_per_core_bytes: p.mem_per_core_bytes,
                 is_calibrated: p.is_calibrated,
-                build_parallelism_p50: p.build_parallelism_p50,
-                core_efficiency: p.core_efficiency,
+                max_tested_cores: p.max_tested_cores,
                 oversubscription_max: p.oversubscription_max,
                 is_oversubscriber: p.is_oversubscriber,
                 flaky_rate: p.flaky_rate,
@@ -218,15 +227,17 @@ pub fn format_report(
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "{:<pkg_width$}  {:<15}  {:>3}  {:>8}  {:>10}  {:>8}  {:>18}  {:>7}  {:>7}  {:>6}  {:>5}",
+        "{:<pkg_width$}  {:<15}  {:>3}  {:>8}  {:>8}  {:>8}  {:>6}  {:>5}  {:>10}  {:>18}  {:>7}  {:>6}  {:>5}",
         "PKG_KEY",
         "MODE(SRC)",
         "N",
-        "WALL",
+        "EST_WALL",
+        "SERIAL",
+        "PAR_WORK",
+        "PEAK_C",
+        "MAX_C",
         "P95_COMMIT",
-        "SWAP",
         "BASE+PER_CORE",
-        "BLD_PAR",
         "OVERSUB",
         "FLAKY%",
         "OOM%",
@@ -234,13 +245,16 @@ pub fn format_report(
 
     for r in &rows {
         let mode_col = format!("{}({})", r.effective_mode, short_source(r.mode_source));
+        let peak_col = r
+            .peak_active_cores
+            .map(|v| format!("{v:.1}c"))
+            .unwrap_or_else(|| "-".into());
+        let max_c_col = r
+            .max_useful_cores
+            .map(|c| format!("{c}c"))
+            .unwrap_or_else(|| "-".into());
         let commit_col = r
             .peak_commit_bytes
-            .map(format_bytes)
-            .unwrap_or_else(|| "-".into());
-        let swap_col = r
-            .p95_peak_swap_bytes
-            .filter(|&v| v > 0)
             .map(format_bytes)
             .unwrap_or_else(|| "-".into());
         let slope_col = match (r.is_calibrated, r.base_mem_bytes, r.mem_per_core_bytes) {
@@ -249,10 +263,6 @@ pub fn format_report(
             }
             _ => "-".into(),
         };
-        let par_col = r
-            .build_parallelism_p50
-            .map(|v| format!("{v:.1}x"))
-            .unwrap_or_else(|| "-".into());
         let oversub_col = match (r.is_oversubscriber, r.oversubscription_max) {
             (true, Some(v)) => format!("{v:.1}x!"),
             (false, Some(v)) => format!("{v:.1}x"),
@@ -260,15 +270,17 @@ pub fn format_report(
         };
         let _ = writeln!(
             out,
-            "{:<pkg_width$}  {:<15}  {:>3}  {:>8}  {:>10}  {:>8}  {:>18}  {:>7}  {:>7}  {:>5.0}%  {:>4.0}%",
+            "{:<pkg_width$}  {:<15}  {:>3}  {:>8}  {:>8}  {:>8}  {:>6}  {:>5}  {:>10}  {:>18}  {:>7}  {:>5.0}%  {:>4.0}%",
             truncate(r.pkg_key.as_str(), pkg_width),
             mode_col,
             r.sample_count,
-            format_duration(r.ewma_wall_sec),
+            format_duration(r.est_wall_sec),
+            format_duration(r.serial_sec),
+            format_duration(r.parallel_work_sec),
+            peak_col,
+            max_c_col,
             commit_col,
-            swap_col,
             slope_col,
-            par_col,
             oversub_col,
             r.flaky_rate * 100.0,
             r.oom_rate * 100.0,
@@ -365,19 +377,29 @@ pub fn format_inspect(
             .unwrap_or_else(|| "-".into()),
     );
 
-    let _ = writeln!(out, "\nCPU & Concurrency:");
+    let timing = profile.timing();
+    let ref_cores = report_ref_cores(profile);
+    let _ = writeln!(out, "\nTiming & Parallelism:");
     let _ = writeln!(
         out,
-        "  EWMA wall       : {} | Build parallelism (P50): {} | Core efficiency: {}",
-        format_duration(profile.ewma_wall_sec),
+        "  Serial time     : {} | Parallel work: {} | Est wall ({}c): {}",
+        format_duration(profile.serial_sec),
+        format_duration(profile.parallel_work_sec),
+        ref_cores,
+        format_duration(profile.est_wall_sec_at(ref_cores)),
+    );
+    let _ = writeln!(
+        out,
+        "  Peak active     : {} | Max useful cores: {} | 60%-eff cores: {}c",
         profile
-            .build_parallelism_p50
-            .map(|v| format!("{v:.2}x"))
+            .peak_active_cores
+            .map(|v| format!("{v:.2}c"))
             .unwrap_or_else(|| "-".into()),
         profile
-            .core_efficiency
-            .map(|v| format!("{:.0}%", v * 100.0))
-            .unwrap_or_else(|| "-".into()),
+            .max_useful_cores
+            .map(|c| format!("{c}c"))
+            .unwrap_or_else(|| "uncapped".into()),
+        timing.cores_at_min_efficiency(0.60),
     );
     let _ = writeln!(
         out,
@@ -464,8 +486,8 @@ fn write_inspect_history(out: &mut String, samples: &[BuildSample]) {
     let _ = writeln!(out, "\nRecent Samples:");
     let _ = writeln!(
         out,
-        "  {:<12}  {:<10}  {:>5}  {:>8}  {:>10}  {:>8}  {:>5}  STATUS",
-        "VERSION", "MODE", "CORES", "WALL", "PEAK_MEM", "SWAP", "PIDS"
+        "  {:<12}  {:<10}  {:>5}  {:>6}  {:>8}  {:>10}  {:>8}  {:>5}  STATUS",
+        "VERSION", "MODE", "CORES", "PEAK_C", "WALL", "PEAK_MEM", "SWAP", "PIDS"
     );
     for s in samples {
         let status = if s.oom_killed {
@@ -481,10 +503,13 @@ fn write_inspect_history(out: &mut String, samples: &[BuildSample]) {
         };
         let _ = writeln!(
             out,
-            "  {:<12}  {:<10}  {:>5}  {:>8}  {:>10}  {:>8}  {:>5}  {}",
+            "  {:<12}  {:<10}  {:>5}  {:>6}  {:>8}  {:>10}  {:>8}  {:>5}  {}",
             truncate(&s.version, 12),
             s.assigned_mode,
             s.assigned_cores,
+            s.peak_active_cores
+                .map(|v| format!("{v:.1}c"))
+                .unwrap_or_else(|| "-".into()),
             format_duration(s.wall_sec),
             s.peak_total_mem_bytes
                 .map(format_bytes)
@@ -562,7 +587,13 @@ pub fn compute_suggestions(
         };
 
         let mut max_cores = if mode_suggestion != Some(ScheduleMode::Serial) {
-            suggested_portable_oom_max_cores(prof)
+            suggested_portable_oom_max_cores(prof).or_else(|| {
+                if emp_mode != ScheduleMode::Serial {
+                    suggested_parallelism_max_cores(prof, min_confidence)
+                } else {
+                    None
+                }
+            })
         } else {
             None
         };
@@ -748,6 +779,19 @@ fn suggested_portable_oom_max_cores(prof: &PkgProfile) -> Option<CoreSpec> {
     Some(CoreSpec::Percent(pct))
 }
 
+fn suggested_parallelism_max_cores(prof: &PkgProfile, min_confidence: f64) -> Option<CoreSpec> {
+    if prof.is_oversubscriber
+        || prof.sample_count < 3
+        || prof.confidence < min_confidence.max(0.70)
+        || prof.est_wall_sec_at(1) < 15.0
+    {
+        return None;
+    }
+    let cap = prof.max_useful_cores.filter(|&c| c >= 2)?;
+    let max_tested = prof.max_tested_cores?;
+    (cap < max_tested).then_some(CoreSpec::Absolute(cap))
+}
+
 fn build_empirical_comment(p: &PkgProfile) -> String {
     let mut parts = Vec::new();
     if let Some(peak) = p.peak_commit_bytes {
@@ -757,6 +801,14 @@ fn build_empirical_comment(p: &PkgProfile) -> String {
         && let Some(per_core) = p.mem_per_core_bytes
     {
         parts.push(format!("{}/core", format_bytes(per_core)));
+    }
+    if let Some(peak_c) = p.peak_active_cores
+        && (p.max_useful_cores.is_some() || p.observed_mode == Some(ScheduleMode::Serial))
+    {
+        parts.push(format!("peak {peak_c:.1}c"));
+    }
+    if let Some(cap) = p.max_useful_cores {
+        parts.push(format!("max_useful {cap}c"));
     }
     if p.observed_pgo {
         parts.push("pgo".into());
@@ -887,23 +939,45 @@ fn short_source(src: ModeSource) -> &'static str {
     }
 }
 
+fn report_ref_cores(profile: &PkgProfile) -> u16 {
+    profile
+        .max_tested_cores
+        .or(profile.single_point_ref_cores)
+        .unwrap_or(1)
+        .max(1)
+}
+
+fn scaling_efficiency(row: &ReportRow) -> Option<f64> {
+    let c = row.max_tested_cores.filter(|&c| c >= 2)?;
+    let timing = BuildTiming {
+        serial_sec: row.serial_sec,
+        parallel_work_sec: row.parallel_work_sec,
+        max_useful_cores: row.max_useful_cores,
+    };
+    let wall_1c = timing.wall_sec_at(1);
+    let wall_c = timing.wall_sec_at(c);
+    if !wall_1c.is_finite() || !wall_c.is_finite() || wall_c <= 0.0 {
+        return None;
+    }
+    Some((wall_1c / (f64::from(c) * wall_c)).clamp(0.0, 1.0))
+}
+
 fn compare_rows(a: &ReportRow, b: &ReportRow, sort: ReportSort) -> Ordering {
     let primary = match sort {
         ReportSort::Mem => b
             .peak_commit_bytes
             .unwrap_or(0)
             .cmp(&a.peak_commit_bytes.unwrap_or(0)),
-        ReportSort::Time => b.ewma_wall_sec.total_cmp(&a.ewma_wall_sec),
+        ReportSort::Time => b.est_wall_sec.total_cmp(&a.est_wall_sec),
         ReportSort::Oversub => b.is_oversubscriber.cmp(&a.is_oversubscriber).then_with(|| {
             b.oversubscription_max
                 .unwrap_or(0.0)
                 .total_cmp(&a.oversubscription_max.unwrap_or(0.0))
         }),
         ReportSort::Flaky => b.flaky_rate.total_cmp(&a.flaky_rate),
-        ReportSort::Efficiency => a
-            .core_efficiency
+        ReportSort::Efficiency => scaling_efficiency(a)
             .unwrap_or(f64::INFINITY)
-            .total_cmp(&b.core_efficiency.unwrap_or(f64::INFINITY)),
+            .total_cmp(&scaling_efficiency(b).unwrap_or(f64::INFINITY)),
     };
     primary.then_with(|| a.pkg_key.cmp(&b.pkg_key))
 }
@@ -931,18 +1005,20 @@ mod tests {
         n: u32,
         conf: f64,
     ) -> PkgProfile {
+        let is_serial = observed_mode == ScheduleMode::Serial;
         PkgProfile {
             pkg_key: PkgKey::from(pkg_key),
             sample_count: n,
-            ewma_wall_sec: 420.0,
+            serial_sec: if is_serial { 120.0 } else { 60.0 },
+            parallel_work_sec: if is_serial { 0.0 } else { 5760.0 },
+            peak_active_cores: Some(if is_serial { 1.05 } else { 14.0 }),
+            max_useful_cores: is_serial.then_some(1),
             peak_commit_bytes: Some(peak_gib * GIB),
             p95_peak_swap_bytes: Some(0),
             base_mem_bytes: Some(4 * GIB),
             mem_per_core_bytes: Some(3 * GIB),
             single_point_ref_cores: Some(16),
             is_calibrated: true,
-            build_parallelism_p50: Some(12.0),
-            core_efficiency: Some(0.75),
             max_tested_cores: Some(16),
             oversubscription_max: Some(1.5),
             is_oversubscriber: false,
@@ -974,7 +1050,12 @@ mod tests {
     #[test]
     fn formats_report_table_and_json_with_mode_column() {
         let mut prof = sample_profile("small-lib", ScheduleMode::Parallel, 2, 4, 0.80);
-        prof.ewma_wall_sec = 119.6; // Must carry to `2m00s`, never `1m60s`.
+        // Clamped at max_useful_cores = 8: 19.6 + 800.0 / 8 = 119.6s -> must carry to `2m00s`.
+        prof.serial_sec = 19.6;
+        prof.parallel_work_sec = 800.0;
+        prof.peak_active_cores = Some(6.4);
+        prof.max_useful_cores = Some(8);
+        prof.max_tested_cores = Some(16);
         let profiles = vec![
             prof,
             sample_profile("firefox-unwrapped", ScheduleMode::Exclusive, 24, 4, 0.80),
@@ -985,11 +1066,20 @@ mod tests {
         let lines: Vec<&str> = table.lines().collect();
         assert_eq!(lines.len(), 3);
         assert!(lines[0].contains("MODE(SRC)"));
+        assert!(lines[0].contains("EST_WALL"));
+        assert!(lines[0].contains("SERIAL"));
+        assert!(lines[0].contains("PAR_WORK"));
+        assert!(lines[0].contains("PEAK_C"));
+        assert!(lines[0].contains("MAX_C"));
+        assert!(!lines[0].contains("BLD_PAR"));
         assert!(lines[1].contains("firefox-unwrapped"));
         assert!(lines[1].contains("exclusive(emp)"));
         assert!(lines[1].contains("24.0 GiB"));
+        assert!(lines[1].contains("14.0c"));
         assert!(lines[2].contains("small-lib"));
         assert!(lines[2].contains("2m00s"));
+        assert!(lines[2].contains("6.4c"));
+        assert!(lines[2].contains("8c"));
         assert!(!lines[2].contains("1m60s"));
 
         let json = format_report(&profiles, &policy, ReportSort::Mem, 1, true).unwrap();
@@ -997,6 +1087,15 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].pkg_key.as_str(), "firefox-unwrapped");
         assert_eq!(parsed[0].effective_mode, ScheduleMode::Exclusive);
+        assert_eq!(parsed[0].serial_sec, 60.0);
+        assert_eq!(parsed[0].parallel_work_sec, 5760.0);
+        assert_eq!(parsed[0].peak_active_cores, Some(14.0));
+        assert_eq!(parsed[0].max_useful_cores, None);
+
+        // Efficiency sort puts lower-scaling package first.
+        let by_eff = format_report(&profiles, &policy, ReportSort::Efficiency, 10, true).unwrap();
+        let eff_rows: Vec<ReportRow> = serde_json::from_str(&by_eff).unwrap();
+        assert_eq!(eff_rows[0].pkg_key.as_str(), "small-lib");
     }
 
     #[test]
@@ -1130,7 +1229,9 @@ mod tests {
 
     #[test]
     fn inspect_includes_orthogonal_mode_model_and_accelerator() {
-        let prof = sample_profile("python3-torch+rocm", ScheduleMode::Parallel, 24, 4, 0.80);
+        let mut prof = sample_profile("python3-torch+rocm", ScheduleMode::Parallel, 24, 4, 0.80);
+        prof.peak_active_cores = Some(13.5);
+        prof.max_useful_cores = None;
         let policy = PolicyConfig::default();
         let text = format_inspect(&prof, &[], &policy, true);
         assert!(text.contains("Package Profile: python3-torch+rocm"));
@@ -1138,14 +1239,16 @@ mod tests {
         assert!(text.contains("Accel: rocm"));
         assert!(text.contains("24.0 GiB"));
         assert!(text.contains("calibrated (4.0 GiB base + 3.0 GiB/core)"));
+        assert!(text.contains("Serial time     : 1m00s | Parallel work: 1h36m00s"));
+        assert!(text.contains("Peak active     : 13.50c | Max useful cores: uncapped"));
         assert!(text.contains("Detected Flags: rocm"));
     }
 
     #[test]
-    fn suggest_gates_max_cores_on_oom_rate_and_emits_portable_percentages() {
+    fn suggest_gates_max_cores_on_oom_rate_and_parallelism_cap() {
         let policy = PolicyConfig::default();
 
-        // Low OOM rate (10% < 15%): must NOT emit a maxCores suggestion.
+        // Low OOM rate (10% < 15%) with uncapped parallelism: must NOT emit a maxCores suggestion.
         let mut rare_oom = sample_profile("rare-oom", ScheduleMode::Parallel, 12, 10, 0.98);
         rare_oom.oom_rate = 0.10;
         rare_oom.last_oom_cores = Some(16);
@@ -1169,5 +1272,19 @@ mod tests {
                 .comment
                 .contains("16c on 64.0 GiB host")
         );
+
+        // Non-saturated package with empirical max_useful_cores < max_tested_cores emits absolute cap.
+        let mut mid_scale = sample_profile("mid-scale", ScheduleMode::Parallel, 4, 4, 0.80);
+        mid_scale.peak_active_cores = Some(4.5);
+        mid_scale.max_useful_cores = Some(6);
+        mid_scale.max_tested_cores = Some(16);
+        let mid_res = compute_suggestions(&[mid_scale], &policy, 0.50);
+        assert_eq!(mid_res.suggestions.len(), 1);
+        assert_eq!(mid_res.suggestions[0].mode, None);
+        assert_eq!(
+            mid_res.suggestions[0].max_cores,
+            Some(CoreSpec::Absolute(6))
+        );
+        assert!(mid_res.suggestions[0].comment.contains("max_useful 6c"));
     }
 }

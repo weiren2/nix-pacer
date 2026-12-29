@@ -1,19 +1,34 @@
 # Usage & Configuration Guide
 
-This guide covers setting up `pacer` on NixOS, configuring policies and scheduling rules, running day-to-day builds and activations, inspecting failure logs and Perfetto traces, sharing profiles across a fleet, and diagnosing host capabilities with `pacer doctor`.
+This guide covers setting up `pacer` on NixOS, configuring policies and scheduling rules, running day-to-day builds and activations, inspecting failure logs and Perfetto traces, reading learned timing/memory profiles, sharing profiles across a fleet, and diagnosing host capabilities with `pacer doctor`.
 
 ---
 
 ## 1. Prerequisites
 
-`pacer` runs on any NixOS host where your normal user can drive local Nix builds. For full per-derivation memory, CPU, and I/O attribution, your host should have:
+`pacer` runs on any NixOS host where your normal user can drive local Nix builds. For full per-derivation memory, CPU, peak active core, and I/O attribution, your host should have:
 
 - **Nix >= 2.36** with `experimental-features = nix-command flakes cgroups` and `use-cgroups = true`.
 - **Trusted user access**: your user (or `@wheel`) listed in `nix.settings.trusted-users` so `nix-daemon` honors per-worker `--cores`, `--max-jobs 1`, and `--option builders ""` flags.
 - **Linux cgroup v2 & PSI**: mounted at `/sys/fs/cgroup` with `/proc/pressure/memory` and `/proc/pressure/io` readable, plus systemd delegation and accounting on `nix-daemon.service`.
-- **Optional dedicated `nix-build.slice`**: placing `nix-daemon.service` inside a dedicated slice (such as `nix-build.slice` with lower `CPUWeight`/`IOWeight`) both keeps desktop latency low and gives `pacer` cgroup-scoped `nix-build.slice/io.pressure` metrics isolated from unrelated desktop or storage I/O. `pacer` still works cleanly without a dedicated slice.
+- **Optional dedicated `nix-build.slice` & daemon deprioritization**: placing `nix-daemon.service` inside a dedicated slice with lower CPU/I/O weight and batch/idle scheduling lets interactive desktop tasks preempt builds immediately while giving `pacer` isolated `nix-build.slice/io.pressure` and `system.slice/cpu.pressure` telemetry. `pacer` still works cleanly without a dedicated slice.
 
-Run `pacer doctor` after installation to check all prerequisites automatically.
+```nix
+# Recommended NixOS isolation for responsive interactive workstations:
+# Place CPUWeight/IOWeight on top-level `nix.slice` (the cgroup v2 sibling of `user.slice`)
+# while running `nix-daemon.service` inside `nix-build.slice` (`nix.slice/nix-build.slice`).
+systemd.slices.nix.sliceConfig = {
+  CPUWeight = 20;
+  IOWeight = 20;
+};
+systemd.services.nix-daemon.serviceConfig.Slice = "nix-build.slice";
+nix.daemonCPUSchedPolicy = "batch";
+nix.daemonIOSchedClass = "idle";
+```
+
+> **Tip (`use-cgroups = true` vs. `log_only` hosts):** Enabling `nix.settings.use-cgroups = true` unlocks per-build RAM, CPU, peak active core, and useful-core-ceiling learning across concurrent builds. Hosts running without cgroups (`log_only`) still get full static `.drv` `BuildKind` classification, zero-core fast-lane dispatch for lightweight wrappers, host-scaled minimum parallel core protection, batch core sizing, and core-normalized wall-time learning.
+
+Run `pacer doctor` after installation to check all prerequisites (including `daemon_priority`) automatically.
 
 ---
 
@@ -21,9 +36,9 @@ Run `pacer doctor` after installation to check all prerequisites automatically.
 
 ### NixOS Module (`programs.pacer`)
 
-Add `github:weiren2/nix-pacer` to your flake (tracking `main`, a release tag like `github:weiren2/nix-pacer/v0.2.0`, or `dev`) and import `nix-pacer.nixosModules.default`. Enabling `programs.pacer.enable = true;` installs the `pacer` package and writes `/etc/pacer/policy.json`.
+Add `github:weiren2/nix-pacer` to your flake (tracking `main`, a release tag like `github:weiren2/nix-pacer/v0.3.0`, or `dev`) and import `nix-pacer.nixosModules.default`. Enabling `programs.pacer.enable = true;` installs the `pacer` package and writes `/etc/pacer/policy.json`.
 
-All budget fields default to `null`, letting `pacer` discover host hardware and auto-scale at runtime:
+All budget fields default to `null`, letting `pacer` discover host hardware and auto-scale at runtime (for example, `30/32` concurrent `green` cores, `32/32` `solo` cores, `16/32` `yellow` cores, and `min_par = 7` on a 32-thread workstation):
 
 ```nix
 programs.pacer = {
@@ -98,17 +113,17 @@ If you run `pacer` without the NixOS module (or want to test an alternate policy
 }
 ```
 
-### Understanding Scheduling Modes
+### Understanding Scheduling Modes & Fast Lanes
 
-Every derivation is assigned one behavioral mode—resolved in strict precedence **`Manual` > `Empirical` > `Heuristic` > `Default`**:
+Every derivation is assigned one behavioral mode—resolved in strict precedence **`Manual` > `Empirical` > `Heuristic` > `Default`**—alongside a static `BuildKind` (`fetch`, `lightweight`, `single-core`, `low-parallel`, `standard`, `parallel-tooling`, `big-parallel`, `cuda`, `rocm`, `exclusive-pgo`):
 
 | Mode | Behavior | Typical Examples |
 | --- | --- | --- |
-| `fetch` | Fast-laned with 0 compute cores (bounded by fetch concurrency cap and build UIDs). | Fixed-output downloads, source tarballs |
-| `serial` | Runs on 1 core and reserves its core immediately alongside parallel peers so single-threaded builds are not starved. | Single-threaded configure/build tools, small scripts |
-| `parallel` | Default elastic mode. Shares the concurrent core pool with ready peers via water-filling, or expands to the full `solo` budget when running alone. Trivial local-only derivations (`preferLocalBuild=1`) auto-cap to 1 core unless overridden or proven parallel. | Compilers, browsers, kernels, C++/Rust packages |
+| `fetch` | Fast-laned with 0 compute core footprint (bounded by `fetch_cap` and build UIDs). | Fixed-output downloads, source tarballs |
+| `serial` | Runs on 1 core and can backfill immediately into free cores while larger parallel builds wait for their core floor. | Single-threaded configure/build tools, pure-Python wheel unpackers, `enableParallelBuilding = false` |
+| `parallel` | Default elastic mode. Prioritized by critical-path chain depth and downstream blocked work, sized by makespan-aware batch core allocation with host-scaled minimum parallel and cold-start choke-point core floors, bounded by measured empirical `max_useful_cores` when learned, expanding up to `solo` when alone or when idle-host solo concentration wins, and waiting briefly on an active host when concentrating cores saves substantial wall time. Sub-second scripts, configs, and wrappers (`[lightweight]`) automatically run on the 0-core fast lane unless overridden or proven heavier. | Compilers, browsers, kernels, C++/Rust/CMake/Meson/Cargo packages, wrapper derivations |
 | `flaky` | Caps concurrency to `safe_retry_cap(T)` (`clamp(floor(T/4), 2, 8)`) and isolates retries solo with lower concurrency. | Packages with timing-sensitive check phases |
-| `exclusive` | Drains active sibling builds first, runs alone on the full `solo` budget, and optionally waits for a quiet CPU (`quietHost = true`). | Profile-Guided Optimization (PGO) builds such as Firefox |
+| `exclusive` | Drains active sibling builds first, runs alone up to the full `solo` budget, and optionally waits for a quiet CPU (`quietHost = true`). | Profile-Guided Optimization (PGO) builds such as Firefox |
 
 ### Writing Rules (`programs.pacer.rules`)
 
@@ -137,12 +152,12 @@ Always run `pacer` as your normal user (never `sudo pacer ...`). This keeps your
 `build`, `switch`, `test`, `boot`, and `plan` all accept:
 
 - **Host shorthand**: `.#workstation` automatically resolves to `.#nixosConfigurations.workstation.config.system.build.toplevel`.
-- **Full flake output attribute**: `.#packages.x86_64-linux.my-pkg`, `.#checks.x86_64-linux.default`, `.#nixosConfigurations.build-server.config.system.build.toplevel`, etc.
+- **Full flake output attribute**: `.#packages.x86_64-linux.my-pkg`, `.#checks.x86_64-linux.default`, `.#nixosConfigurations.build-host.config.system.build.toplevel`, etc.
 - **Direct derivation path**: `/nix/store/<hash>-<name>.drv` (useful for building or reproducing a single derivation without re-evaluating a flake).
 
 ### Planning (`pacer plan`)
 
-Inspect what will be fetched or built locally, along with resolved modes, `[heavy]`/`[cuda]`/`[rocm]`/`[quiet]` badges, core ranges, wall estimates, and critical-path order—without running any builds:
+Inspect what will be fetched or built locally—including host budgets (`green`, `solo`, `min_par`, `max_jobs`), each derivation's `KIND` (`BuildKind`), resolved mode, `[lightweight]`/`[heavy]`/`[cuda]`/`[rocm]`/`[quiet]` badges, effective `MAX_C` core cap (or manual `min..max` range), `EST_WALL`, and `CRIT_PATH`—without running any builds:
 
 ```sh
 pacer plan .#workstation
@@ -164,9 +179,9 @@ pacer plan .#workstation --ui json
 | `--cores <SPEC>` | Override concurrent `green` core budget (integer or `"<pct>%"`). |
 | `--solo-cores <SPEC>` | Override `solo`/`exclusive` core budget (integer or `"<pct>%"`). |
 | `-j`, `--max-jobs <N>` | Override maximum concurrent Nix build jobs. |
-| `--no-auto-profile` | Disable automatic application of empirical package profiles for this plan. |
+| `--no-auto-profile` | Disable automatic application of empirical mode and core-ceiling profiles for this plan. |
 | `--retry-failed` | Ignore cached permanent failure markers from prior runs. |
-| `--ui <auto\|ansi\|plain\|json>` | Output renderer (`auto` default; `json` prints structured plan JSON). |
+| `--ui <auto\|ansi\|plain\|json>` | Output renderer (`auto` default; `json` prints structured plan JSON including `build_kind`, `is_lightweight`, `max_useful_cores`, `effective_max_cores`, `serial_sec`, `parallel_work_sec`, `est_wall_sec`, and `cp_sec`). |
 | `--policy <PATH>` | Alternate policy JSON path (default `/etc/pacer/policy.json` if present). |
 | `--state-db <PATH>` | Alternate SQLite database path (default `$XDG_STATE_HOME/pacer/state.db`). |
 | `-- <NIX_ARGS>...` | Forward extra Nix flags to evaluation and dry-run planning. |
@@ -202,10 +217,10 @@ Note that if you set `--cores` without setting `--solo-cores`, the solo budget i
 `switch`, `test`, and `boot` accept `--target-host user@host` to pace a heavy build on a fast local machine and deploy the finished closure to a smaller remote host:
 
 ```sh
-pacer switch .#build-server --target-host deploy@build-server
+pacer switch .#build-host --target-host deploy@build-host
 ```
 
-`pacer` keeps an indirect GC root pinned on the realized top-level closure, transfers it with `nix copy --to ssh-ng://deploy@build-server`, and activates it over an interactive `ssh -t` session before releasing the temporary GC root.
+`pacer` keeps an indirect GC root pinned on the realized top-level closure, transfers it with `nix copy --to ssh-ng://deploy@build-host`, and activates it over an interactive `ssh -t` session before releasing the temporary GC root.
 
 ### Nix Flag Passthrough (`-- <NIX_ARGS>...`)
 
@@ -235,11 +250,11 @@ Every `build`, `switch`, `test`, and `boot` invocation (except `--ui json`, whic
 pacer: run #42 finished [partial_failed] in 14m22s
   builds  : realized=18 cached=64 failed=1 pruned=2 retried=1 preempted=0
   slowest :
-    1. onnxruntime+cuda             11m04s  (28c, peak 48.2 GiB)
-    2. eigen                         2m55s  (18c, peak 11.8 GiB)
+    1. onnxruntime+cuda             11m04s  (30c, peak 48.2 GiB)
+    2. eigen                         2m55s  (15c, peak 11.8 GiB)
   heaviest:
-    1. onnxruntime+cuda           48.2 GiB  (28c, 11m04s)
-    2. eigen                      11.8 GiB  (18c, 2m55s)
+    1. onnxruntime+cuda           48.2 GiB  (30c, 11m04s)
+    2. eigen                      11.8 GiB  (15c, 2m55s)
   FAILED my-broken-pkg [class=deterministic_compile, phase=buildPhase, exit=2]
     drv : /nix/store/aaaa...-my-broken-pkg-1.0.drv
     err : ld.lld: error: undefined symbol: foo_init
@@ -265,7 +280,7 @@ Whenever a build attempt fails (whether permanently or before a retry), `pacer` 
 
 ## 5. Timeline Tracing (`pacer trace`)
 
-During every run, `pacer` records sub-second build timestamps, ordered Nix phase timelines, and 1-second host telemetry snapshots into SQLite. `pacer trace` exports any recorded run as a Perfetto / Chrome Trace Event JSON file (`pacer-trace/v1`):
+During every run, `pacer` records sub-second build timestamps, ordered Nix phase timelines, peak active cores, and 1-second host telemetry snapshots into SQLite. `pacer trace` exports any recorded run as a Perfetto / Chrome Trace Event JSON file (`pacer-trace/v1`):
 
 ```sh
 # Export the most recent run to a file
@@ -294,17 +309,17 @@ pacer trace | jq '.metadata'
 
 Each trace contains:
 
-- **Builds process (`Worker 1..N` lanes)**: non-overlapping duration spans color-coded by outcome (`succeeded`, `failed`, `oom`, `preempted`), clicking any span reveals `drv`, `cores`, `mode`, `peak_ram_mib`, `peak_swap_bytes`, `retry_count`, `failure_class`, `oom_source`, and `log_path`.
+- **Builds process (`Worker 1..N` lanes)**: non-overlapping duration spans color-coded by outcome (`succeeded`, `failed`, `oom`, `preempted`); clicking any span reveals `drv`, `cores`, `peak_active_cores` (when observed), `mode`, `peak_ram_mib`, `peak_swap_bytes`, `retry_count`, `failure_class`, `oom_source`, and `log_path`.
 - **Nested Nix phase slices**: ordered spans (`unpackPhase`, `configurePhase`, `buildPhase`, `checkPhase`, `installPhase`, `fixupPhase`, ...) nested directly inside each build bar.
-- **System Telemetry counter tracks**: `Active Jobs`, `Cores` (`cores_used` vs. `core_budget`), `Memory (MiB)` (`mem_avail`, `effective_ram`, `admit_budget`), `ZFS ARC (MiB)` (on ZFS hosts), `Swap (MiB)` (`disk_swap_used`, `zram_used`), `PSI (%)` (`psi_mem_some10`, `psi_mem_full10`, and `psi_io_full10` — preferring cgroup-scoped `build_io_psi` when available, falling back to global `/proc/pressure/io`), and `CPU Busy (%)`.
+- **System Telemetry counter tracks**: `Active Jobs`, `Cores` (`cores_used` vs. `core_budget`), `Memory (MiB)` (`mem_avail`, `effective_ram`, `admit_budget`), `ZFS ARC (MiB)` (on ZFS hosts), `Swap (MiB)` (`disk_swap_used`, `zram_used`), `PSI (%)` (`psi_mem_some10`, `psi_mem_full10`, and `psi_io_full10` — preferring cgroup-scoped `build_io_psi` when available, falling back to global `/proc/pressure/io`), `CPU Busy (%)`, `CPU PSI (%)` (`psi_cpu_some10`, `user_psi_cpu_some10`, and `system_psi_cpu_some10` when a dedicated build slice is active), and `Non-Build Busy Cores` (`non_build_busy_cores`). Optional tracks and series appear only when sampled with finite values on the host.
 - **Event markers**: instant markers for `Pressure` band transitions, `Retry #N`, `OOM`, `Preempted`, and `Failed` events.
-- **Legacy v1 compatibility**: runs recorded prior to Schema v2 still export cleanly with synthesized `[finished_at - wall_sec, finished_at]` build spans (`metadata.legacy_v1_fallback = true`).
+- **Legacy v1 compatibility**: older runs recorded without sub-second timestamps or telemetry still export cleanly with synthesized `[finished_at - wall_sec, finished_at]` build spans (`metadata.legacy_v1_fallback = true`).
 
 ---
 
 ## 6. Working with Learned Profiles (`pacer profile`)
 
-As you build, `pacer` continuously updates `pkg_profiles` in `state.db`. Because `autoApplyProfiles = true` by default, learned peak memory, calibrated per-core memory curves, wall-time estimates, and safe mode refinements apply automatically on subsequent builds.
+As you build, `pacer` continuously updates `pkg_profiles` in `state.db`. Because `autoApplyProfiles = true` by default, learned peak memory, calibrated per-core memory curves, serial/parallel build timing, empirical `max_useful_cores`, and safe mode refinements apply automatically on subsequent builds.
 
 ### Reporting & Inspecting
 
@@ -314,10 +329,29 @@ pacer profile report --sort mem --top 25
 pacer profile report --sort time --top 20
 pacer profile report --sort efficiency --json
 
-# Inspect full memory model, phase breakdown, flags, and recent build samples
+# Inspect full memory model, timing & parallelism, phase breakdown, flags, and recent samples
 pacer profile inspect firefox-unwrapped --history
 pacer profile inspect python3-torch+cuda
 ```
+
+`pacer profile report` displays plain, readable columns:
+
+| Column | Meaning |
+| --- | --- |
+| `PKG_KEY` | Normalized, version-independent package key. |
+| `MODE(SRC)` | Effective scheduling mode and source (`man`, `emp`, `heu`, `def`). |
+| `N` | Number of non-preempted samples in the rolling window (up to 12). |
+| `EST_WALL` | Predicted wall-clock duration at the package's reference tested core count. |
+| `SERIAL` | Learned non-parallel serial time ($t_{\text{serial}}$). |
+| `PAR_WORK` | Learned total parallel CPU work ($w_{\text{par}}$). |
+| `PEAK_C` | Observed 75th-percentile 2-second peak active core usage. |
+| `MAX_C` | Learned useful core ceiling (`max_useful_cores`, or `-` when uncapped). |
+| `P95_COMMIT` | P90 ($N < 5$) / P95 ($N \ge 5$) peak working-set commit. |
+| `BASE+PER_CORE` | Calibrated upper-envelope Theil-Sen memory fit (`-` until observed across core counts). |
+| `OVERSUB` | Max `peak_pids / assigned_cores` ratio (`!` indicates an oversubscriber). |
+| `FLAKY%` / `OOM%` | Episode flaky-retry and OOM kill rates across the rolling window. |
+
+`pacer profile inspect <pkg_key> --history` expands this view with `Serial time`, `Parallel work`, `Est wall`, `Peak active`, `Max useful cores`, `60%-eff cores`, average phase durations, detected flags, and a per-sample history table including `PEAK_C`.
 
 ### Generating Declarative Rules (`profile suggest`)
 
@@ -332,7 +366,8 @@ pacer profile suggest --format diff
 pacer profile suggest --format json
 ```
 
-For packages with a chronic OOM rate ($\ge 15\%$), `pacer profile suggest` emits **host-portable percentage caps** (`"25%"` to `"50%"`) annotated with the OOM host's RAM and core count in comments so suggestions remain safe when copied into a shared multi-host NixOS repository.
+- For packages with a chronic OOM rate ($\ge 15\%$), `pacer profile suggest` emits **host-portable percentage caps** (`"25%"` to `"50%"`) annotated with the OOM host's RAM and core count in comments so suggestions remain safe when copied into a shared multi-host NixOS repository.
+- For high-confidence non-oversubscribing packages with an empirical useful core ceiling strictly below their tested core count, `pacer profile suggest` emits a portable absolute `maxCores` cap matching `max_useful_cores`.
 
 ### Sharing Profiles Across a Fleet (`profile export` & `profile import`)
 
@@ -351,10 +386,10 @@ pacer profile import fleet-profiles.json
 cat fleet-profiles.json | pacer profile import - --strategy merge
 ```
 
-**What gets exported (`pacer-profile-bundle/v1`)**:
-- Aggregated `profiles` plus up to the latest `12` non-preempted `samples` per `pkg_key` (the profiler's rolling window).
+**What gets exported (`pacer-profile-bundle/v2`)**:
+- Aggregated `profiles` plus up to the latest `12` non-preempted `samples` per `pkg_key` (including `peak_active_cores`).
 - **Host-scrubbed by design**: `sample_id`, `run_id`, and `log_path` are stripped, and `nixos-system-*` profiles are excluded by default when no `--pkg` globs are provided so local machine hostnames are never leaked accidentally (opt in explicitly with `--pkg "nixos-system-*"` if ever needed).
-- Including rolling-window samples ensures that subsequent local builds **preserve and merge** with imported history rather than overwriting an imported profile with a single new sample.
+- Including rolling-window samples ensures that subsequent local builds **preserve and merge** with imported history rather than overwriting an imported profile with a single new sample, and lets `profile import` recompute profiles atomically on the target host.
 
 **Import options**:
 
@@ -364,7 +399,7 @@ cat fleet-profiles.json | pacer profile import - --strategy merge
 | `--strategy prefer-local` | — | Imports only packages not yet present locally; leaves any locally profiled `pkg_key` untouched. |
 | `--strategy replace` | — | Replaces local samples and profile for each `pkg_key` present in the bundle (leaves unrelated local packages untouched). |
 | `--allow-cross-arch` | `false` | Required when importing a bundle whose `arch`/`os` (e.g. `x86_64/linux`) differs from the current host (e.g. `aarch64/linux`). |
-| `--dry-run` | `false` | Validates schema and architecture and prints exact package/sample counts without opening SQLite for writing. |
+| `--dry-run` | `false` | Validates schema and architecture and prints exact package/sample counts without modifying SQLite. |
 
 ### Resetting Profiles (`profile reset`)
 
@@ -402,4 +437,4 @@ pacer doctor --json      # Structured JSON report including `version` and `probe
 | --- | --- | --- |
 | **Tier 1: Required** | `nix_binary`, `trusted_user`, `policy_config` (JSON/regex/XOR/CoreSpec validation for host threads), `sqlite_store`, `cgroup_v2_mount` *(Linux)* | Any failure causes non-zero exit. |
 | **Tier 2: Recommended** | `nix_version` (`>= 2.36`), `use_cgroups` (checks both `use-cgroups = true` and `cgroups` in `experimental-features`), `cgroup_v2_delegation` (passes cleanly even when `nix-daemon` is idle and socket-activated), `psi_pressure` (`/proc/pressure/{memory,io}`), `nix_build_users` (handles `auto-allocate-uids`, single-user stores, and multi-user `nixbld` detection), `remote_builders` *(info)* | Warns by default; causes non-zero exit with `--strict`. |
-| **Tier 3: Optional / Host Capabilities** | `nix_build_slice`, `zfs_arcstats` *(skipped on non-ZFS hosts)*, `swap_topology` (`none`, `disk_only`, `zram_only`, `hybrid`, `+ zswap`), `psi_cpu`, `kernel_oom_journal`, `effective_cpus` (`cpuset` vs. online CPUs), `resolved_budgets` (`green`, `solo`, `yellow`, `max_jobs`, `reserve`, `heavy`) | Informational only; never fails. |
+| **Tier 3: Optional / Host Capabilities** | `nix_build_slice`, `daemon_priority` (checks top-level dedicated slice / `nix-daemon` `CPUWeight` vs. `user.slice`, `Nice`, `CPUSchedulingPolicy`, and `IOWeight`; passes when deprioritized, warns with a copy-pasteable NixOS `systemd.slices.nix` / `nix-build.slice` / `daemonCPUSchedPolicy` hint when not deprioritized, and skips on non-Linux), `zfs_arcstats` *(skipped on non-ZFS hosts)*, `swap_topology` (`none`, `disk_only`, `zram_only`, `hybrid`, `+ zswap`), `psi_cpu`, `kernel_oom_journal`, `effective_cpus` (`cpuset` vs. online CPUs), `resolved_budgets` (e.g. `green=30c solo=32c yellow=16c min_par=7c max_jobs=8` on a 32-thread / 128 GiB workstation) | Informational only; never fails. |
