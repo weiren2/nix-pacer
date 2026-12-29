@@ -8,12 +8,13 @@ Building NixOS configurations locally from source—for example with custom comp
 
 ## Key Capabilities
 
-- **Zero-tuning hardware adaptation**: Discovers effective CPU threads (`cpuset.cpus.effective`), online host CPUs, RAM, swap topology (`disk`, `zram`, `hybrid`, `zswap`, or swapless), Linux PSI, `nix-daemon` CPU/I/O scheduling priority, build-user pools, and optional ZFS ARC at runtime—no per-host concurrency tuning required.
-- **Prerequisite-first batch core allocation & lightweight fast lane**: Classifies derivations statically from `.drv` metadata and dynamically from past builds, ranks ready builds by combined chain depth and total downstream blocked work, picks batch widths and per-build core counts that minimize estimated makespan (including idle-core tail accounting and idle-host solo concentration), protects parallel compiles and cold-start choke points with host-scaled core floors, holds cores briefly on an active host when waiting yields major core concentration (with duration-bounded backfill), runs sub-second scripts/configs/wrappers on a zero-core fast lane alongside fetches, saturates 100% of build threads when a job runs solo, drains siblings and waits for a quiet CPU on PGO builds, and releases both cores and unmaterialized RAM reserves across post-compile tail phases and benign post-fixup hooks.
-- **Cgroup v2 telemetry & ZFS ARC awareness**: Tracks per-derivation `nix-build@*` cgroup v2 memory, CPU, 2-second peak active cores, swap, PID, and OOM counters; isolates build I/O pressure via `nix-build.slice/io.pressure` so unrelated desktop or storage workloads never cause false stalls; records host/slice CPU contention (`user.slice`/`system.slice` CPU PSI and non-build busy cores); and paces warm-ARC launches without static ARC caps.
-- **Smart retries & saved failure logs**: Classifies build failures into five tiers—failing fast on deterministic compile/link/hash errors, halting safely on `ENOSPC`, and retrying OOM kills or flaky test suites solo with reduced cores—while saving failure log tails with structured headers under `~/.local/state/pacer/logs/` and printing a concise end-of-run summary.
-- **Perfetto / Chrome Trace export**: Records 1-second system telemetry and ordered per-build phase timelines so `pacer trace` exports Perfetto-compatible timelines showing worker lanes, nested Nix phases, peak active cores, memory/ARC/swap/PSI/CPU-contention counters, and pressure/OOM/retry markers.
-- **Empirical build timing, scaling & memory profiling**: Learns each package's serial overhead, parallel work, peak active cores, useful core ceiling, and per-core memory curve across routine version bumps; suggests portable declarative NixOS rules (`pacer profile suggest`); and exports/imports scrubbed JSON profile bundles (`pacer profile export` / `import`) to bootstrap new machines from an established build host.
+- **Zero-tuning hardware adaptation**: Discovers effective CPU threads, RAM, swap topology (`disk`, `zram`, `hybrid`, `zswap`, or swapless), Linux PSI, daemon scheduling priority, build-user pools, and optional ZFS ARC at runtime—no per-host concurrency tuning required.
+- **Prerequisite-first batch core allocation**: Ranks ready builds by critical-path depth and downstream blocked work, then chooses batch widths and per-build core counts to minimize total build time while protecting heavy compiles and cold-start choke points with host-scaled core floors.
+- **Fast lane, solo saturation & tail-phase release**: Runs downloads and sub-second wrapper or config derivations on a zero-core fast lane so tiny steps never fragment compile waves, saturates 100% of threads on solo or drained PGO builds, and releases cores and unmaterialized RAM once builds enter post-compile packaging phases.
+- **Cgroup v2 telemetry & ZFS ARC awareness**: Tracks per-derivation memory, CPU, peak active cores, swap, PIDs, and OOMs; isolates build I/O pressure from unrelated desktop storage activity; records host/slice CPU contention; and paces warm-ARC launches without static ARC caps.
+- **Smart retries & saved failure logs**: Classifies failures across five tiers—failing fast on deterministic compile/link/hash errors, halting safely on `ENOSPC`, and retrying OOM kills or flaky tests solo with reduced cores—while saving failure log tails under `~/.local/state/pacer/logs/` with a concise run summary.
+- **Perfetto / Chrome Trace export**: Records 1-second host telemetry and ordered Nix phase timelines so `pacer trace` exports Perfetto-compatible timelines with worker lanes, nested phases, peak active cores, memory/ARC/swap/PSI/CPU-contention counters, and failure/OOM markers.
+- **Empirical timing, scaling & memory profiling**: Learns each package's serial overhead, parallel scaling ceiling, and per-core memory curve across routine version bumps; suggests portable NixOS rules (`pacer profile suggest`); and exports/imports scrubbed fleet profile bundles (`pacer profile export` / `import`).
 
 ## Installation
 
@@ -103,10 +104,11 @@ pacer profile report --sort mem --top 25
 
 **Hardware auto-discovery** → **`programs.pacer.*` (`/etc/pacer/policy.json`)** → **CLI flags** (`--cores`, `--solo-cores`, `-j`).
 
-- **Fast lane for `fetch` and `lightweight` derivations**: Fixed-output downloads (`fetch`) and sub-second scripts, configs, and wrappers (`[lightweight]`) run on a zero-core fast lane up to their concurrency caps, keeping tiny packaging steps moving immediately without fragmenting core budgets for concurrent C++/Rust compiles.
-- **Prerequisite-first, makespan-aware batch core allocation**: For compute builds, `pacer` ranks ready derivations by combining critical-path chain depth with total transitive downstream compute work blocked behind each node, and models each derivation's wall time from its serial overhead, parallel work, and measured useful core ceiling (`T(c) = serial + parallel_work / min(c, max_useful_cores)`). It picks the batch width and per-build core counts that minimize estimated remaining makespan (accounting for idle-core tails after short siblings finish), protects parallel compiles and cold-start choke points with host-scaled minimum core floors, waits briefly for active builds to finish when concentrating cores wins decisively (backfilling only short jobs that fit the wait), and keeps cores and unmaterialized RAM released across safe tail phases (`fixupPhase`, `distPhase`, `stripPhase`, `pythonOutputDistPhase`) and benign post-fixup hooks.
-- **Solo saturation & concentration**: When only a single compute derivation is ready, when an `exclusive` build drains its siblings, or when running the leading build solo on an idle host finishes meaningfully faster than splitting cores with minor siblings, `pacer` expands up to the full `solo` core budget (bounded by the package's useful core ceiling and live RAM).
-- **Continuous learning**: With `use-cgroups = true`, `pacer` learns per-package serial/parallel timing, 2-second peak active cores, measured useful core ceilings, and calibrated memory-per-core slopes from every build (applying newly learned profiles immediately to subsequent derivations in the same run); hosts without cgroups (`log_only`) still get full static `.drv` classification, fast-lane dispatch, batch core sizing, and core-normalized wall-time learning.
+- **Fast lane for downloads and lightweight derivations**: Fixed-output downloads (`fetch`) and sub-second scripts, configs, and wrappers (`[lightweight]`) run on a zero-core fast lane up to their concurrency caps, keeping tiny packaging steps moving immediately without fragmenting core budgets for concurrent compiles.
+- **Prerequisite-first batch core sizing**: Ranks ready compute derivations by critical-path chain depth and total downstream blocked work, models each package's serial vs. parallel scaling and useful core ceiling, and chooses batch widths and per-build core counts that minimize estimated remaining build time while protecting parallel compiles and cold-start choke points with host-scaled core floors.
+- **Smart core waiting & tail-phase release**: Holds cores briefly on an active host when concentrating cores saves substantial wall time (backfilling short jobs that fit the wait), and releases cores and unmaterialized RAM reserves once a build finishes compiling and enters post-compile packaging or stripping phases.
+- **Solo saturation & concentration**: Expands up to the full `solo` thread budget (bounded by the package's useful core ceiling and live RAM) when only one compute derivation is ready, when an `exclusive` build drains siblings, or when running the leading build solo on an idle host finishes meaningfully faster than splitting cores with minor siblings.
+- **Continuous learning**: With `use-cgroups = true`, learns per-package serial/parallel timing, peak active cores, useful core ceilings, and calibrated memory-per-core curves from every build (applying newly learned profiles immediately to later derivations in the same run); hosts without cgroups still get full static `.drv` classification, fast-lane dispatch, batch core sizing, and wall-time learning.
 
 ### Pressure States (`solo`, `green`, `yellow`, `red`, `critical`)
 
@@ -133,7 +135,7 @@ Memory heaviness and solo scheduling are evaluated independently:
 
 All local state lives in **`$XDG_STATE_HOME/pacer/`** (default `~/.local/state/pacer/`):
 
-- **`state.db`** (SQLite WAL, Schema v4): stores run history, fast-fail permanent failure markers, per-build cgroup/phase/peak-core samples, 1-second run telemetry (including host/slice CPU PSI and non-build busy cores), and aggregated `pkg_profiles` keyed by version-independent `pkg_key` (for example `firefox-unwrapped`, `python3-torch+cuda`, `linux-cachyos-lto`). Older local databases upgrade atomically in place with zero sample loss.
+- **`state.db`** (SQLite WAL, Schema v1 from embedded `src/store/schema.sql`): stores run history, fast-fail permanent failure markers, per-build cgroup/phase/peak-core samples, 1-second run telemetry (including host/slice CPU PSI and non-build busy cores), and aggregated `pkg_profiles` keyed by version-independent `pkg_key` (for example `firefox-unwrapped`, `python3-torch+cuda`, `linux-cachyos-lto`). Fresh databases initialize automatically; incompatible older early-dev database schemas fail cleanly with an actionable hint to back up or remove `state.db` (`mv state.db state.db.bak`). To carry learned profiles across a schema reset, run `pacer profile export -o backup.json` with your previous binary before upgrading and `pacer profile import backup.json` afterward.
 - **`logs/`**: stores failure log tails (`run-<id>-<pkg>-<hash8>-a<attempt>.log`) with diagnostic headers; old failure logs (`> 30d` or beyond newest `100` files) and old telemetry (`> 30d` or beyond newest `20` runs) are pruned automatically on startup.
 - **Fleet bootstrap**: export scrubbed profiles from an established host with `pacer profile export -o fleet.json` (`nixos-system-*` entries are excluded by default so local hostnames are never leaked) and seed a new host with `pacer profile import fleet.json` so your first build starts warm.
 
@@ -156,8 +158,8 @@ All local state lives in **`$XDG_STATE_HOME/pacer/`** (default `~/.local/state/p
 
 ## Documentation
 
-- [**Usage & Configuration Guide**](docs/usage.md) — NixOS module and policy reference, full CLI flag guide, failure logs, Perfetto `pacer trace` workflow, profile reporting, fleet profile sharing, and `pacer doctor` tiers.
-- [**Architecture & Design**](docs/architecture.md) — System pipeline, single-writer `SchedulerEngine` / `RunState`, `AdmissionController` vs. `sizer` separation, cgroup v2 attribution, build-scoped I/O PSI, CPU contention telemetry, multi-user `nixbld` detection, SQLite Schema v4, and repository layout.
+- [**Usage & Configuration Guide**](docs/usage.md) — NixOS module and policy reference, full CLI flag guide, failure logs, Perfetto `pacer trace` workflow and counter tracks, profile reporting, fleet profile import/export options, and `pacer doctor` tiers.
+- [**Architecture & Design**](docs/architecture.md) — System pipeline, single-writer `SchedulerEngine` / `RunState`, `AdmissionController` vs. `sizer` separation, cgroup v2 attribution, build-scoped I/O PSI, CPU contention telemetry, multi-user `nixbld` detection, SQLite Schema v1 (`src/store/schema.sql`), and repository layout.
 - [**Design Decisions & Algorithms**](docs/algorithms.md) — Mathematical specification of auto-budgets, two-parameter build timing, DAG downstream work bounds, static `BuildKind` classification, stateless batch core allocation, solo concentration, active-host wait-for-cores, lightweight fast lane, ZFS ARC effective RAM, sticky safe tail-phase release, pressure hysteresis, quiet-host gating, and Theil-Sen memory envelopes.
 
 ## Development
@@ -165,10 +167,19 @@ All local state lives in **`$XDG_STATE_HOME/pacer/`** (default `~/.local/state/p
 ```sh
 nix develop
 cargo fmt -- --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 nix flake check -L
 ```
+
+## Roadmap (v0.4.0)
+
+1. **Closed-loop CPU contention pacing**: Use the `non_build_busy_cores` and `user.slice` CPU PSI signals already captured in telemetry to gently trim concurrent compute core budgets during interactive desktop or service load spikes, restoring smoothly when the host returns to idle.
+2. **Pre-admission disk & tmpfs space guard**: Check live free space (`statvfs`) on `/nix/store` and the build temporary directory against learned per-package `io_write_bytes` before admitting heavy builds to prevent late `ENOSPC` failures mid-link.
+3. **Slack-aware preemption, unified live priority & phase-aware models**: Factor critical-path slack into critical-pressure preemption, compute live priority dynamically against the active core pool and remaining build times, and model per-phase memory peaks and phase-progress ETAs for tighter headroom conservation and sharper backfill decisions.
+4. **Offline trace replay, run diffing & live inspection**: Add `pacer replay` for offline scheduling simulation against recorded runs, `pacer run diff` to compare makespan, core utilization, peak RAM, and per-package regressions across runs, `pacer logs` for direct failure-log lookup, and `pacer watch` alongside live defer-reason and contention indicators in the terminal footer.
+5. **Closure ETA, cache-miss summary & profile management**: Estimate whole-closure build time and highlight why top heavy derivations missed binary caches in `pacer plan`, plus add `pacer profile rebuild` and remote/flake seed profile sync for multi-host fleets.
+6. **Packaging polish & opt-in NixOS isolation**: Generate build-time `bash`/`zsh`/`fish` shell completions and man pages in `nix/package.nix`, and add an opt-in NixOS daemon isolation preset (`programs.pacer.isolation.enable`) for one-line interactive workstation tuning.
 
 ## License
 

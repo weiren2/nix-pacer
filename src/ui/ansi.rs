@@ -356,7 +356,9 @@ fn format_event_line(event: &UiEvent) -> Option<String> {
 fn detect_terminal_width() -> usize {
     #[cfg(unix)]
     {
+        // SAFETY: `libc::winsize` is a plain C integer struct for which all-zeroes is valid.
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        // SAFETY: `TIOCGWINSZ` writes a `libc::winsize` into `&mut ws`, which is valid and aligned.
         let rc = unsafe { libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut ws) };
         if rc == 0 && ws.ws_col >= 40 {
             return usize::from(ws.ws_col);

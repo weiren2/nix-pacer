@@ -68,7 +68,8 @@ pub struct BudgetsConfig {
 }
 
 impl BudgetsConfig {
-    /// Concurrent green core budget: `T` when `T <= 4`, else `max(1, T - clamp(T / 16, 1, 4))`.
+    /// Concurrent green core budget, reserving a small desktop/OS slice on larger hosts unless
+    /// `cores` is explicitly configured.
     pub fn resolved_green_cores(&self, host_threads: u16) -> u16 {
         let threads = host_threads.max(1);
         if let Some(cores) = self.cores {
@@ -96,8 +97,8 @@ impl BudgetsConfig {
         }
     }
 
-    /// Yellow pressure core budget: decoupled from the green reserve (`min(B_green, max(1, T / 2))`)
-    /// unless overridden by `yellow_core_budget`.
+    /// Yellow pressure core budget, capped at `resolved_green_cores` and decoupled from the green
+    /// reserve unless overridden by `yellow_core_budget`.
     pub fn resolved_yellow_cores(&self, host_threads: u16) -> u16 {
         let threads = host_threads.max(1);
         let green = self.resolved_green_cores(threads);
@@ -304,6 +305,15 @@ impl PolicyConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_budgets()?;
+        self.validate_quiet_gate()?;
+        for (index, rule) in self.rules.iter().enumerate() {
+            validate_rule(index, rule)?;
+        }
+        Ok(())
+    }
+
+    fn validate_budgets(&self) -> Result<(), ConfigError> {
         if self.budgets.max_concurrent_jobs == Some(0) {
             return Err(ConfigError::Validation(
                 "budgets.maxConcurrentJobs must be >= 1".into(),
@@ -329,7 +339,10 @@ impl PolicyConfig {
                 "budgets.yellowCoreBudget ({yellow}) exceeds budgets.cores ({cores})"
             )));
         }
+        Ok(())
+    }
 
+    fn validate_quiet_gate(&self) -> Result<(), ConfigError> {
         if self.quiet_gate.max_cpu_busy_ratio.is_some() && self.quiet_gate.max_load_avg_1m.is_some()
         {
             return Err(ConfigError::Validation(
@@ -358,75 +371,6 @@ impl PolicyConfig {
                 "quietGate.maxLoadAvg1m must be a finite positive number".into(),
             ));
         }
-
-        for (index, rule) in self.rules.iter().enumerate() {
-            let selector_count = usize::from(rule.match_spec.pname.is_some())
-                + usize::from(rule.match_spec.regex.is_some())
-                + usize::from(rule.match_spec.pkg_key.is_some());
-            if selector_count != 1 {
-                return Err(ConfigError::Validation(format!(
-                    "rule #{index} must specify exactly one of match.pname, match.regex, or match.pkgKey"
-                )));
-            }
-            if let Some(pname) = &rule.match_spec.pname
-                && pname.trim().is_empty()
-            {
-                return Err(ConfigError::Validation(format!(
-                    "rule #{index} match.pname must not be empty"
-                )));
-            }
-            if let Some(pkg_key) = &rule.match_spec.pkg_key
-                && pkg_key.trim().is_empty()
-            {
-                return Err(ConfigError::Validation(format!(
-                    "rule #{index} match.pkgKey must not be empty"
-                )));
-            }
-            if let Some(pattern) = &rule.match_spec.regex {
-                if pattern.trim().is_empty() {
-                    return Err(ConfigError::Validation(format!(
-                        "rule #{index} match.regex must not be empty"
-                    )));
-                }
-                Regex::new(pattern).map_err(|source| ConfigError::InvalidRegex {
-                    index,
-                    pattern: pattern.clone(),
-                    source,
-                })?;
-            }
-            if !rule.has_effect() {
-                return Err(ConfigError::Validation(format!(
-                    "rule #{index} must specify at least one of mode, quietHost, minCores, maxCores, or maxRetries"
-                )));
-            }
-            if rule.quiet_host == Some(true) && rule.mode != Some(ScheduleMode::Exclusive) {
-                return Err(ConfigError::Validation(format!(
-                    "rule #{index} sets quietHost = true without mode = \"exclusive\""
-                )));
-            }
-            if let Some(min_c) = rule.min_cores
-                && !min_c.is_valid()
-            {
-                return Err(ConfigError::Validation(format!(
-                    "rule #{index} has invalid minCores: {min_c}"
-                )));
-            }
-            if let Some(max_c) = rule.max_cores
-                && !max_c.is_valid()
-            {
-                return Err(ConfigError::Validation(format!(
-                    "rule #{index} has invalid maxCores: {max_c}"
-                )));
-            }
-            if let (Some(min_c), Some(max_c)) = (rule.min_cores, rule.max_cores)
-                && min_c.same_unit_gt(max_c) == Some(true)
-            {
-                return Err(ConfigError::Validation(format!(
-                    "rule #{index} minCores ({min_c}) > maxCores ({max_c})"
-                )));
-            }
-        }
-
         Ok(())
     }
 
@@ -457,6 +401,75 @@ impl PolicyConfig {
         }
         Ok(())
     }
+}
+
+fn validate_rule(index: usize, rule: &PolicyRule) -> Result<(), ConfigError> {
+    let selector_count = usize::from(rule.match_spec.pname.is_some())
+        + usize::from(rule.match_spec.regex.is_some())
+        + usize::from(rule.match_spec.pkg_key.is_some());
+    if selector_count != 1 {
+        return Err(ConfigError::Validation(format!(
+            "rule #{index} must specify exactly one of match.pname, match.regex, or match.pkgKey"
+        )));
+    }
+    if let Some(pname) = &rule.match_spec.pname
+        && pname.trim().is_empty()
+    {
+        return Err(ConfigError::Validation(format!(
+            "rule #{index} match.pname must not be empty"
+        )));
+    }
+    if let Some(pkg_key) = &rule.match_spec.pkg_key
+        && pkg_key.trim().is_empty()
+    {
+        return Err(ConfigError::Validation(format!(
+            "rule #{index} match.pkgKey must not be empty"
+        )));
+    }
+    if let Some(pattern) = &rule.match_spec.regex {
+        if pattern.trim().is_empty() {
+            return Err(ConfigError::Validation(format!(
+                "rule #{index} match.regex must not be empty"
+            )));
+        }
+        Regex::new(pattern).map_err(|source| ConfigError::InvalidRegex {
+            index,
+            pattern: pattern.clone(),
+            source,
+        })?;
+    }
+    if !rule.has_effect() {
+        return Err(ConfigError::Validation(format!(
+            "rule #{index} must specify at least one of mode, quietHost, minCores, maxCores, or maxRetries"
+        )));
+    }
+    if rule.quiet_host == Some(true) && rule.mode != Some(ScheduleMode::Exclusive) {
+        return Err(ConfigError::Validation(format!(
+            "rule #{index} sets quietHost = true without mode = \"exclusive\""
+        )));
+    }
+    if let Some(min_c) = rule.min_cores
+        && !min_c.is_valid()
+    {
+        return Err(ConfigError::Validation(format!(
+            "rule #{index} has invalid minCores: {min_c}"
+        )));
+    }
+    if let Some(max_c) = rule.max_cores
+        && !max_c.is_valid()
+    {
+        return Err(ConfigError::Validation(format!(
+            "rule #{index} has invalid maxCores: {max_c}"
+        )));
+    }
+    if let (Some(min_c), Some(max_c)) = (rule.min_cores, rule.max_cores)
+        && min_c.same_unit_gt(max_c) == Some(true)
+    {
+        return Err(ConfigError::Validation(format!(
+            "rule #{index} minCores ({min_c}) > maxCores ({max_c})"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

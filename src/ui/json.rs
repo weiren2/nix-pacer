@@ -11,7 +11,7 @@ enum JsonRecord<'a> {
     Snapshot { snapshot: &'a UiSnapshot },
 }
 
-/// Newline-delimited JSON (NDJSON) machine event stream for `pacer --json`.
+/// Newline-delimited JSON (NDJSON) machine event stream for `pacer --ui json`.
 pub struct JsonUi<W: Write + Send = io::Stdout> {
     writer: W,
 }

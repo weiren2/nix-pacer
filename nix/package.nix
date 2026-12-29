@@ -19,7 +19,6 @@ rustPlatform.buildRustPackage {
       ../Cargo.lock
       ../LICENSE
       ../build.rs
-      ../migrations
       ../src
       (lib.fileset.maybeMissing ../tests)
     ];

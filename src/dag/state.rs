@@ -89,23 +89,36 @@ pub fn transition_start(
     }
 }
 
-pub fn transition_realize(
+fn replace_running(
     drv_path: &DrvPath,
     state: &mut NodeState,
-    metrics: BuildMetrics,
+    next: NodeState,
+    action: &'static str,
 ) -> Result<ActiveBuild, TransitionError> {
     if !matches!(state, NodeState::Running(_)) {
         return Err(TransitionError::InvalidTransition {
             drv_path: drv_path.clone(),
             from_state: state_name(state),
-            action: "realize build",
+            action,
         });
     }
-    let prev = std::mem::replace(state, NodeState::Realized(metrics));
-    match prev {
+    match std::mem::replace(state, next) {
         NodeState::Running(active) => Ok(active),
         _ => unreachable!(),
     }
+}
+
+pub fn transition_realize(
+    drv_path: &DrvPath,
+    state: &mut NodeState,
+    metrics: BuildMetrics,
+) -> Result<ActiveBuild, TransitionError> {
+    replace_running(
+        drv_path,
+        state,
+        NodeState::Realized(metrics),
+        "realize build",
+    )
 }
 
 /// Preemption returns a running build to `Ready` without consuming a retry attempt.
@@ -113,18 +126,7 @@ pub fn transition_preempt(
     drv_path: &DrvPath,
     state: &mut NodeState,
 ) -> Result<ActiveBuild, TransitionError> {
-    if !matches!(state, NodeState::Running(_)) {
-        return Err(TransitionError::InvalidTransition {
-            drv_path: drv_path.clone(),
-            from_state: state_name(state),
-            action: "preempt build",
-        });
-    }
-    let prev = std::mem::replace(state, NodeState::Ready);
-    match prev {
-        NodeState::Running(active) => Ok(active),
-        _ => unreachable!(),
-    }
+    replace_running(drv_path, state, NodeState::Ready, "preempt build")
 }
 
 pub fn transition_retry_wait(
@@ -132,13 +134,6 @@ pub fn transition_retry_wait(
     state: &mut NodeState,
     params: RetryWaitParams,
 ) -> Result<ActiveBuild, TransitionError> {
-    if !matches!(state, NodeState::Running(_)) {
-        return Err(TransitionError::InvalidTransition {
-            drv_path: drv_path.clone(),
-            from_state: state_name(state),
-            action: "schedule retry",
-        });
-    }
     let next = NodeState::RetryWait {
         attempt: params.attempt,
         next_cores: params.next_cores,
@@ -146,11 +141,7 @@ pub fn transition_retry_wait(
         prev_failure_class: params.prev_failure_class,
         prev_tail_hash: params.prev_tail_hash,
     };
-    let prev = std::mem::replace(state, next);
-    match prev {
-        NodeState::Running(active) => Ok(active),
-        _ => unreachable!(),
-    }
+    replace_running(drv_path, state, next, "schedule retry")
 }
 
 pub fn transition_retry_to_ready(
@@ -188,18 +179,12 @@ pub fn transition_fail_permanent(
     state: &mut NodeState,
     report: FailureReport,
 ) -> Result<ActiveBuild, TransitionError> {
-    if !matches!(state, NodeState::Running(_)) {
-        return Err(TransitionError::InvalidTransition {
-            drv_path: drv_path.clone(),
-            from_state: state_name(state),
-            action: "mark failed permanent",
-        });
-    }
-    let prev = std::mem::replace(state, NodeState::FailedPermanent(report));
-    match prev {
-        NodeState::Running(active) => Ok(active),
-        _ => unreachable!(),
-    }
+    replace_running(
+        drv_path,
+        state,
+        NodeState::FailedPermanent(report),
+        "mark failed permanent",
+    )
 }
 
 /// Legal initialization transition when seeding a known `FAILED_PERMANENT` derivation from SQLite.

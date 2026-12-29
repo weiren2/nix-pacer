@@ -53,6 +53,8 @@ pub fn kill_process_group(pgid: u32, signal: libc::c_int) -> std::io::Result<boo
         ));
     }
 
+    // SAFETY: `pgrp` was verified `> 0` above, targeting only that process group without
+    // touching Rust memory.
     let rc = unsafe { libc::killpg(pgrp, signal) };
     if rc == 0 {
         Ok(true)
@@ -573,8 +575,11 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
+        assert!(gc_pid > 0);
         let mut alive = true;
         for _ in 0..20 {
+            // SAFETY: `gc_pid` was verified `> 0` above; signal `0` only probes process existence
+            // without delivering a signal or touching Rust memory.
             let rc = unsafe { libc::kill(gc_pid, 0) };
             if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
                 alive = false;

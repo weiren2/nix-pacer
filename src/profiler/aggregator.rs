@@ -224,7 +224,7 @@ pub fn estimate_sample_timing(sample: &BuildSample, fallback_parallel_fraction: 
 
 /// Returns the observed peak active core usage for a full-telemetry sample: prefers the measured
 /// 2-second peak (`peak_active_cores`) and falls back to `max(build_phase_par, total_cpu / wall)`
-/// for migrated v1/v2 samples where `peak_active_cores` is `None`.
+/// when `peak_active_cores` is absent (`None`).
 pub fn sample_effective_peak_cores(sample: &BuildSample) -> Option<f64> {
     if sample.telemetry_completeness != TelemetryCompleteness::Full {
         return None;
@@ -631,9 +631,10 @@ fn aggregate_parallelism(window: &[&BuildSample], host_threads: u16) -> Parallel
                             .map_or(sample.assigned_cores, |cur| cur.max(sample.assigned_cores)),
                     );
                 } else if let Some(measured) = measured_peak {
-                    // Only infer `max_useful_cores` from a measured 2-second peak; whole-build
-                    // average parallelism on migrated v2 samples is a lower bound, never an
-                    // upper bound on bimodal builds (e.g. parallel compile + serial LTO/link).
+                    // Only infer `max_useful_cores` from a measured 2-second peak; when
+                    // `peak_active_cores` is `None`, fallback average parallelism is only a lower
+                    // bound and cannot bound bimodal builds (e.g. parallel compile + serial
+                    // LTO/link).
                     non_saturated_peaks.push(measured);
                     highest_non_saturated_c = Some(
                         highest_non_saturated_c
@@ -1009,7 +1010,7 @@ fn sample_cpu_total_sec(sample: &BuildSample) -> Option<f64> {
 }
 
 /// Computes fallback build parallelism as `max(build_phase_parallelism, total_cpu / wall_sec)`
-/// across all recognized build/compile phases so migrated v1/v2 samples without `peak_active_cores`
+/// across all recognized build/compile phases so samples without a measured `peak_active_cores`
 /// still reflect parallel work in `installPhase` or `*CheckPhase`.
 fn sample_build_parallelism(sample: &BuildSample) -> Option<f64> {
     if !sample.wall_sec.is_finite() || sample.wall_sec <= 0.0 {
@@ -1387,7 +1388,7 @@ mod tests {
             aggregate_profile(&PkgKey::from("cont"), &[contended], None, 32, 1_700_000_800);
         assert_eq!(prof_contended.max_useful_cores, None);
 
-        // Fallback saturation check when peak_active_cores is None (migrated v1/v2 sample).
+        // Fallback saturation check when peak_active_cores is None.
         let mut migrated_sat = make_sample(1, 16, 100.0, 4);
         migrated_sat.peak_active_cores = None;
         migrated_sat.build_phase_cpu_sec = Some(1200.0); // 12.0 >= 0.70 * 16 (11.2)
@@ -1397,7 +1398,7 @@ mod tests {
         migrated_sat.cpu_sys_sec = Some(50.0); // 6.0 < 11.2
         assert!(!sample_is_saturated(&migrated_sat));
 
-        // Migrated v2 bimodal sample (peak_active_cores = None, c=32, avg_par=11.24) must NOT
+        // Unmeasured bimodal sample (peak_active_cores = None, c=32, avg_par=11.24) must NOT
         // infer `max_useful_cores`, while preserving summary `peak_active_cores` as a lower bound.
         let mut legacy_bimodal = make_sample(10, 32, 1000.0, 12);
         legacy_bimodal.peak_active_cores = None;
@@ -1414,7 +1415,7 @@ mod tests {
         assert_eq!(prof_legacy.max_useful_cores, None);
         assert!((prof_legacy.peak_active_cores.unwrap() - 11.24).abs() < 1e-6);
 
-        // Measured v3 sample (peak_active_cores = Some(4.2) at 16c) still infers `ceil(1.25 * 4.2) = 6`.
+        // Sample with measured peak_active_cores = Some(4.2) at 16c infers `ceil(1.25 * 4.2) = 6`.
         let mut measured_v3 = make_sample(11, 16, 120.0, 4);
         measured_v3.peak_active_cores = Some(4.2);
         let prof_measured = aggregate_profile(

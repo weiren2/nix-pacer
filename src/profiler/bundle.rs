@@ -298,6 +298,104 @@ fn group_bundle_by_pkg(bundle: &ProfileBundle) -> BTreeMap<PkgKey, GroupedBundle
     grouped
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackageImportOutcome {
+    Imported,
+    Merged,
+    Replaced,
+    Skipped,
+}
+
+struct PackageImportPlan {
+    outcome: PackageImportOutcome,
+    delete_existing: bool,
+    samples_to_insert: Vec<BuildSample>,
+    deduped_samples: usize,
+    recompute_profile: bool,
+    preserve_existing_profile: bool,
+}
+
+impl PackageImportPlan {
+    fn record_in(&self, summary: &mut ImportSummary) {
+        summary.inserted_samples += self.samples_to_insert.len();
+        summary.deduped_samples += self.deduped_samples;
+        match self.outcome {
+            PackageImportOutcome::Imported => summary.imported_packages += 1,
+            PackageImportOutcome::Merged => summary.merged_packages += 1,
+            PackageImportOutcome::Replaced => summary.replaced_packages += 1,
+            PackageImportOutcome::Skipped => summary.skipped_packages += 1,
+        }
+    }
+}
+
+fn plan_package_import(
+    strategy: ImportStrategy,
+    incoming_samples: &[BuildSample],
+    existing_profile: Option<&PkgProfile>,
+    existing_samples: &[BuildSample],
+) -> PackageImportPlan {
+    let has_local = existing_profile.is_some() || !existing_samples.is_empty();
+
+    match strategy {
+        ImportStrategy::PreferLocal => {
+            if has_local {
+                return PackageImportPlan {
+                    outcome: PackageImportOutcome::Skipped,
+                    delete_existing: false,
+                    samples_to_insert: Vec::new(),
+                    deduped_samples: 0,
+                    recompute_profile: false,
+                    preserve_existing_profile: false,
+                };
+            }
+            let (unique, dupes) = dedup_samples(incoming_samples, &[]);
+            PackageImportPlan {
+                outcome: PackageImportOutcome::Imported,
+                delete_existing: false,
+                samples_to_insert: unique,
+                deduped_samples: dupes,
+                recompute_profile: true,
+                preserve_existing_profile: false,
+            }
+        }
+        ImportStrategy::Merge => {
+            let (unique, dupes) = dedup_samples(incoming_samples, existing_samples);
+            let changed = !unique.is_empty() || existing_profile.is_none();
+            let outcome = if !has_local {
+                PackageImportOutcome::Imported
+            } else if changed {
+                PackageImportOutcome::Merged
+            } else {
+                PackageImportOutcome::Skipped
+            };
+            PackageImportPlan {
+                outcome,
+                delete_existing: false,
+                samples_to_insert: unique,
+                deduped_samples: dupes,
+                recompute_profile: changed,
+                preserve_existing_profile: true,
+            }
+        }
+        ImportStrategy::Replace => {
+            let (unique, dupes) = dedup_samples(incoming_samples, &[]);
+            let outcome = if has_local {
+                PackageImportOutcome::Replaced
+            } else {
+                PackageImportOutcome::Imported
+            };
+            PackageImportPlan {
+                outcome,
+                delete_existing: true,
+                samples_to_insert: unique,
+                deduped_samples: dupes,
+                recompute_profile: true,
+                preserve_existing_profile: false,
+            }
+        }
+    }
+}
+
 /// Computes the exact import outcome without mutating SQLite (used for `--dry-run`).
 pub fn preview_profile_import(
     store: Option<&Store>,
@@ -320,42 +418,13 @@ pub fn preview_profile_import(
             Some(s) => s.list_all_samples_for_pkg(&pkg_key)?,
             None => Vec::new(),
         };
-        let has_local = existing_profile.is_some() || !existing_samples.is_empty();
-
-        match options.strategy {
-            ImportStrategy::PreferLocal => {
-                if has_local {
-                    summary.skipped_packages += 1;
-                    continue;
-                }
-                let (unique, dupes) = dedup_samples(&incoming.samples, &[]);
-                summary.inserted_samples += unique.len();
-                summary.deduped_samples += dupes;
-                summary.imported_packages += 1;
-            }
-            ImportStrategy::Merge => {
-                let (unique, dupes) = dedup_samples(&incoming.samples, &existing_samples);
-                summary.inserted_samples += unique.len();
-                summary.deduped_samples += dupes;
-                if !has_local {
-                    summary.imported_packages += 1;
-                } else if !unique.is_empty() || existing_profile.is_none() {
-                    summary.merged_packages += 1;
-                } else {
-                    summary.skipped_packages += 1;
-                }
-            }
-            ImportStrategy::Replace => {
-                let (unique, dupes) = dedup_samples(&incoming.samples, &[]);
-                summary.inserted_samples += unique.len();
-                summary.deduped_samples += dupes;
-                if has_local {
-                    summary.replaced_packages += 1;
-                } else {
-                    summary.imported_packages += 1;
-                }
-            }
-        }
+        let plan = plan_package_import(
+            options.strategy,
+            &incoming.samples,
+            existing_profile.as_ref(),
+            &existing_samples,
+        );
+        plan.record_in(&mut summary);
     }
 
     Ok(summary)
@@ -381,80 +450,35 @@ pub fn import_profile_bundle(
     for (pkg_key, incoming) in grouped {
         let existing_profile = tx.get_pkg_profile(&pkg_key)?;
         let existing_samples = tx.list_all_samples_for_pkg(&pkg_key)?;
-        let has_local = existing_profile.is_some() || !existing_samples.is_empty();
+        let plan = plan_package_import(
+            options.strategy,
+            &incoming.samples,
+            existing_profile.as_ref(),
+            &existing_samples,
+        );
 
-        match options.strategy {
-            ImportStrategy::PreferLocal => {
-                if has_local {
-                    summary.skipped_packages += 1;
-                    continue;
-                }
-                let (unique, dupes) = dedup_samples(&incoming.samples, &[]);
-                for sample in &unique {
-                    tx.insert_build_sample(sample)?;
-                }
-                recompute_or_seed_profile(
-                    &tx,
-                    &pkg_key,
-                    incoming.profile,
-                    None,
-                    options.host_threads,
-                    options.now_unix,
-                )?;
-                summary.inserted_samples += unique.len();
-                summary.deduped_samples += dupes;
-                summary.imported_packages += 1;
-            }
-            ImportStrategy::Merge => {
-                let (unique, dupes) = dedup_samples(&incoming.samples, &existing_samples);
-                for sample in &unique {
-                    tx.insert_build_sample(sample)?;
-                }
-                let changed = !unique.is_empty() || existing_profile.is_none();
-                if changed {
-                    recompute_or_seed_profile(
-                        &tx,
-                        &pkg_key,
-                        incoming.profile,
-                        existing_profile.as_ref(),
-                        options.host_threads,
-                        options.now_unix,
-                    )?;
-                }
-                summary.inserted_samples += unique.len();
-                summary.deduped_samples += dupes;
-                if !has_local {
-                    summary.imported_packages += 1;
-                } else if changed {
-                    summary.merged_packages += 1;
-                } else {
-                    summary.skipped_packages += 1;
-                }
-            }
-            ImportStrategy::Replace => {
-                tx.delete_samples_for_pkg(&pkg_key)?;
-                tx.delete_pkg_profile(&pkg_key)?;
-                let (unique, dupes) = dedup_samples(&incoming.samples, &[]);
-                for sample in &unique {
-                    tx.insert_build_sample(sample)?;
-                }
-                recompute_or_seed_profile(
-                    &tx,
-                    &pkg_key,
-                    incoming.profile,
-                    None,
-                    options.host_threads,
-                    options.now_unix,
-                )?;
-                summary.inserted_samples += unique.len();
-                summary.deduped_samples += dupes;
-                if has_local {
-                    summary.replaced_packages += 1;
-                } else {
-                    summary.imported_packages += 1;
-                }
-            }
+        if plan.delete_existing {
+            tx.delete_samples_for_pkg(&pkg_key)?;
+            tx.delete_pkg_profile(&pkg_key)?;
         }
+        for sample in &plan.samples_to_insert {
+            tx.insert_build_sample(sample)?;
+        }
+        if plan.recompute_profile {
+            let prev_profile = plan
+                .preserve_existing_profile
+                .then_some(existing_profile.as_ref())
+                .flatten();
+            recompute_or_seed_profile(
+                &tx,
+                &pkg_key,
+                incoming.profile,
+                prev_profile,
+                options.host_threads,
+                options.now_unix,
+            )?;
+        }
+        plan.record_in(&mut summary);
     }
 
     tx.commit()
@@ -713,8 +737,8 @@ mod tests {
         assert_eq!(repeat.deduped_samples, 3);
         assert_eq!(repeat.skipped_packages, 2);
 
-        // Verify imported v3 profile fields (`serial_sec`, `parallel_work_sec`, `peak_active_cores`,
-        // `max_useful_cores`) were recomputed cleanly on import.
+        // Verify imported timing and parallelism fields (`serial_sec`, `parallel_work_sec`,
+        // `peak_active_cores`, `max_useful_cores`) were recomputed cleanly on import.
         let imported_new = dst
             .get_pkg_profile(&PkgKey::from("pkg-new"))
             .unwrap()
@@ -809,5 +833,62 @@ mod tests {
             "nixos-system-private-box"
         );
         assert_eq!(opt_in_bundle.samples.len(), 1);
+    }
+
+    #[test]
+    fn dry_run_preview_matches_live_import_across_all_strategies() {
+        let src = Store::open_in_memory().unwrap();
+        let shared_4c = sample_for("pkg-shared", 4, 8, 1000, "s1");
+        let shared_16c = sample_for("pkg-shared", 16, 20, 1100, "s2");
+        seed_pkg(&src, "pkg-shared", &[shared_4c.clone(), shared_16c], 1200);
+        let new_8c = sample_for("pkg-new", 8, 6, 1300, "n1");
+        seed_pkg(&src, "pkg-new", std::slice::from_ref(&new_8c), 1400);
+        let same_4c = sample_for("pkg-same", 4, 4, 1450, "same");
+        seed_pkg(&src, "pkg-same", std::slice::from_ref(&same_4c), 1460);
+
+        let mut bundle =
+            export_profile_bundle_for_target(&src, &[], "0.3.0-dev", "x86_64", "linux", 1500)
+                .unwrap();
+        // Add an intra-bundle duplicate sample and a profile-only package (no samples).
+        let mut dup_new = new_8c;
+        scrub_sample_for_sharing(&mut dup_new);
+        bundle.samples.push(dup_new);
+        let mut profile_only = bundle.profiles[0].clone();
+        profile_only.pkg_key = PkgKey::from("pkg-profile-only");
+        bundle.profiles.push(profile_only);
+
+        for strategy in [
+            ImportStrategy::Merge,
+            ImportStrategy::PreferLocal,
+            ImportStrategy::Replace,
+        ] {
+            let mut dst = Store::open_in_memory().unwrap();
+            seed_pkg(&dst, "pkg-shared", std::slice::from_ref(&shared_4c), 1600);
+            seed_pkg(&dst, "pkg-same", std::slice::from_ref(&same_4c), 1600);
+
+            let opts = ImportOptions {
+                strategy,
+                allow_cross_arch: false,
+                dry_run: false,
+                host_threads: 32,
+                target_arch: "x86_64".to_owned(),
+                target_os: "linux".to_owned(),
+                now_unix: 2000,
+            };
+
+            let preview = preview_profile_import(Some(&dst), &bundle, &opts).unwrap();
+            let live = import_profile_bundle(&mut dst, &bundle, &opts).unwrap();
+
+            assert!(preview.dry_run);
+            assert!(!live.dry_run);
+            assert_eq!(
+                ImportSummary {
+                    dry_run: false,
+                    ..preview
+                },
+                live,
+                "preview and live import drifted for strategy={strategy}"
+            );
+        }
     }
 }

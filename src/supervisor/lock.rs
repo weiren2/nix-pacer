@@ -216,6 +216,8 @@ impl Drop for RunLock {
 
 fn flock_with_retry(fd: RawFd, operation: libc::c_int) -> std::io::Result<()> {
     loop {
+        // SAFETY: `fd` is an open file descriptor owned by the caller's `File` for the duration
+        // of this call, and `flock` dereferences no pointers.
         let rc = unsafe { libc::flock(fd, operation) };
         if rc == 0 {
             return Ok(());

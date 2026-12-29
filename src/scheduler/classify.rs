@@ -4,7 +4,7 @@ use regex::{Regex, RegexSet};
 
 use crate::config::matcher::{PolicyMatcher, ResolvedNodePolicy};
 use crate::config::policy::ConfigError;
-use crate::control::sizer::nominal_cores_for_node;
+use crate::control::sizer::{NominalCoresInput, nominal_cores_for_node};
 use crate::dag::graph::DagNodeSpec;
 use crate::profiler::aggregator::predict_admit_mem_bytes;
 use crate::types::{
@@ -67,16 +67,16 @@ pub fn nominal_cores_for_policy(
     solo_budget: u16,
     host_threads: u16,
 ) -> u16 {
-    nominal_cores_for_node(
-        policy.mode,
-        policy.is_lightweight,
-        policy.manual_min_cores,
-        policy.manual_max_cores,
+    nominal_cores_for_node(NominalCoresInput {
+        mode: policy.mode,
+        is_lightweight: policy.is_lightweight,
+        manual_min_cores: policy.manual_min_cores,
+        manual_max_cores: policy.manual_max_cores,
         timing,
         green_budget,
         solo_budget,
         host_threads,
-    )
+    })
 }
 
 /// Resolves orthogonal node policy via `PolicyMatcher::resolve`, builds per-node timing, and
@@ -121,7 +121,6 @@ pub fn classify_node(
     })
 }
 
-/// Resolves a derivation directly into a `DagNodeSpec` ready for `BuildDag::new`.
 pub fn classify_to_dag_spec(
     matcher: &PolicyMatcher,
     pkg_key: PkgKey,

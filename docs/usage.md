@@ -61,7 +61,7 @@ programs.pacer = {
   # quietGate = {
   #   maxCpuBusyRatio = 0.15;   # 5s rolling /proc/stat CPU busy ratio in (0, 1]
   #   maxCpuPsiSome10 = 5.0;    # /proc/pressure/cpu some.avg10 in (0, 100]
-  #   # maxLoadAvg1m = 4.0;     # Optional legacy 1-minute loadavg override
+  #   # maxLoadAvg1m = 4.0;     # Optional 1-minute loadavg override
   #   maxWaitSeconds = 180;
   # };
 
@@ -121,7 +121,7 @@ Every derivation is assigned one behavioral mode—resolved in strict precedence
 | --- | --- | --- |
 | `fetch` | Fast-laned with 0 compute core footprint (bounded by `fetch_cap` and build UIDs). | Fixed-output downloads, source tarballs |
 | `serial` | Runs on 1 core and can backfill immediately into free cores while larger parallel builds wait for their core floor. | Single-threaded configure/build tools, pure-Python wheel unpackers, `enableParallelBuilding = false` |
-| `parallel` | Default elastic mode. Prioritized by critical-path chain depth and downstream blocked work, sized by makespan-aware batch core allocation with host-scaled minimum parallel and cold-start choke-point core floors, bounded by measured empirical `max_useful_cores` when learned, expanding up to `solo` when alone or when idle-host solo concentration wins, and waiting briefly on an active host when concentrating cores saves substantial wall time. Sub-second scripts, configs, and wrappers (`[lightweight]`) automatically run on the 0-core fast lane unless overridden or proven heavier. | Compilers, browsers, kernels, C++/Rust/CMake/Meson/Cargo packages, wrapper derivations |
+| `parallel` | Default elastic mode. Prioritizes critical-path prerequisites, sizes concurrent batches automatically within host core floors and learned `max_useful_cores`, expands to `solo` when running alone, and fast-lanes sub-second `[lightweight]` wrappers at 0 cores (see [Design Decisions & Algorithms](algorithms.md#3-build-timing-model-critical-path-priority--batch-core-allocation)). | Compilers, browsers, kernels, C++/Rust/CMake/Meson/Cargo packages, wrapper derivations |
 | `flaky` | Caps concurrency to `safe_retry_cap(T)` (`clamp(floor(T/4), 2, 8)`) and isolates retries solo with lower concurrency. | Packages with timing-sensitive check phases |
 | `exclusive` | Drains active sibling builds first, runs alone up to the full `solo` budget, and optionally waits for a quiet CPU (`quietHost = true`). | Profile-Guided Optimization (PGO) builds such as Firefox |
 
@@ -313,7 +313,7 @@ Each trace contains:
 - **Nested Nix phase slices**: ordered spans (`unpackPhase`, `configurePhase`, `buildPhase`, `checkPhase`, `installPhase`, `fixupPhase`, ...) nested directly inside each build bar.
 - **System Telemetry counter tracks**: `Active Jobs`, `Cores` (`cores_used` vs. `core_budget`), `Memory (MiB)` (`mem_avail`, `effective_ram`, `admit_budget`), `ZFS ARC (MiB)` (on ZFS hosts), `Swap (MiB)` (`disk_swap_used`, `zram_used`), `PSI (%)` (`psi_mem_some10`, `psi_mem_full10`, and `psi_io_full10` — preferring cgroup-scoped `build_io_psi` when available, falling back to global `/proc/pressure/io`), `CPU Busy (%)`, `CPU PSI (%)` (`psi_cpu_some10`, `user_psi_cpu_some10`, and `system_psi_cpu_some10` when a dedicated build slice is active), and `Non-Build Busy Cores` (`non_build_busy_cores`). Optional tracks and series appear only when sampled with finite values on the host.
 - **Event markers**: instant markers for `Pressure` band transitions, `Retry #N`, `OOM`, `Preempted`, and `Failed` events.
-- **Legacy v1 compatibility**: older runs recorded without sub-second timestamps or telemetry still export cleanly with synthesized `[finished_at - wall_sec, finished_at]` build spans (`metadata.legacy_v1_fallback = true`).
+- **Fallback span synthesis**: runs recorded without sub-second timestamps or periodic telemetry samples still export cleanly with synthesized `[finished_at - wall_sec, finished_at]` build spans.
 
 ---
 
@@ -342,8 +342,8 @@ pacer profile inspect python3-torch+cuda
 | `MODE(SRC)` | Effective scheduling mode and source (`man`, `emp`, `heu`, `def`). |
 | `N` | Number of non-preempted samples in the rolling window (up to 12). |
 | `EST_WALL` | Predicted wall-clock duration at the package's reference tested core count. |
-| `SERIAL` | Learned non-parallel serial time ($t_{\text{serial}}$). |
-| `PAR_WORK` | Learned total parallel CPU work ($w_{\text{par}}$). |
+| `SERIAL` | Learned non-parallel serial time ($`t_{\mathrm{serial}}`$). |
+| `PAR_WORK` | Learned total parallel CPU work ($`w_{\mathrm{par}}`$). |
 | `PEAK_C` | Observed 75th-percentile 2-second peak active core usage. |
 | `MAX_C` | Learned useful core ceiling (`max_useful_cores`, or `-` when uncapped). |
 | `P95_COMMIT` | P90 ($N < 5$) / P95 ($N \ge 5$) peak working-set commit. |
@@ -435,6 +435,6 @@ pacer doctor --json      # Structured JSON report including `version` and `probe
 
 | Tier | Checks | Exit Behavior |
 | --- | --- | --- |
-| **Tier 1: Required** | `nix_binary`, `trusted_user`, `policy_config` (JSON/regex/XOR/CoreSpec validation for host threads), `sqlite_store`, `cgroup_v2_mount` *(Linux)* | Any failure causes non-zero exit. |
+| **Tier 1: Required** | `nix_binary`, `trusted_user`, `policy_config` (JSON/regex/XOR/CoreSpec validation for host threads), `sqlite_store` (DB readability and Schema v1 compatibility), `cgroup_v2_mount` *(Linux)* | Any failure causes non-zero exit. |
 | **Tier 2: Recommended** | `nix_version` (`>= 2.36`), `use_cgroups` (checks both `use-cgroups = true` and `cgroups` in `experimental-features`), `cgroup_v2_delegation` (passes cleanly even when `nix-daemon` is idle and socket-activated), `psi_pressure` (`/proc/pressure/{memory,io}`), `nix_build_users` (handles `auto-allocate-uids`, single-user stores, and multi-user `nixbld` detection), `remote_builders` *(info)* | Warns by default; causes non-zero exit with `--strict`. |
 | **Tier 3: Optional / Host Capabilities** | `nix_build_slice`, `daemon_priority` (checks top-level dedicated slice / `nix-daemon` `CPUWeight` vs. `user.slice`, `Nice`, `CPUSchedulingPolicy`, and `IOWeight`; passes when deprioritized, warns with a copy-pasteable NixOS `systemd.slices.nix` / `nix-build.slice` / `daemonCPUSchedPolicy` hint when not deprioritized, and skips on non-Linux), `zfs_arcstats` *(skipped on non-ZFS hosts)*, `swap_topology` (`none`, `disk_only`, `zram_only`, `hybrid`, `+ zswap`), `psi_cpu`, `kernel_oom_journal`, `effective_cpus` (`cpuset` vs. online CPUs), `resolved_budgets` (e.g. `green=30c solo=32c yellow=16c min_par=7c max_jobs=8` on a 32-thread / 128 GiB workstation) | Informational only; never fails. |

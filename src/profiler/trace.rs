@@ -17,9 +17,9 @@ struct NormalizedBuild<'a> {
 /// Builds a Chrome Trace Event / Perfetto-compatible JSON object from a run's metadata,
 /// build samples, and periodic system telemetry samples.
 ///
-/// Supports full-telemetry runs (sub-second timestamps, nested phase spans, peak active cores,
-/// and system counters) as well as legacy Schema v1 runs (synthesizing
-/// `[finished_at - wall_sec, finished_at]` build spans).
+/// Emits sub-second build spans, nested phase slices, peak active cores, and periodic system
+/// counters when present, and falls back to synthesizing `[finished_at - wall_sec, finished_at]`
+/// build spans when millisecond timestamps and telemetry samples are absent.
 pub fn build_trace_json(
     run: &RunRecord,
     samples: &[BuildSample],

@@ -3,6 +3,7 @@ use std::process::Stdio;
 use tokio::process::Command;
 
 use crate::nix::gcroot::GcRootGuard;
+use crate::nix::is_valid_nix_store_path;
 use crate::types::{ActivateAction, BuildCancel, StorePath};
 
 pub const SYSTEM_PROFILE_PATH: &str = "/nix/var/nix/profiles/system";
@@ -77,6 +78,7 @@ impl ActivationPlan {
         target_host: Option<&str>,
         bins: &ActivationBins,
     ) -> Result<Self, ActivationError> {
+        // SAFETY: `geteuid()` is thread-safe, takes no pointers, and cannot fail.
         let local_is_root = unsafe { libc::geteuid() } == 0;
         Self::build_with_options(action, out_path, target_host, bins, local_is_root)
     }
@@ -100,7 +102,7 @@ impl ActivationPlan {
         };
 
         let out_str = out_path.as_str().trim().trim_end_matches('/');
-        if !is_valid_store_out_path(out_str) {
+        if !is_valid_nix_store_path(out_str) {
             return Err(ActivationError::InvalidOutPath(
                 out_path.as_str().to_owned(),
             ));
@@ -312,6 +314,8 @@ fn send_signal_to_child(pid: libc::pid_t, signal: libc::c_int) -> SignalChildRes
     if pid <= 0 {
         return SignalChildResult::Failed(libc::EINVAL);
     }
+    // SAFETY: `pid` was verified `> 0` above, so `kill` targets a single process rather than a
+    // process group and dereferences no pointers.
     let rc = unsafe { libc::kill(pid, signal) };
     if rc == 0 {
         return SignalChildResult::Sent;
@@ -412,14 +416,6 @@ fn has_explicit_port(authority: &str) -> bool {
         }
         _ => false,
     }
-}
-
-fn is_valid_store_out_path(path: &str) -> bool {
-    path.starts_with("/nix/store/")
-        && path.len() > "/nix/store/".len()
-        && !path.ends_with(".drv")
-        && !path.chars().any(|c| c.is_whitespace() || c.is_control())
-        && !path.split('/').any(|seg| seg == "..")
 }
 
 fn shell_quote(s: &str) -> String {

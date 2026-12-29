@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use crate::control::sizer::nominal_cores_for_node;
+use crate::control::sizer::{NominalCoresInput, nominal_cores_for_node};
 use crate::dag::state::{
     RetryWaitParams, TransitionError, initial_state, transition_dep_realized,
     transition_fail_permanent, transition_preempt, transition_prune, transition_realize,
@@ -118,6 +118,14 @@ impl DagNode {
         matches!(self.mode, ScheduleMode::Fetch) || self.is_lightweight
     }
 
+    pub const fn is_active_lightweight(&self) -> bool {
+        self.is_lightweight && self.retry_constraint.is_none()
+    }
+
+    pub const fn is_compute(&self) -> bool {
+        !matches!(self.mode, ScheduleMode::Fetch) && !self.is_active_lightweight()
+    }
+
     pub const fn critical_path_sec(&self) -> f64 {
         self.critical_path_sec
     }
@@ -200,118 +208,24 @@ impl BuildDag {
         green_budget: u16,
     ) -> Result<Self, DagError> {
         let build_set: BTreeSet<DrvPath> = to_build.iter().cloned().collect();
+        validate_build_inputs(&build_set, metas, &specs)?;
 
-        for drv in &build_set {
-            if !metas.contains_key(drv) {
-                return Err(DagError::MissingMetadata(drv.clone()));
-            }
-            if !specs.contains_key(drv) {
-                return Err(DagError::MissingNodeSpec(drv.clone()));
-            }
-        }
-
-        let mut deps: BTreeMap<DrvPath, Vec<DrvPath>> = BTreeMap::new();
-        let mut dependents: BTreeMap<DrvPath, Vec<DrvPath>> = BTreeMap::new();
-        let mut collected_outputs: BTreeMap<DrvPath, BTreeSet<String>> = BTreeMap::new();
-
-        for drv in &build_set {
-            deps.insert(drv.clone(), Vec::new());
-            dependents.insert(drv.clone(), Vec::new());
-            collected_outputs.insert(drv.clone(), BTreeSet::new());
-        }
-
-        for drv in &build_set {
-            let meta = &metas[drv];
-            let mut node_deps = Vec::new();
-            for (input_drv, outputs) in &meta.input_drvs {
-                if build_set.contains(input_drv) {
-                    node_deps.push(input_drv.clone());
-                    dependents
-                        .get_mut(input_drv)
-                        .expect("input_drv is in build_set")
-                        .push(drv.clone());
-                    let out_set = collected_outputs
-                        .get_mut(input_drv)
-                        .expect("input_drv is in build_set");
-                    for out in outputs {
-                        if !out.is_empty() {
-                            out_set.insert(out.clone());
-                        }
-                    }
-                }
-            }
-            deps.insert(drv.clone(), node_deps);
-        }
-
+        let DependencyGraph {
+            deps,
+            dependents,
+            mut collected_outputs,
+        } = build_dependency_graph(&build_set, metas);
         let topo_order = compute_topological_order(&build_set, &deps, &dependents)?;
 
         let mut nodes = BTreeMap::new();
         for drv in &build_set {
             let meta = &metas[drv];
             let spec = specs.remove(drv).expect("validated spec presence");
-
             let out_set = collected_outputs.get_mut(drv).expect("drv is in build_set");
-            for out in &spec.explicit_outputs {
-                if !out.is_empty() {
-                    out_set.insert(out.clone());
-                }
-            }
-
             let is_top = top_drv.is_some_and(|top| top == drv);
-            // Fall back to `["*"]` only for the top-level target or when no dependent
-            // specified exact output names.
-            let required_outputs = if out_set.is_empty()
-                || out_set.contains("*")
-                || (is_top && spec.explicit_outputs.is_empty())
-            {
-                vec!["*".to_owned()]
-            } else {
-                out_set.iter().cloned().collect()
-            };
-
-            let timing = sanitize_timing(spec.timing, spec.build_kind);
-            let est_wall_sec = resolve_duration(spec.est_wall_sec, &timing, spec.build_kind);
-            let unmet_deps = deps[drv].len();
-            let accelerator = if spec.accelerator != Accelerator::None {
-                spec.accelerator
-            } else {
-                meta.accelerator
-            };
-            let manual_min_cores = spec.manual_min_cores.map(|c| c.max(1));
-            let manual_max_cores = spec.manual_max_cores.map(|c| c.max(1));
-            let is_lightweight = spec.is_lightweight && spec.mode == ScheduleMode::Parallel;
-            let quiet_host = spec.mode.is_exclusive() && spec.quiet_host;
-
             nodes.insert(
                 drv.clone(),
-                DagNode {
-                    drv_path: drv.clone(),
-                    pkg_key: spec.pkg_key,
-                    name: meta.name.clone(),
-                    pname: meta.pname.clone(),
-                    version: meta.version.clone(),
-                    mode: spec.mode,
-                    mode_source: spec.mode_source,
-                    accelerator,
-                    quiet_host,
-                    build_kind: spec.build_kind,
-                    is_lightweight,
-                    manual_min_cores,
-                    manual_max_cores,
-                    timing,
-                    max_retries: spec.max_retries,
-                    is_mem_heavy: spec.is_mem_heavy,
-                    matched_rule: spec.matched_rule,
-                    required_outputs,
-                    est_wall_sec,
-                    critical_path_sec: est_wall_sec,
-                    downstream_compute_count: 0,
-                    downstream_compute_work_sec: 0.0,
-                    attempts: 0,
-                    prior_tail_hash: None,
-                    retry_constraint: None,
-                    state: initial_state(unmet_deps),
-                },
+                build_dag_node(drv, meta, spec, out_set, deps[drv].len(), is_top),
             );
         }
 
@@ -356,9 +270,7 @@ impl BuildDag {
             );
             is_live[i] = live;
             est_wall[i] = node.est_wall_sec;
-            let compute = live
-                && node.mode != ScheduleMode::Fetch
-                && !(node.is_lightweight && node.retry_constraint.is_none());
+            let compute = live && node.is_compute();
             is_compute[i] = compute;
             if compute {
                 let w = node.timing.wall_sec_at(1);
@@ -448,16 +360,16 @@ impl BuildDag {
                 continue;
             }
             let sanitized = sanitize_timing(timing, node.build_kind);
-            let nominal_cores = nominal_cores_for_node(
-                node.mode,
-                node.is_lightweight,
-                node.manual_min_cores,
-                node.manual_max_cores,
-                &sanitized,
-                self.green_budget,
+            let nominal_cores = nominal_cores_for_node(NominalCoresInput {
+                mode: node.mode,
+                is_lightweight: node.is_lightweight,
+                manual_min_cores: node.manual_min_cores,
+                manual_max_cores: node.manual_max_cores,
+                timing: &sanitized,
+                green_budget: self.green_budget,
                 solo_budget,
                 host_threads,
-            );
+            });
             let est_wall = sanitized.wall_sec_at(nominal_cores);
             node.timing = sanitized;
             node.est_wall_sec = resolve_duration(
@@ -511,28 +423,20 @@ impl BuildDag {
         &self.topo_order
     }
 
-    /// Returns all nodes ordered by highest `(priority_sec(green_budget), est_wall_sec)` with
-    /// `drv_path` tie-breaker, suitable for `pacer plan`.
+    fn filtered_sorted(&self, pred: impl Fn(&DagNode) -> bool) -> Vec<&DagNode> {
+        let mut matched: Vec<&DagNode> = self.nodes.values().filter(|n| pred(n)).collect();
+        matched.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
+        matched
+    }
+
     pub fn critical_path_order(&self) -> Vec<&DagNode> {
-        let mut ordered: Vec<&DagNode> = self.nodes.values().collect();
-        ordered.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
-        ordered
+        self.filtered_sorted(|_| true)
     }
 
-    /// Returns ready nodes sorted deterministically by highest
-    /// `(priority_sec(green_budget), est_wall_sec, drv_path)`.
     pub fn ready_candidates(&self) -> Vec<&DagNode> {
-        let mut ready: Vec<&DagNode> = self
-            .nodes
-            .values()
-            .filter(|n| matches!(n.state, NodeState::Ready))
-            .collect();
-        ready.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
-        ready
+        self.filtered_sorted(|n| matches!(n.state, NodeState::Ready))
     }
 
-    /// Returns ready nodes with `ScheduleMode::Fetch` and `is_lightweight` fast-laned first,
-    /// then priority order.
     pub fn ready_candidates_fetch_first(&self) -> Vec<&DagNode> {
         let mut ready: Vec<&DagNode> = self
             .nodes
@@ -541,9 +445,9 @@ impl BuildDag {
             .collect();
         ready.sort_by(|a, b| {
             let lane_rank = |n: &DagNode| {
-                if n.mode == ScheduleMode::Fetch {
+                if n.is_fetch() {
                     0u8
-                } else if n.is_lightweight && n.retry_constraint.is_none() {
+                } else if n.is_active_lightweight() {
                     1u8
                 } else {
                     2u8
@@ -556,95 +460,40 @@ impl BuildDag {
         ready
     }
 
-    /// Returns ready `ScheduleMode::Fetch` nodes sorted by priority.
     pub fn ready_fetch_candidates(&self) -> Vec<&DagNode> {
-        let mut ready: Vec<&DagNode> = self
-            .nodes
-            .values()
-            .filter(|n| matches!(n.state, NodeState::Ready) && n.mode == ScheduleMode::Fetch)
-            .collect();
-        ready.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
-        ready
+        self.filtered_sorted(|n| matches!(n.state, NodeState::Ready) && n.is_fetch())
     }
 
-    /// Returns ready non-fetch lightweight fast-lane nodes sorted by priority.
     pub fn ready_lightweight_candidates(&self) -> Vec<&DagNode> {
-        let mut ready: Vec<&DagNode> = self
-            .nodes
-            .values()
-            .filter(|n| {
-                matches!(n.state, NodeState::Ready)
-                    && n.mode != ScheduleMode::Fetch
-                    && n.is_lightweight
-                    && n.retry_constraint.is_none()
-            })
-            .collect();
-        ready.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
-        ready
+        self.filtered_sorted(|n| {
+            matches!(n.state, NodeState::Ready) && !n.is_fetch() && n.is_active_lightweight()
+        })
     }
 
-    /// Returns ready non-fetch, non-lightweight compute nodes sorted by
-    /// `(priority_sec(green_budget) DESC, est_wall_sec DESC, drv_path ASC)`.
     pub fn ready_compute_candidates(&self) -> Vec<&DagNode> {
-        let mut ready: Vec<&DagNode> = self
-            .nodes
-            .values()
-            .filter(|n| {
-                matches!(n.state, NodeState::Ready)
-                    && n.mode != ScheduleMode::Fetch
-                    && !(n.is_lightweight && n.retry_constraint.is_none())
-            })
-            .collect();
-        ready.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
-        ready
+        self.filtered_sorted(|n| matches!(n.state, NodeState::Ready) && n.is_compute())
     }
 
-    /// Returns all unstarted (`Pending` or `Ready`) compute nodes (excluding `Fetch` and
-    /// `is_lightweight` fast-lane nodes) sorted by priority so batch core sizing can
-    /// account for remaining work without circular dependencies.
     pub fn unstarted_compute_nodes(&self) -> Vec<&DagNode> {
-        let mut unstarted: Vec<&DagNode> = self
-            .nodes
-            .values()
-            .filter(|n| {
-                matches!(n.state, NodeState::Pending { .. } | NodeState::Ready)
-                    && n.mode != ScheduleMode::Fetch
-                    && !(n.is_lightweight && n.retry_constraint.is_none())
-            })
-            .collect();
-        unstarted.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
-        unstarted
+        self.filtered_sorted(|n| {
+            matches!(n.state, NodeState::Pending { .. } | NodeState::Ready) && n.is_compute()
+        })
     }
 
-    /// Returns ready co-schedulable compute candidates (`Parallel`/`Flaky`/`Serial`, not
-    /// lightweight and not forced solo) sorted by priority.
     pub fn ready_parallel_queue(&self) -> Vec<&DagNode> {
-        let mut ready: Vec<&DagNode> = self
-            .nodes
-            .values()
-            .filter(|n| {
-                matches!(n.state, NodeState::Ready)
-                    && matches!(
-                        n.mode,
-                        ScheduleMode::Parallel | ScheduleMode::Flaky | ScheduleMode::Serial
-                    )
-                    && !n.is_lightweight
-                    && !n.force_solo()
-            })
-            .collect();
-        ready.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
-        ready
+        self.filtered_sorted(|n| {
+            matches!(n.state, NodeState::Ready)
+                && matches!(
+                    n.mode,
+                    ScheduleMode::Parallel | ScheduleMode::Flaky | ScheduleMode::Serial
+                )
+                && !n.is_lightweight
+                && !n.force_solo()
+        })
     }
 
-    /// Returns ready `ScheduleMode::Exclusive` nodes sorted by priority.
     pub fn ready_exclusive_candidates(&self) -> Vec<&DagNode> {
-        let mut ready: Vec<&DagNode> = self
-            .nodes
-            .values()
-            .filter(|n| matches!(n.state, NodeState::Ready) && n.mode.is_exclusive())
-            .collect();
-        ready.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
-        ready
+        self.filtered_sorted(|n| matches!(n.state, NodeState::Ready) && n.is_exclusive())
     }
 
     pub fn active_builds(&self) -> Vec<&ActiveBuild> {
@@ -972,6 +821,142 @@ impl BuildDag {
 
         self.compute_critical_paths();
         Ok(newly_pruned)
+    }
+}
+
+struct DependencyGraph {
+    deps: BTreeMap<DrvPath, Vec<DrvPath>>,
+    dependents: BTreeMap<DrvPath, Vec<DrvPath>>,
+    collected_outputs: BTreeMap<DrvPath, BTreeSet<String>>,
+}
+
+fn validate_build_inputs(
+    build_set: &BTreeSet<DrvPath>,
+    metas: &BTreeMap<DrvPath, DrvMeta>,
+    specs: &BTreeMap<DrvPath, DagNodeSpec>,
+) -> Result<(), DagError> {
+    for drv in build_set {
+        if !metas.contains_key(drv) {
+            return Err(DagError::MissingMetadata(drv.clone()));
+        }
+        if !specs.contains_key(drv) {
+            return Err(DagError::MissingNodeSpec(drv.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn build_dependency_graph(
+    build_set: &BTreeSet<DrvPath>,
+    metas: &BTreeMap<DrvPath, DrvMeta>,
+) -> DependencyGraph {
+    let mut deps: BTreeMap<DrvPath, Vec<DrvPath>> = build_set
+        .iter()
+        .map(|drv| (drv.clone(), Vec::new()))
+        .collect();
+    let mut dependents: BTreeMap<DrvPath, Vec<DrvPath>> = build_set
+        .iter()
+        .map(|drv| (drv.clone(), Vec::new()))
+        .collect();
+    let mut collected_outputs: BTreeMap<DrvPath, BTreeSet<String>> = build_set
+        .iter()
+        .map(|drv| (drv.clone(), BTreeSet::new()))
+        .collect();
+
+    for drv in build_set {
+        let meta = &metas[drv];
+        let mut node_deps = Vec::new();
+        for (input_drv, outputs) in &meta.input_drvs {
+            if build_set.contains(input_drv) {
+                node_deps.push(input_drv.clone());
+                dependents
+                    .get_mut(input_drv)
+                    .expect("input_drv is in build_set")
+                    .push(drv.clone());
+                let out_set = collected_outputs
+                    .get_mut(input_drv)
+                    .expect("input_drv is in build_set");
+                for out in outputs {
+                    if !out.is_empty() {
+                        out_set.insert(out.clone());
+                    }
+                }
+            }
+        }
+        deps.insert(drv.clone(), node_deps);
+    }
+
+    DependencyGraph {
+        deps,
+        dependents,
+        collected_outputs,
+    }
+}
+
+fn build_dag_node(
+    drv: &DrvPath,
+    meta: &DrvMeta,
+    spec: DagNodeSpec,
+    out_set: &mut BTreeSet<String>,
+    unmet_deps: usize,
+    is_top: bool,
+) -> DagNode {
+    for out in &spec.explicit_outputs {
+        if !out.is_empty() {
+            out_set.insert(out.clone());
+        }
+    }
+
+    // Fall back to `["*"]` only for the top-level target or when no dependent
+    // specified exact output names.
+    let required_outputs = if out_set.is_empty()
+        || out_set.contains("*")
+        || (is_top && spec.explicit_outputs.is_empty())
+    {
+        vec!["*".to_owned()]
+    } else {
+        out_set.iter().cloned().collect()
+    };
+
+    let timing = sanitize_timing(spec.timing, spec.build_kind);
+    let est_wall_sec = resolve_duration(spec.est_wall_sec, &timing, spec.build_kind);
+    let accelerator = if spec.accelerator != Accelerator::None {
+        spec.accelerator
+    } else {
+        meta.accelerator
+    };
+    let manual_min_cores = spec.manual_min_cores.map(|c| c.max(1));
+    let manual_max_cores = spec.manual_max_cores.map(|c| c.max(1));
+    let is_lightweight = spec.is_lightweight && spec.mode == ScheduleMode::Parallel;
+    let quiet_host = spec.mode.is_exclusive() && spec.quiet_host;
+
+    DagNode {
+        drv_path: drv.clone(),
+        pkg_key: spec.pkg_key,
+        name: meta.name.clone(),
+        pname: meta.pname.clone(),
+        version: meta.version.clone(),
+        mode: spec.mode,
+        mode_source: spec.mode_source,
+        accelerator,
+        quiet_host,
+        build_kind: spec.build_kind,
+        is_lightweight,
+        manual_min_cores,
+        manual_max_cores,
+        timing,
+        max_retries: spec.max_retries,
+        is_mem_heavy: spec.is_mem_heavy,
+        matched_rule: spec.matched_rule,
+        required_outputs,
+        est_wall_sec,
+        critical_path_sec: est_wall_sec,
+        downstream_compute_count: 0,
+        downstream_compute_work_sec: 0.0,
+        attempts: 0,
+        prior_tail_hash: None,
+        retry_constraint: None,
+        state: initial_state(unmet_deps),
     }
 }
 

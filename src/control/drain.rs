@@ -45,8 +45,6 @@ impl DrainController {
         &self.target
     }
 
-    /// Requests draining active builds for an `Exclusive` derivation.
-    /// Returns `true` if `DrainTarget` changed.
     pub fn request_exclusive(&mut self, drv_path: DrvPath) -> bool {
         if matches!(&self.target, DrainTarget::Exclusive(cur) if cur == &drv_path) {
             return false;
@@ -67,7 +65,6 @@ impl DrainController {
         changed
     }
 
-    /// Releases the barrier once its target derivation has launched.
     pub fn on_launched(&mut self, drv_path: &DrvPath) -> bool {
         let matches_target = match &self.target {
             DrainTarget::None => false,
@@ -87,12 +84,10 @@ impl DrainController {
         }
     }
 
-    /// Clears any barrier or wait timer referencing a derivation removed from the ready queue.
     pub fn on_removed(&mut self, drv_path: &DrvPath) -> bool {
         self.on_launched(drv_path)
     }
 
-    /// Evaluates whether a launch is permitted while the current `DrainTarget` is active.
     pub fn allows_launch(&self, drv_path: &DrvPath, mode: ScheduleMode) -> Result<(), DeferReason> {
         match &self.target {
             DrainTarget::None => Ok(()),

@@ -251,48 +251,21 @@ impl LinuxProbe {
     fn host_capabilities_blocking(&self) -> HostCapabilities {
         let (daemon_root, slice_root, cgroup_avail, host_threads, online_threads) =
             self.refresh_cgroup_state_if_needed();
-        let mem = fs::read_to_string(PROC_MEMINFO)
-            .ok()
-            .and_then(|raw| parse_meminfo(&raw).ok());
-        let mem_total_bytes = mem.as_ref().map_or(0, |m| m.mem_total_bytes);
-        let swap_info = read_swap_info(mem.as_ref().map(|m| m.swap));
-        let zfs_present = fs::read_to_string(PROC_ZFS_ARCSTATS)
-            .ok()
-            .and_then(|raw| parse_arcstats(&raw).ok())
-            .is_some();
-        let psi_memory_ok = fs::read_to_string(PROC_PSI_MEMORY)
-            .ok()
-            .and_then(|raw| parse_psi(&raw).ok())
-            .is_some();
-        let psi_io_ok = fs::read_to_string(PROC_PSI_IO)
-            .ok()
-            .and_then(|raw| parse_psi(&raw).ok())
-            .is_some();
-        let psi_cpu_available = fs::read_to_string(PROC_PSI_CPU)
-            .ok()
-            .and_then(|raw| parse_psi(&raw).ok())
-            .is_some();
-
+        let procfs = read_host_procfs_summary();
         let unit = query_nix_daemon_unit();
-        let dedicated_build_slice = slice_root.as_deref().is_some_and(is_dedicated_nix_slice)
-            || daemon_root
-                .as_deref()
-                .and_then(Path::parent)
-                .is_some_and(is_dedicated_nix_slice)
-            || unit
-                .as_ref()
-                .is_some_and(SystemdDaemonUnitInfo::has_dedicated_slice);
+        let dedicated_build_slice =
+            has_dedicated_build_slice(slice_root.as_deref(), daemon_root.as_deref(), unit.as_ref());
         let prio =
             read_daemon_priority_info(slice_root.as_deref(), daemon_root.as_deref(), unit.as_ref());
 
         HostCapabilities {
             host_threads,
             online_threads,
-            mem_total_bytes,
-            swap_kind: swap_info.kind(),
-            zfs_present,
-            psi_mem_io_available: psi_memory_ok && psi_io_ok,
-            psi_cpu_available,
+            mem_total_bytes: procfs.mem_total_bytes,
+            swap_kind: procfs.swap_info.kind(),
+            zfs_present: procfs.zfs_arcstats_readable,
+            psi_mem_io_available: procfs.psi_memory_readable && procfs.psi_io_readable,
+            psi_cpu_available: procfs.psi_cpu_readable,
             dedicated_build_slice,
             cgroup_attribution_available: cgroup_avail,
             daemon: DaemonConfig::default(),
@@ -324,11 +297,8 @@ impl LinuxProbe {
             .ok()
             .and_then(|raw| parse_psi(&raw).ok());
 
-        let dedicated_build_slice = slice_root.as_deref().is_some_and(is_dedicated_nix_slice)
-            || daemon_root
-                .as_deref()
-                .and_then(Path::parent)
-                .is_some_and(is_dedicated_nix_slice);
+        let dedicated_build_slice =
+            has_dedicated_build_slice(slice_root.as_deref(), daemon_root.as_deref(), None);
         let user_psi_cpu = read_cgroup_cpu_psi(Path::new(CGROUP_USER_SLICE));
         // Only read `system.slice/cpu.pressure` when `nix-daemon` runs in a dedicated slice;
         // otherwise `nix-daemon.service` itself pollutes `system.slice`.
@@ -365,7 +335,6 @@ impl LinuxProbe {
             (host_ratio, non_build)
         };
 
-        // Non-ZFS hosts simply omit `/proc/spl/kstat/zfs/arcstats`.
         let zfs_arc = fs::read_to_string(PROC_ZFS_ARCSTATS)
             .ok()
             .and_then(|raw| parse_arcstats(&raw).ok());
@@ -581,7 +550,7 @@ impl SystemProbe for LinuxProbe {
         let since_arg = format!("@{since_unix}");
         let grep_arg = format!("nix-build@{drv_hash}");
 
-        let output = match Command::new("journalctl")
+        let Ok(output) = Command::new("journalctl")
             .args([
                 "-k",
                 "--since",
@@ -594,9 +563,8 @@ impl SystemProbe for LinuxProbe {
             .kill_on_drop(true)
             .output()
             .await
-        {
-            Ok(out) => out,
-            Err(_) => return Ok(false),
+        else {
+            return Ok(false);
         };
 
         if !output.status.success() {
@@ -677,44 +645,21 @@ pub fn collect_diagnostics() -> ProbeDiagnostics {
         }
     }
 
-    let dedicated_build_slice = slice_cgroup_root
-        .as_deref()
-        .is_some_and(is_dedicated_nix_slice)
-        || daemon_cgroup_root
-            .as_deref()
-            .and_then(Path::parent)
-            .is_some_and(is_dedicated_nix_slice)
-        || unit
-            .as_ref()
-            .is_some_and(SystemdDaemonUnitInfo::has_dedicated_slice);
+    let dedicated_build_slice = has_dedicated_build_slice(
+        slice_cgroup_root.as_deref(),
+        daemon_cgroup_root.as_deref(),
+        unit.as_ref(),
+    );
+    let procfs = read_host_procfs_summary();
 
-    let psi_memory_readable = fs::read_to_string(PROC_PSI_MEMORY)
-        .ok()
-        .and_then(|raw| parse_psi(&raw).ok())
-        .is_some();
-    if !psi_memory_readable {
+    if !procfs.psi_memory_readable {
         warnings.push(format!(
             "cannot read {PROC_PSI_MEMORY} (PSI memory disabled?)"
         ));
     }
-
-    let psi_io_readable = fs::read_to_string(PROC_PSI_IO)
-        .ok()
-        .and_then(|raw| parse_psi(&raw).ok())
-        .is_some();
-    if !psi_io_readable {
+    if !procfs.psi_io_readable {
         warnings.push(format!("cannot read {PROC_PSI_IO} (PSI io disabled?)"));
     }
-
-    let psi_cpu_readable = fs::read_to_string(PROC_PSI_CPU)
-        .ok()
-        .and_then(|raw| parse_psi(&raw).ok())
-        .is_some();
-
-    let zfs_arcstats_readable = fs::read_to_string(PROC_ZFS_ARCSTATS)
-        .ok()
-        .and_then(|raw| parse_arcstats(&raw).ok())
-        .is_some();
 
     // Unprivileged users without journal access may see exit status 0 with empty stdout.
     let journalctl_kernel_readable = StdCommand::new("journalctl")
@@ -729,11 +674,6 @@ pub fn collect_diagnostics() -> ProbeDiagnostics {
         );
     }
 
-    let mem = fs::read_to_string(PROC_MEMINFO)
-        .ok()
-        .and_then(|raw| parse_meminfo(&raw).ok());
-    let mem_total_bytes = mem.as_ref().map_or(0, |m| m.mem_total_bytes);
-    let swap_info = read_swap_info(mem.as_ref().map(|m| m.swap));
     let host_threads = resolve_effective_build_threads(
         daemon_cgroup_root.as_deref(),
         slice_cgroup_root.as_deref(),
@@ -763,15 +703,15 @@ pub fn collect_diagnostics() -> ProbeDiagnostics {
         daemon_idle_socket_ready: delegation.daemon_idle_socket_ready,
         cgroup_delegation_ok: delegation.cgroup_delegation_ok,
         dedicated_build_slice,
-        psi_memory_readable,
-        psi_io_readable,
-        psi_cpu_readable,
-        zfs_arcstats_readable,
+        psi_memory_readable: procfs.psi_memory_readable,
+        psi_io_readable: procfs.psi_io_readable,
+        psi_cpu_readable: procfs.psi_cpu_readable,
+        zfs_arcstats_readable: procfs.zfs_arcstats_readable,
         journalctl_kernel_readable,
-        swap_info,
+        swap_info: procfs.swap_info,
         host_threads,
         online_threads,
-        mem_total_bytes,
+        mem_total_bytes: procfs.mem_total_bytes,
         daemon_cpu_weight: prio.daemon_cpu_weight,
         user_slice_cpu_weight: prio.user_slice_cpu_weight,
         daemon_nice: prio.daemon_nice,
@@ -779,6 +719,54 @@ pub fn collect_diagnostics() -> ProbeDiagnostics {
         daemon_io_weight: prio.daemon_io_weight,
         warnings,
     }
+}
+
+struct HostProcfsSummary {
+    mem_total_bytes: u64,
+    swap_info: SwapInfo,
+    zfs_arcstats_readable: bool,
+    psi_memory_readable: bool,
+    psi_io_readable: bool,
+    psi_cpu_readable: bool,
+}
+
+fn read_host_procfs_summary() -> HostProcfsSummary {
+    let mem = fs::read_to_string(PROC_MEMINFO)
+        .ok()
+        .and_then(|raw| parse_meminfo(&raw).ok());
+    let mem_total_bytes = mem.as_ref().map_or(0, |m| m.mem_total_bytes);
+    let swap_info = read_swap_info(mem.as_ref().map(|m| m.swap));
+    let zfs_arcstats_readable = fs::read_to_string(PROC_ZFS_ARCSTATS)
+        .ok()
+        .and_then(|raw| parse_arcstats(&raw).ok())
+        .is_some();
+    HostProcfsSummary {
+        mem_total_bytes,
+        swap_info,
+        zfs_arcstats_readable,
+        psi_memory_readable: is_psi_readable(PROC_PSI_MEMORY),
+        psi_io_readable: is_psi_readable(PROC_PSI_IO),
+        psi_cpu_readable: is_psi_readable(PROC_PSI_CPU),
+    }
+}
+
+fn is_psi_readable(path: &str) -> bool {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| parse_psi(&raw).ok())
+        .is_some()
+}
+
+fn has_dedicated_build_slice(
+    slice_root: Option<&Path>,
+    daemon_root: Option<&Path>,
+    unit: Option<&SystemdDaemonUnitInfo>,
+) -> bool {
+    slice_root.is_some_and(is_dedicated_nix_slice)
+        || daemon_root
+            .and_then(Path::parent)
+            .is_some_and(is_dedicated_nix_slice)
+        || unit.is_some_and(SystemdDaemonUnitInfo::has_dedicated_slice)
 }
 
 fn discover_cgroup_layout(allow_systemctl: bool) -> (Option<PathBuf>, Option<PathBuf>, bool, bool) {

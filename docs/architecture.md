@@ -1,6 +1,6 @@
 # Architecture & Design
 
-This document describes the problem `pacer` solves, the runtime architecture of its scheduler, telemetry probe, and Nix worker supervisor, and the SQLite Schema v4 persistence layer powering profiling, failure logs, Perfetto traces, and fleet profile bundles.
+This document describes the problem `pacer` solves, the runtime architecture of its scheduler, telemetry probe, and Nix worker supervisor, and the consolidated SQLite Schema v1 persistence layer (`src/store/schema.sql`) powering profiling, failure logs, Perfetto traces, and fleet profile bundles.
 
 For exact scaling formulas, mathematical derivations, and control-loop thresholds, see [Design Decisions & Algorithms](algorithms.md). For operator workflows and CLI flags, see [Usage & Configuration Guide](usage.md).
 
@@ -35,7 +35,7 @@ flowchart LR
   EVAL --> DAG --> CTRL --> WORK --> REC
   REC -- "retry or unblock dependents" --> CTRL
   REC -- "all outputs realized" --> ACT
-  REC -. "Schema v4 samples, logs & telemetry" .-> OBS
+  REC -. "SQLite samples, logs & telemetry" .-> OBS
 ```
 
 1. **Evaluate & Plan**: Resolves the target derivation (with stale `eval-cache` recovery if GC deleted the `.drv`), queries unbuilt derivations via `nix build --dry-run`, prefetches binary substitutes in bulk, and parses unbuilt `.drv` files directly with a native ATerm parser (`src/nix/aterm.rs`) to extract `builder`, `builder_args`, exact output edges, FOD status, PGO markers, `preferLocalBuild`, `allowSubstitutes`, `big-parallel`, and CUDA/ROCm inputs.
@@ -44,37 +44,30 @@ flowchart LR
 4. **Isolated Workers**: Runs each derivation as an isolated `nix build --max-jobs 1 --cores <N>` child process in its own process group while streaming structured `internal-json` build logs and tracking per-build phases and cgroup peaks.
 5. **Classify, Log & Commit**: Categorizes failures across five tiers, writes failure log tails under `~/.local/state/pacer/logs/`, evicts finished cgroups from probe caches, and atomically commits `drv_state`, `build_samples`, and recomputed `pkg_profiles` in a single SQLite transaction.
 6. **Pin & Activate**: Holds indirect GC roots (`--out-link`) across intermediate builds and the final top-level closure through local or remote (`--target-host`) activation so concurrent `nix-collect-garbage` cannot reap realized outputs.
-7. **Inspect & Share**: Exposes recorded runs and profiles to CLI inspection tools (`pacer trace`, `pacer profile report/inspect/suggest/export`, `pacer status`, `pacer doctor`), transparently upgrading older local databases in place when needed.
+7. **Inspect & Share**: Exposes recorded runs and profiles to read-only CLI inspection tools (`pacer trace`, `pacer profile report/inspect/suggest/export`, `pacer status`, `pacer doctor`).
 
 ---
 
-## 3. The Three-Axis Scheduling Model
+## 3. Scheduling Model Overview
 
-Rather than assigning packages to rigid hardware-tinted classes ("small", "heavy-mem", "giant") that break across machines of different RAM and CPU sizes, `pacer` separates three orthogonal axes:
-
-| Axis | What It Captures | Where It Lives |
-| --- | --- | --- |
-| **1. Behavioral Mode & Static `BuildKind`** | *How* a build behaves (`fetch`, `serial`, `parallel`, `flaky`, `exclusive`), whether it needs `quietHost`, and its initial `.drv` `BuildKind` (including zero-core `lightweight` fast-lane eligibility). | Manual rules, learned `observed_mode`, or `.drv` heuristics (`PolicyMatcher`) |
-| **2. Physical Profile** | *What* the package physically consumed (serial time, parallel work, peak active cores, empirical `max_useful_cores`, peak working-set commit, memory-per-core slope, flaky/OOM history). | SQLite (`pkg_profiles`) and shareable `pacer-profile-bundle/v2` |
-| **3. Live Host Capabilities** | *What* this machine provides right now (`cpuset` build threads, online host CPUs, total RAM, swap/zram/zswap topology, ZFS ARC, PSI, `nix-daemon` CPU/I/O scheduling priority, UID pool). | Probed once at startup and refreshed continuously |
-
-Memory heaviness (`is_mem_heavy`) is always evaluated dynamically against the current host's RAM rather than frozen into a package label.
+Rather than grouping packages into hardware-dependent classes ("small", "heavy-mem"), `pacer` keeps three concerns independent: **behavioral mode & static `BuildKind`** (`PolicyMatcher` / `heuristics`), **host-independent physical profiles** (`pkg_profiles` in SQLite and shareable `pacer-profile-bundle/v2`), and **live host capabilities** probed continuously at runtime. Memory heaviness (`is_mem_heavy`) is always evaluated dynamically against the current host's RAM; see [Design Decisions & Algorithms](algorithms.md#1-key-design-decisions) for the full rationale and formulas.
 
 ---
 
 ## 4. Scheduler Engine, `AdmissionController` & Stateless `Sizer`
 
-`SchedulerEngine` (`src/scheduler/engine.rs`) is implemented as a single-writer async actor with zero shared mutexes around scheduling or persistence state. All mutable per-run state lives in a private `RunState` struct (`dag`, `metas`, `profiles`, `caps`, `snapshot`, `admission`, `drain`, `running_trackers`, `join_set`, `intermediate_gcroots`, `top_gcroot`, `telemetry_buffer`, and counters).
+`SchedulerEngine` (`src/scheduler/engine/`) is implemented as a single-writer async actor with zero shared mutexes around scheduling or persistence state. All mutable per-run state lives in a private `RunState` struct (`dag`, `metas`, `profiles`, `caps`, `snapshot`, `admission`, `drain`, `running_trackers`, `join_set`, `intermediate_gcroots`, `top_gcroot`, `telemetry_buffer`, and counters).
 
 ### Clean Separation: `AdmissionController` vs. `Sizer`
 
 Dispatch is split cleanly into two cooperating modules with strict responsibility boundaries:
 
-- **`AdmissionController::plan_next_launches` (`src/control/admission.rs`)**: Owns all stateful policy gates, pressure bands, drain barriers, pacing timers, and memory headroom conservation. Each dispatch pass runs in three phases:
-  1. **Fast-lane & solo gates**: Enforces `DrainController`, `MemoryExhaustedHalt`, `UidPoolExhausted`, and `Red`/`Critical`; dispatches eligible `Fetch` and `Lightweight` fast-lane builds up to `fetch_cap` / `lightweight_cap` (`0c` compute footprint, `128 MiB` RAM each, exempt from `YellowPacing` and `ArcRampPacing`); evaluates `Exclusive` or `force_solo` builds solo.
-  2. **Pure batch planning**: Filters ready compute builds (excluding fast-lane, `force_solo`, and heavy peers when `Yellow` already has a heavy build running) and delegates core sizing to `sizer::plan_ready_batch`.
-  3. **Atomic commit against virtual headroom**: Walks the winning batch in order against running virtual RAM/direct-RAM/core headroom and pacing gates without ever silently crushing a build below `min_parallel_cores`. If `plan_ready_batch` returns empty while zero compute builds are active, falls back to `evaluate_solo_progress` (disk-only solo swap spill + 120s anti-starvation guard).
-- **`sizer::plan_ready_batch` (`src/control/sizer.rs`)**: 100% pure, stateless math with zero timers, drain state, or pressure state. Computes `pool_min_parallel_cores`, `resolve_core_bounds`, `min_parallel_cores` (including the cold-start choke-point floor), RAM-blocked vs. core-blocked decisions (holding cores with short-build backfill when under-floor, or active-host core-concentration `WaitForCores` with strictly duration-bounded backfill; skipping RAM-blocked giants while `ReservedGiant` drains RAM at `min_parallel_cores`), idle-host `k == 1` Solo scoring with margin guard, and joint-RAM batch width selection with idle-core tail accounting and marginal-gain core distribution.
+- **`AdmissionController::plan_next_launches` (`src/control/admission/`)**: Owns all stateful policy gates, pressure bands, drain barriers, pacing timers, and memory headroom conservation. Each dispatch pass runs in four stages:
+  1. **`Exclusive` & idle-host top `force_solo` gates**: Enforces `DrainController`, `MemoryExhaustedHalt`, `UidPoolExhausted`, and `Red`/`Critical`, and evaluates `Exclusive` or idle-host top `force_solo` builds solo (precedes fast lanes because `Exclusive` blocks `Fetch`/`Lightweight` via `DrainTarget`).
+  2. **Fast-lane (`Fetch` then `Lightweight`) admission**: Dispatches eligible `Fetch` and `Lightweight` fast-lane builds up to `fetch_cap` / `lightweight_cap` (`0c` compute footprint, `128 MiB` RAM each, exempt from `YellowPacing` and `ArcRampPacing`).
+  3. **Eligible compute filtering & stateless batch planning**: Filters ready compute builds (excluding fast-lane, `force_solo`, and heavy peers when `Yellow` already has a heavy build running) and delegates core sizing to `sizer::plan_ready_batch`.
+  4. **Ordered commit against virtual headroom**: Walks the winning batch in order against running virtual RAM/direct-RAM/core headroom and Yellow/ARC pacing gates without ever silently crushing a build below `min_parallel_cores`. If `plan_ready_batch` returns empty while zero compute builds are active, falls back to `evaluate_solo_progress` (disk-only solo swap spill + 120s anti-starvation guard).
+- **`sizer::plan_ready_batch` (`src/control/sizer/`)**: 100% pure, stateless math with zero timers, drain state, or pressure state. Computes `pool_min_parallel_cores`, `resolve_core_bounds`, `min_parallel_cores` (including the cold-start choke-point floor), RAM-blocked vs. core-blocked decisions (holding cores with short-build backfill when under-floor, or active-host core-concentration `WaitForCores` with strictly duration-bounded backfill; skipping RAM-blocked giants while `ReservedGiant` drains RAM at `min_parallel_cores`), idle-host `k == 1` Solo scoring with margin guard, and joint-RAM batch width selection with idle-core tail accounting and marginal-gain core distribution.
 
 ### Main Control Loop & Safe Tail-Phase Release
 
@@ -111,12 +104,12 @@ flowchart TD
   DRV_CG -- "populated match + liveness cache" --> TRACK["RunningBuildTracker (2s peak_active_cores)"]
   PROC -- "only when cgroups unavailable & solo" --> TRACK
   TRACK --> PRES
-  TRACK --> DB["SQLite Schema v4 (build_samples + pkg_profiles + run_telemetry)"]
+  TRACK --> DB["SQLite Schema v1 (build_samples + pkg_profiles + run_telemetry)"]
 ```
 
 ### Per-Derivation Cgroup v2 Discovery & Stale-Cgroup Defense
 
-With Nix >= 2.36 and `use-cgroups = true`, `nix-daemon` places each active build inside a `nix-build@<32-char-drv-hash>-<uid>` cgroup under `nix-daemon.service`. Interrupted runs or daemon restarts can occasionally leave behind empty leftover `nix-build@*` directories in sysfs that still pin stale file cache or old `memory.peak` watermarks. `LinuxProbe` (`src/probe/linux.rs`, `src/probe/mod.rs`) defends against stale-cgroup poisoning at four layers:
+With Nix >= 2.36 and `use-cgroups = true`, `nix-daemon` places each active build inside a `nix-build@<32-char-drv-hash>-<uid>` cgroup under `nix-daemon.service`. Interrupted runs or daemon restarts can occasionally leave behind empty leftover `nix-build@*` directories in sysfs that still pin stale file cache or old `memory.peak` watermarks. `LinuxProbe` (`src/probe/linux.rs`, `src/probe/cgroup.rs`, `src/probe/procfs.rs`) defends against stale-cgroup poisoning at four layers:
 
 1. **Populated-cgroup preference**: `find_drv_cgroup_dir` scans via `read_dir` (never `inotify`, which `kernfs` does not support), checks `cgroup.events` (`populated 1`) or `pids.current > 0`, **ignores explicitly unpopulated directories**, and breaks ties by newest directory modification time.
 2. **Cached liveness check & re-scan**: Before reusing a cached path for `drv_hash`, `is_cached_cgroup_live` verifies the directory is still populated; if emptied or torn down (`ENOENT`/`ENODEV`), it evicts the cache entry and re-scans so retries under a different `nixbld` UID immediately bind to the new cgroup.
@@ -159,7 +152,7 @@ Alongside memory and build-scoped I/O PSI, `LinuxProbe` collects lightweight cgr
 
 ### Worker Isolation & Structured Log Parsing
 
-- **Surgical `NIX_CONFIG` sanitization**: Preserves user settings (`access-tokens`, `extra-substituters`, `experimental-features`) while stripping only scheduler-managed keys (`max-jobs`, `cores`, `builders`, `extra-builders`, `keep-going`, `log-format`, `use-cgroups`, `timeout`, `max-silent-time` and legacy aliases), preserving multiline `\` continuations atomically.
+- **Surgical `NIX_CONFIG` sanitization**: Preserves user settings (`access-tokens`, `extra-substituters`, `experimental-features`) while stripping only scheduler-managed keys (`max-jobs`, `cores`, `builders`, `extra-builders`, `keep-going`, `log-format`, `use-cgroups`, `timeout`, `max-silent-time`, and `build-*` aliases), preserving multiline `\` continuations atomically.
 - **Isolated workers**: Every worker runs `nix build --max-jobs 1 --cores <N> --option builders "" --log-format internal-json -v -L` in its own Unix process group.
 - **Keyed `LogStreamParser` (`src/nix/log_stream.rs`)**: Binds to the `actBuild` (`105`) `activity_id` matching the target `.drv` so foreign activity frames cannot pollute phase timings or flags. Guards phase transitions and flag scans with a post-`stop` flag, ignores phase/flag scanning on Nix `msg` frames once bound to the target activity, captures ordered Unix-ms `PhaseSpan` timelines (passed via `BuildOutcome.phase_timeline` to `RunningBuildTracker`), detects CUDA (`nvcc`, `ptxas`, `Building CUDA object`, `Linking CUDA`), ROCm, LTO, PGO, `pytest-xdist`, and parallel `make` races, and retains a bounded 256 KiB FIFO log ring buffer.
 
@@ -187,18 +180,19 @@ Every failed attempt writes a sanitized log file under `<state_dir>/logs/run-<ru
 
 ---
 
-## 8. SQLite Persistence (Schema v4), Traces & Fleet Bundles
+## 8. SQLite Persistence (Schema v1), Traces & Fleet Bundles
 
 All local state is stored in `$XDG_STATE_HOME/pacer/state.db` in WAL mode (`synchronous = NORMAL`, `foreign_keys = ON`, `busy_timeout = 5000ms`).
 
-### Embedded Migrations & Transparent In-Place Upgrade
+### Single Consolidated Schema & Version Check
 
-- SQL migrations (`migrations/0001_init.sql`, `migrations/0002_trace_and_logs.sql`, `migrations/0003_smart_core_allocation.sql`, `migrations/0004_cpu_contention_telemetry.sql`) are embedded directly in the binary via `include_str!` (`src/store/migrations.rs`, `CURRENT_SCHEMA_VERSION = 4`).
-- Opening for write upgrades `PRAGMA user_version` atomically in place and refuses to open databases from a newer incompatible version. Schema v4 adds the four nullable CPU contention telemetry columns (`psi_cpu_some10`, `user_psi_cpu_some10`, `system_psi_cpu_some10`, `non_build_busy_cores`) to `run_telemetry` and atomically runs `rebuild_pkg_profiles` once inside the v4 transaction so every non-`fod:` profile is recomputed cleanly from its existing rolling window of `build_samples` (healing any unmeasured `max_useful_cores` rows with zero data loss).
-- `Store::open_read_only` opens current Schema v4 databases strictly read-only (falling back to SQLite URI `?mode=ro&immutable=1` inside read-only directories when no active `-wal` file exists) and returns `StoreError::SchemaUpgradeRequired` if the database is on an older schema version. CLI inspection commands (`plan`, `profile`, `status`, `trace`) call `open_store_read_or_upgrade`, transparently performing the atomic in-place upgrade via `Store::open` when an older database is encountered and failing with an actionable hint only if the filesystem is read-only.
+- A single canonical schema (`src/store/schema.sql`, `PRAGMA user_version = 1`) is embedded directly into `src/store/db.rs` via `include_str!("schema.sql")` (`CURRENT_SCHEMA_VERSION = 1`). This keeps the storage layer strictly acyclic (`store -> types`) with no migration runner or upward dependency on the profiler.
+- On `Store::open`, a fresh empty database (`user_version == 0` with zero user tables in `sqlite_master`) is initialized automatically by applying `schema.sql` and stamping `PRAGMA user_version = 1` inside an `IMMEDIATE` transaction. A non-empty `user_version == 0` foreign SQLite file returns `StoreError::UninitializedSchema` without modifying it.
+- Opening a database whose `user_version != 1` (either via `Store::open` or `Store::open_read_only`) fails cleanly with `StoreError::IncompatibleSchemaVersion { found, expected: 1 }`, advising the operator to back up or remove `state.db` (`mv state.db state.db.bak`) so `pacer` can initialize a fresh Schema v1 database. To carry learned package profiles across an early-dev schema reset, export them first with the previous binary (`pacer profile export -o backup.json`) and re-import afterward (`pacer profile import backup.json`), as `pacer-profile-bundle/v2` is independent of the SQLite schema.
+- `Store::open_read_only` serves read-only CLI inspection commands (`plan`, `profile`, `status`, `trace`, `doctor`) directly without creating files or mutating the database, falling back to SQLite URI `?mode=ro&immutable=1` inside read-only directories when no active `-wal` file exists.
 - Each build completion persists `drv_state`, `build_samples`, and recomputed `pkg_profiles` atomically via `Store::commit_build_completion`.
 
-### Database Schema (v4)
+### Database Schema (v1)
 
 | Table | Role | Key Columns |
 | --- | --- | --- |
@@ -210,8 +204,8 @@ All local state is stored in `$XDG_STATE_HOME/pacer/state.db` in WAL mode (`sync
 
 ### Trace Exporter & Fleet Profile Bundles
 
-- **Trace exporter (`src/profiler/trace.rs`)**: Pure `serde_json` generator emitting `pacer-trace/v1` Chrome Trace Event JSON. Assigns builds to the lowest free non-overlapping worker lane (`Worker 1..N`), records `peak_active_cores` on each build span's `args` when observed, monotonically clamps nested `PhaseSpan` slices inside `[start_ms, end_ms]` to uphold Perfetto's nested-slice invariant, emits up to 9 counter tracks (`Active Jobs`, `Cores`, `Memory (MiB)`, optional `ZFS ARC (MiB)`, `Swap (MiB)`, `PSI (%)`, optional `CPU Busy (%)`, optional `CPU PSI (%)` covering `psi_cpu_some10`/`user_psi_cpu_some10`/`system_psi_cpu_some10`, and optional `Non-Build Busy Cores` — omitting absent or non-finite series cleanly), and attaches global/thread instant markers for pressure shifts, retries, OOMs, preemptions, and failures.
-- **Fleet profile bundles (`src/profiler/bundle.rs`)**: Exports scrubbed `pacer-profile-bundle/v2` JSON combining `pkg_profiles` and up to `ROLLING_WINDOW` (`12`) non-preempted `build_samples` per package (preserving `peak_active_cores` while stripping `sample_id`, `run_id`, and `log_path`), excluding `nixos-system-*` entries by default when no `--pkg` globs are given (opt-in via `--pkg "nixos-system-*"`) so local hostnames are never leaked. Imports validate schema version and `arch`/`os` (unless `--allow-cross-arch`), deduplicate samples by `(pkg_key, drv_path, finished_at, assigned_cores, exit_code)`, and recompute affected profiles atomically inside a single `StoreTx` transaction.
+- **Trace exporter (`src/profiler/trace.rs`)**: Pure `serde_json` generator emitting `pacer-trace/v1` Chrome Trace Event JSON. Assigns builds to the lowest free non-overlapping worker lane (`Worker 1..N`), monotonically clamps nested `PhaseSpan` slices inside `[start_ms, end_ms]` to uphold Perfetto's nested-slice invariant, omits absent or non-finite optional telemetry series cleanly, and synthesizes `[finished_at - wall_sec, finished_at]` build spans when sub-second timestamps are absent (see [Usage & Configuration Guide](usage.md#5-timeline-tracing-pacer-trace) for CLI flags and full counter track details).
+- **Fleet profile bundles (`src/profiler/bundle.rs`)**: Exports and imports scrubbed `pacer-profile-bundle/v2` JSON combining `pkg_profiles` and up to `ROLLING_WINDOW` (`12`) non-preempted `build_samples` per package (stripping `sample_id`, `run_id`, and `log_path`), deduplicating imported samples by `(pkg_key, drv_path, finished_at, assigned_cores, exit_code)` and recomputing affected profiles atomically inside one `StoreTx` transaction (see [Usage & Configuration Guide](usage.md#6-working-with-learned-profiles-pacer-profile) for CLI options and merge strategies).
 
 ---
 
@@ -220,19 +214,19 @@ All local state is stored in `$XDG_STATE_HOME/pacer/state.db` in WAL mode (`sync
 | Path | Responsibility |
 | --- | --- |
 | `build.rs` | Three-tier `PACER_VERSION` / `PACER_GIT_REV` embedding (Nix/release env → worktree-safe Git metadata → tarball fallback). |
-| `src/cli/` | Clap CLI (`plan`, `build`, `switch`, `test`, `boot`, `profile`, `trace`, `status`, `doctor`), transparent read-or-upgrade DB helper, end-of-run summary, and 3-tier diagnostics (including `daemon_priority`). |
-| `src/config/` | Policy schema, `CoreSpec` resolution, host validation, static `BuildKind` classification, and `PolicyMatcher` rule/heuristic engine. |
-| `src/dag/` | Unbuilt derivation dependency graph, reverse-topological bitset pass for critical-path and transitive downstream compute work, fast-lane/compute candidate partitioning, state machine, and transitive failure pruning. |
-| `src/control/` | 4-band pressure controller, stateless batch core sizer (`plan_ready_batch`, `min_parallel_cores`, choke-point floor, idle-core tail accounting, idle-host solo concentration, active-host wait-for-cores, duration-bounded backfill), closed-loop `AdmissionController` (`plan_next_launches`, fast lane, ARC/tail-phase conservation), and `DrainController`. |
-| `src/probe/` | Live Linux telemetry (cgroup v2, populated-cgroup matching, build-scoped I/O PSI, `user.slice`/`system.slice` CPU PSI, `non_build_busy_cores`, daemon priority attributes, swap/zram/zswap, `/proc/stat`, ZFS ARC, `cpuset` + online CPUs) and non-Linux stub. |
-| `src/nix/` | Authoritative Nix CLI backend, multi-user `nixbld` detection, `NIX_CONFIG` sanitization, `.drv` ATerm parser (including `builder` and `builder_args`), `internal-json` `LogStreamParser`, GC roots + stale sweeping, and cancellable activation. |
-| `src/profiler/` | `pkg_key` identity normalization (preserving structural sub-derivation suffixes), empirical timing/scaling/memory aggregator (measured-peak `max_useful_cores`), declarative Nix rule advisor, Perfetto trace exporter, and `pacer-profile-bundle/v2` import/export. |
-| `src/scheduler/` | Single-writer `SchedulerEngine` + `RunState`, 2-second `peak_active_cores` tracker, sticky safe-tail phase tracking, live mid-run timing refresh, 5-tier failure classifier, persistent failure logs, and bounded retry planner. |
-| `src/store/` | SQLite WAL persistence (Schema v4), atomic transactions, read-only + `immutable=1` fallback, startup retention pruning, and embedded migrations with atomic profile rebuild. |
-| `src/supervisor/` | Subprocess process-group lifecycle, signal handling, and `flock` run lock. |
-| `src/ui/` | Scrollback-friendly `AnsiUi`, `PlainUi`, and `JsonUi` event stream. |
-| `migrations/` | Embedded SQLite migrations (`0001_init.sql`, `0002_trace_and_logs.sql`, `0003_smart_core_allocation.sql`, `0004_cpu_contention_telemetry.sql`). |
+| `src/types/` | Shared domain models and ports split across `mod.rs`, `model.rs` (modes, timing, `BuildKind`, `CoreSpec`), `host.rs` (capabilities, snapshots, cgroup/PSI stats), `build.rs` (DAG metadata, active builds, SQLite records), and `ports.rs` (`SystemProbe`, `NixBackend`, `UiSink`). |
+| `src/cli/` | Clap CLI split across `mod.rs`, `args.rs`, `plan.rs`, `execute.rs` (end-of-run summary & build orchestration), and `doctor.rs` (3-tier diagnostics including `daemon_priority` and Schema v1 verification). |
+| `src/config/` | Policy loading, validation, and classification split across `mod.rs`, `policy.rs`, `matcher.rs` (rule precedence), and `heuristics.rs` (static `.drv` `BuildKind`, CUDA/ROCm/PGO/lightweight detection). |
+| `src/dag/` | Unbuilt derivation dependency graph (`mod.rs`, `graph.rs`, `state.rs`), reverse-topological bitset pass for critical-path and transitive downstream compute work, fast-lane/compute partitioning, and transitive failure pruning. |
+| `src/control/` | Closed-loop scheduling controls: `admission/{mod,dispatch}` (stateful gates, fast lanes, headroom conservation, preemption), `sizer/{mod,batch}` (stateless batch core allocation, core floors, solo concentration, active-host wait-for-cores), `pressure.rs` (4-band hysteresis), and `drain.rs` (`DrainController` & `quietGate`). |
+| `src/probe/` | Live Linux telemetry split across `mod.rs` (rolling CPU windows & facade), `procfs.rs` (`/proc`, zram/zswap, ZFS ARC, cpulist), `cgroup.rs` (cgroup v2 readers, populated-cgroup matching, slice weights/PSI, OOM journal matching), `linux.rs`, and `stub.rs` (non-Linux stub). |
+| `src/nix/` | Authoritative Nix integration split across `mod.rs`, `backend.rs`, `daemon_config.rs` (trust, daemon config, multi-user `nixbld` fallback), `aterm.rs` (native `.drv` parser), `activate.rs` (cancellable activation), `gcroot.rs` (indirect GC roots & stale sweeping), `cli.rs` (`NIX_CONFIG` sanitization & passthrough filtering), and `log_stream.rs` (`internal-json` parser). |
+| `src/profiler/` | `pkg_key` normalization (`identity.rs`), empirical timing/scaling/memory aggregation (`aggregator.rs`), declarative Nix rule advisor (`advisor.rs`), Perfetto trace exporter (`trace.rs`), and `pacer-profile-bundle/v2` import/export (`bundle.rs`). |
+| `src/scheduler/` | Single-writer `SchedulerEngine` split across `engine/{mod,tracker,dispatch,completion}` (event loop, 2-second `peak_active_cores` tracker, dispatch wiring, completion & atomic persistence), 5-tier failure classifier (`classify.rs`), and bounded retry planner (`retry.rs`). |
+| `src/store/` | Consolidated SQLite WAL persistence (`schema.sql` embedded at Schema v1, `db.rs` connection/transactions/read-only `immutable=1` fallback/retention pruning, `rows.rs` typed row mappers). |
+| `src/supervisor/` | Subprocess process-group lifecycle (`child.rs`), signal handling (`signal.rs`), and `flock` run lock (`lock.rs`). |
+| `src/ui/` | Scrollback-friendly `AnsiUi` (`ansi.rs`), `PlainUi` (`plain.rs`), and `JsonUi` (`json.rs`) event stream. |
 | `nix/` | Nix package (`package.nix`), `programs.pacer` NixOS module (`module.nix`), and flake checks (`checks.nix`). |
-| `tests/` | Virtual-time multi-host scheduler simulations (`sim_scheduler.rs`) and end-to-end subprocess Nix harness (`subprocess_harness.rs`). |
+| `tests/` | Virtual-time multi-host scheduler simulations under `tests/sim_scheduler/` (`main`, `harness`, `lifecycle`, `multi_host`, `allocation`, `refinements`), end-to-end subprocess Nix harness (`subprocess_harness.rs`), and fake Nix CLI fixture (`fixtures/fake-nix.sh`). |
 | `.github/workflows/` | GitHub Actions CI (`ci.yml`: Rust Linux/macOS + Nix flake checks) and tagged multi-arch Linux releases (`release.yml`). |
 | `docs/` | Usage guide, architecture overview, and algorithms/design decisions specification. |

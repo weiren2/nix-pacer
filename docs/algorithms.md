@@ -4,6 +4,35 @@ This document records the rationale behind `pacer`'s architectural choices and g
 
 For system structure and data flow, see [Architecture & Design](architecture.md). For operator workflows and CLI flags, see [Usage & Configuration Guide](usage.md).
 
+## Contents
+
+- [Notation Quick-Reference](#notation-quick-reference)
+- [1. Key Design Decisions](#1-key-design-decisions)
+- [2. Host Capability Discovery & Auto-Budgets](#2-host-capability-discovery--auto-budgets)
+- [3. Build Timing Model, Critical-Path Priority & Batch Core Allocation](#3-build-timing-model-critical-path-priority--batch-core-allocation)
+- [4. Memory Conservation, ZFS ARC, Tail-Phase Release & Admission Control](#4-memory-conservation-zfs-arc-tail-phase-release--admission-control)
+- [5. Pressure State Machine, Cgroup-Scoped I/O PSI & Hysteresis](#5-pressure-state-machine-cgroup-scoped-io-psi--hysteresis)
+- [6. Fast Quiet-Host Gate (`quietGate`)](#6-fast-quiet-host-gate-quietgate)
+- [7. Static Classification (`BuildKind`), Empirical Timing & Memory Regression](#7-static-classification-buildkind-empirical-timing--memory-regression)
+
+## Notation Quick-Reference
+
+| Symbol | Meaning |
+| --- | --- |
+| $T$, $`T_{\text{online}}`$ | Effective build CPU threads (`cpuset.cpus.effective`) and total online host CPUs. |
+| $M$ | Total host physical RAM (`MemTotal`). |
+| $`B_{\text{green}}`$, $`B_{\text{solo}}`$, $`B_{\text{yellow}}`$ | Concurrent `Green`, full `Solo`, and throttled `Yellow` core budgets ($`B_{\text{pool}}`$ denotes the active concurrent pool). |
+| $`g_{\text{host}}(B)`$ | Host-scaled minimum parallel core floor baseline ($\mathrm{clamp}(\lfloor B/4 \rfloor, 2, 10)$ for $B \ge 4$). |
+| $`J_{\text{uid}}`$, $`J_{\max}`$ | Static build-user UID pool cap and resolved maximum concurrent job count. |
+| $`R_{\text{reserve}}(M)`$ | Host-scaled physical RAM safety reserve held unallocated during admission. |
+| $`R_{\text{arc}}`$ | Reclaimable ZFS ARC bytes above `max(arc_c_min, arc_dnode_size)` ($0$ on non-ZFS hosts). |
+| $`E_{\text{ram}}(b)`$, $`B_{\text{admit}}`$ | Effective available RAM in pressure band $b$ and live admission RAM budget after subtracting unmaterialized forecasts. |
+| $`T_i(c)`$, $`t_{\mathrm{serial},i}`$, $`w_{\mathrm{par},i}`$ | Two-parameter modeled wall time at $c$ cores, non-parallel serial time, and total parallel work for build $i$. |
+| $`c_{\min,i}`$, $`c_{\max,i}`$ | Minimum parallel launch core floor and empirical useful core ceiling (`max_useful_cores`) for build $i$. |
+| $`L_{\mathrm{down}}(u, B)`$ | Downstream completion lower bound behind DAG node $u$ across a $B$-core pool ($`\max(CP_{\mathrm{down}}(u), W_{\mathrm{down}}(u)/B)`$). |
+| $`\hat{P}(c)`$ | Safety-margined predicted peak RAM of a build at $c$ cores. |
+| $`\text{IO}_{\text{eff}}`$ | Effective build I/O PSI (cgroup-scoped `nix-build.slice/io.pressure` when readable; corroborated global fallback otherwise). |
+
 ---
 
 ## 1. Key Design Decisions
@@ -171,7 +200,7 @@ This prevents unprofiled high-fan-out prerequisites (such as a compiler or base 
 
 ### Stateless Batch Core Allocation (`plan_ready_batch`)
 
-`AdmissionController::plan_next_launches` dispatches fast-lane (`Fetch`, `Lightweight`) and solo-gated (`Exclusive`, `force_solo`) builds first, then passes eligible ready compute builds to the pure stateless `sizer::plan_ready_batch` function.
+`AdmissionController::plan_next_launches` evaluates solo-gated (`Exclusive` and idle-host top `force_solo`) builds first, then dispatches fast-lane (`Fetch`, `Lightweight`) builds, and then passes eligible ready compute builds to the pure stateless `sizer::plan_ready_batch` function.
 
 #### Strict Solo Bottleneck
 
@@ -193,7 +222,7 @@ When active compute builds are running, `plan_ready_batch` avoids locking the hi
 
 **Under-floor core hold**: If $`C_{\text{avail}} < c_{\min,\mathrm{top}}`$ (for $`c_{\min,\mathrm{top}} > 1`$), `pacer` holds those free cores rather than launching `top` below its floor. Before returning `WaitForCores`, it scans the remaining ready queue for a backfill build fitting both $`C_{\text{avail}}`$ and $`B_{\text{admit}}`$ at its own $`c_{\min}`$ that either has $`c_{\min} = 1`$ or is predicted to finish within $`1.05 \times t_{\text{next\_done}}`$ of the earliest active compute build.
 
-**Active-host core-concentration wait**: Even when $`C_{\text{avail}} \ge c_{\min,\mathrm{top}}`$ and `top` fits RAM right now at $`c_{\mathrm{now}}`$, `pacer` sorts active compute builds by ascending $\hat{r}_a$ up to a hard cap $`\mathrm{MAX\_CORE\_WAIT} = 90\text{s}`$. For each prefix of $m$ active builds finishing within $`w_m = \hat{r}_m \le 90\text{s}`$, it predicts the core count $`c_{\mathrm{later}}`$ that `top` will actually receive once those $m$ builds release their cores and memory: when `top` is the lone ready build it expands directly up to $`B_{\text{solo}}`$ (when $m$ clears all active compute builds) or $`B_{\text{pool}}`$, bounded by `top`'s upper core limit and combined RAM headroom; when ready siblings exist, it queries the non-recursive batch selector on the hypothetical post-wait state so `top` never waits for cores that will immediately be shared with ready peers. If $`c_{\mathrm{later}} > c_{\mathrm{now}}`$ and waiting wins decisively under a $1.5\times$ wait-overrun safety margin:
+**Active-host core-concentration wait**: Even when $`C_{\text{avail}} \ge c_{\min,\mathrm{top}}`$ and `top` fits RAM right now at $`c_{\mathrm{now}}`$, `pacer` sorts active compute builds by ascending $`\hat{r}_a`$ up to a hard cap $`\mathrm{MAX\_CORE\_WAIT} = 90\text{s}`$. For each prefix of $m$ active builds finishing within $`w_m = \hat{r}_m \le 90\text{s}`$, it predicts the core count $`c_{\mathrm{later}}`$ that `top` will actually receive once those $m$ builds release their cores and memory: when `top` is the lone ready build it expands directly up to $`B_{\text{solo}}`$ (when $m$ clears all active compute builds) or $`B_{\text{pool}}`$, bounded by `top`'s upper core limit and combined RAM headroom; when ready siblings exist, it queries the non-recursive batch selector on the hypothetical post-wait state so `top` never waits for cores that will immediately be shared with ready peers. If $`c_{\mathrm{later}} > c_{\mathrm{now}}`$ and waiting wins decisively under a $1.5\times$ wait-overrun safety margin:
 
 ```math
 1.5\,w_m + T_{\mathrm{top}}(c_{\mathrm{later}}) \le 0.90\,T_{\mathrm{top}}(c_{\mathrm{now}})
@@ -462,7 +491,7 @@ Total waiting is bounded by `maxWaitSeconds` (default $180\text{s}$) so an activ
 
 ### Static Derivation Classification (`BuildKind` & `InitialProfile`)
 
-Before empirical samples exist (and as fallback parallel-fraction hints on hosts without cgroups), `classify_build_kind` in `src/config/matcher.rs` inspects each `.drv` file's `builder`, `builder_args`, `env`, `input_drvs`, and `requiredSystemFeatures` to assign a `BuildKind` with an initial memory and timing profile:
+Before empirical samples exist (and as fallback parallel-fraction hints on hosts without cgroups), `classify_build_kind` in `src/config/heuristics.rs` (re-exported via `src/config/matcher.rs`) inspects each `.drv` file's `builder`, `builder_args`, `env`, `input_drvs`, and `requiredSystemFeatures` to assign a `BuildKind` with an initial memory and timing profile:
 
 | `BuildKind` | Static `.drv` Signals | Base + Per-Core Memory | Initial `serial_sec` | Initial `parallel_work_sec` | Initial `max_useful_cores` | Default Parallel Fraction |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -542,7 +571,7 @@ w_{\text{est}} = \max\!\big(0,\; (t_{\text{wall}} - s_{\text{est}})\,c\big).
 
 ### Peak Active Cores, Saturation Detection, `max_useful_cores` & Re-Probing
 
-During each build, `RunningBuildTracker` maintains a 2.0-second sliding window of `(elapsed_sec, total_cpu_sec)` from the 200ms cgroup polls (requiring a window span $\ge 1.0\text{s}$ before updating and clamping to $T$) to measure `peak_active_cores`. Measuring the peak 2-second CPU rate captures short bursty compile phases even when surrounded by long serial configure/link phases (for legacy samples where `peak_active_cores` is absent, the aggregator falls back to $`\max(\text{cpu}_{\text{build}} / t_{\text{build}},\, \text{cpu}_{\text{total}} / t_{\text{wall}})`$).
+During each build, `RunningBuildTracker` maintains a 2.0-second sliding window of `(elapsed_sec, total_cpu_sec)` from the 200ms cgroup polls (requiring a window span $\ge 1.0\text{s}$ before updating and clamping to $T$) to measure `peak_active_cores`. Measuring the peak 2-second CPU rate captures short bursty compile phases even when surrounded by long serial configure/link phases (for samples where `peak_active_cores` was not captured—such as short builds finishing faster than the 2-second window or imported samples without window readings—the aggregator falls back to $`\max(\text{cpu}_{\text{build}} / t_{\text{build}},\, \text{cpu}_{\text{total}} / t_{\text{wall}})`$).
 
 - **Per-sample saturation**: A full-telemetry sample with assigned core count $c$ is considered saturated iff:
 

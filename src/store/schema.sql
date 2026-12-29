@@ -1,5 +1,6 @@
--- Unified canonical SQLite schema (PRAGMA user_version = 1).
+-- Canonical SQLite schema for pacer (PRAGMA user_version = 1).
 
+-- One row per pacer invocation (plan, build, switch, test, or boot).
 CREATE TABLE runs (
   run_id      INTEGER PRIMARY KEY AUTOINCREMENT,
   flake_ref   TEXT NOT NULL,
@@ -25,6 +26,7 @@ CREATE TABLE drv_state (
 );
 CREATE INDEX idx_drv_state_status ON drv_state(status);
 
+-- Per-derivation execution samples used to aggregate empirical pkg_profiles and export run traces.
 CREATE TABLE build_samples (
   sample_id                INTEGER PRIMARY KEY AUTOINCREMENT,
   run_id                   INTEGER REFERENCES runs(run_id) ON DELETE SET NULL,
@@ -41,10 +43,12 @@ CREATE TABLE build_samples (
   concurrent_jobs_max      INTEGER NOT NULL,
   wall_sec                 REAL NOT NULL,
   phase_durations_json     TEXT NOT NULL,
+  phase_timeline_json      TEXT,
   detected_flags_json      TEXT NOT NULL DEFAULT '{}',
   cpu_user_sec             REAL,
   cpu_sys_sec              REAL,
   build_phase_cpu_sec      REAL,
+  peak_active_cores        REAL,
   peak_anon_commit_bytes   INTEGER, -- max_t(anon+shmem+kernel_stack+pagetables+slab_unreclaimable)
   peak_total_mem_bytes     INTEGER, -- max_t(anon_commit + memory.swap.current) [canonical working set]
   cgroup_memory_peak_bytes INTEGER, -- raw kernel memory.peak watermark
@@ -62,30 +66,35 @@ CREATE TABLE build_samples (
   succeeded                INTEGER NOT NULL,
   failure_class            TEXT,
   failed_phase             TEXT,
+  log_path                 TEXT,
   retry_count              INTEGER NOT NULL DEFAULT 0,
   flaky_pass               INTEGER NOT NULL DEFAULT 0,
   pressure_band_at_start   TEXT NOT NULL CHECK (pressure_band_at_start IN ('green','yellow','red','critical')),
   mem_avail_at_start       INTEGER,
   host_mem_total_bytes     INTEGER,
   host_threads             INTEGER,
+  started_ms               INTEGER,
+  finished_ms              INTEGER,
   finished_at              INTEGER NOT NULL
 );
 CREATE INDEX idx_samples_pkg_time ON build_samples(pkg_key, finished_at DESC);
 CREATE INDEX idx_samples_drv      ON build_samples(drv_path);
 CREATE INDEX idx_samples_run      ON build_samples(run_id);
 
+-- Empirical per-package timing (serial_sec + parallel_work_sec / c), core ceiling, and memory model.
 CREATE TABLE pkg_profiles (
   pkg_key                  TEXT PRIMARY KEY,
   sample_count             INTEGER NOT NULL,
-  ewma_wall_sec            REAL NOT NULL,
+  serial_sec               REAL NOT NULL,
+  parallel_work_sec        REAL NOT NULL,
+  peak_active_cores        REAL,
+  max_useful_cores         INTEGER,
   peak_commit_bytes        INTEGER, -- P90 (n<5) / P95 (n>=5) of peak_total_mem_bytes
   p95_peak_swap_bytes      INTEGER,
   base_mem_bytes           INTEGER,
   mem_per_core_bytes       INTEGER,
   single_point_ref_cores   INTEGER,
   is_calibrated            INTEGER NOT NULL DEFAULT 0,
-  build_parallelism_p50    REAL,
-  core_efficiency          REAL,
   max_tested_cores         INTEGER,
   oversubscription_max     REAL,
   is_oversubscriber        INTEGER NOT NULL DEFAULT 0,
@@ -105,3 +114,29 @@ CREATE TABLE pkg_profiles (
   last_mode_change_at      INTEGER,
   updated_at               INTEGER NOT NULL
 );
+
+-- Time-series host pressure, memory, and CPU contention samples captured during a run.
+CREATE TABLE run_telemetry (
+  run_id                INTEGER NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  t_ms                  INTEGER NOT NULL,
+  pressure_band         TEXT NOT NULL CHECK (pressure_band IN ('green','yellow','red','critical')),
+  active_jobs           INTEGER NOT NULL,
+  cores_used            INTEGER NOT NULL,
+  core_budget           INTEGER NOT NULL,
+  mem_avail_bytes       INTEGER NOT NULL,
+  effective_ram_bytes   INTEGER NOT NULL,
+  admit_budget_bytes    INTEGER NOT NULL,
+  arc_size_bytes        INTEGER,
+  arc_reclaim_bytes     INTEGER,
+  disk_swap_used        INTEGER NOT NULL,
+  zram_used             INTEGER NOT NULL,
+  psi_mem_some10        REAL NOT NULL,
+  psi_mem_full10        REAL NOT NULL,
+  psi_io_full10         REAL NOT NULL,
+  cpu_busy_ratio        REAL,
+  psi_cpu_some10        REAL,
+  user_psi_cpu_some10   REAL,
+  system_psi_cpu_some10 REAL,
+  non_build_busy_cores  REAL
+);
+CREATE INDEX idx_run_telemetry_run_time ON run_telemetry(run_id, t_ms);

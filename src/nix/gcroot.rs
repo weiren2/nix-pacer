@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::process::Command;
 
 use crate::nix::cli::apply_env_sanitized_nix_config;
+use crate::nix::is_valid_nix_store_path;
 use crate::store::db::default_state_dir;
 use crate::types::StorePath;
 
@@ -109,6 +110,8 @@ fn is_process_alive(pid: u32) -> bool {
     if raw_pid <= 0 {
         return false;
     }
+    // SAFETY: `raw_pid` was verified `> 0` above; signal `0` only probes process existence
+    // without delivering a signal or touching Rust memory.
     let rc = unsafe { libc::kill(raw_pid, 0) };
     if rc == 0 {
         return true;
@@ -176,7 +179,7 @@ impl GcRootGuard {
         store_path: &StorePath,
     ) -> Result<Self, GcRootError> {
         let target = store_path.as_str().trim();
-        if !is_valid_realized_store_path(target) {
+        if !is_valid_nix_store_path(target) {
             return Err(GcRootError::InvalidTarget(store_path.as_str().to_owned()));
         }
 
@@ -269,13 +272,6 @@ impl Drop for GcRootGuard {
             self.released = true;
         }
     }
-}
-
-fn is_valid_realized_store_path(target: &str) -> bool {
-    target.starts_with("/nix/store/")
-        && target.len() > "/nix/store/".len()
-        && !target.ends_with(".drv")
-        && !target.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 fn cleanup_link_and_siblings(link_path: &Path) -> Result<(), std::io::Error> {
@@ -390,6 +386,15 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(matches!(err2, GcRootError::InvalidTarget(_)));
+
+        let err3 = GcRootGuard::pin_store_path(
+            "nix-store",
+            dir.path(),
+            &StorePath::from("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-foo/../bar"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err3, GcRootError::InvalidTarget(_)));
     }
 
     #[test]

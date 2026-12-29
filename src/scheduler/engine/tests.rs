@@ -1,0 +1,772 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::Result;
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio::time::Instant as TokioInstant;
+
+use crate::config::policy::{BudgetsConfig, PolicyConfig};
+use crate::control::admission::AdmissionController;
+use crate::control::drain::DrainController;
+use crate::dag::graph::{BuildDag, DagNode, DagNodeSpec};
+use crate::probe::stub::StubProbe;
+use crate::store::db::Store;
+use crate::types::{
+    Accelerator, ActivateAction, ActiveBuild, AttributionSource, BuildCancel, BuildKind,
+    BuildOutcome, BuildRequest, CgroupSample, CgroupStats, DaemonConfig, DrvMeta, DrvPath,
+    DryRunPlan, FailureClass, GIB, HostCapabilities, MIB, MemInfo, ModeSource, NixBackend,
+    NixPassthroughArgs, NodeState, OomAttributionSource, PhaseSpan, PkgKey, PkgProfile,
+    PressureBand, PsiMetric, ScheduleMode, StorePath, SystemSnapshot, UiEvent, UiSink, UiSnapshot,
+    WorkerEvent,
+};
+
+use super::dispatch::{compute_effective_cores, node_launch_candidate, node_sizer_candidate};
+use super::tracker::{
+    FailureLogMetadata, MAX_FILENAME_COMPONENT_LEN, RunningBuildTracker, TrackerInit,
+    sanitize_filename_component, write_failure_log,
+};
+use super::{RunState, SchedulerConfig, SchedulerEngine};
+
+#[test]
+fn sanitize_filename_component_blocks_path_traversal_and_special_chars() {
+    assert_eq!(
+        sanitize_filename_component("firefox-unwrapped"),
+        "firefox-unwrapped"
+    );
+    assert_eq!(
+        sanitize_filename_component("python3-torch+cuda"),
+        "python3-torch+cuda"
+    );
+    assert_eq!(
+        sanitize_filename_component("../../etc/passwd"),
+        "etc_passwd"
+    );
+    assert_eq!(
+        sanitize_filename_component("fod:archive.tar.gz"),
+        "fod_archive_tar_gz"
+    );
+    assert_eq!(sanitize_filename_component("...///"), "pkg");
+    assert_eq!(sanitize_filename_component(""), "pkg");
+
+    let long = "a".repeat(120);
+    assert_eq!(
+        sanitize_filename_component(&long).len(),
+        MAX_FILENAME_COMPONENT_LEN
+    );
+}
+
+#[test]
+fn write_failure_log_creates_sanitized_file_with_metadata_header_and_tail() {
+    let tmp = TempDir::new().unwrap();
+    let logs_dir = tmp.path().join("logs");
+    let drv = DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-broken-pkg-1.0.drv");
+    let key = PkgKey::from("../broken/pkg");
+    let meta = FailureLogMetadata {
+        run_id: 42,
+        drv_path: &drv,
+        pkg_key: &key,
+        attempt: 2,
+        cores: 4,
+        phase: Some("buildPhase"),
+        exit_code: 137,
+        failure_class: FailureClass::OomOrResource,
+        oom_source: OomAttributionSource::CgroupMemoryEvents,
+        timestamp_unix: 1_700_000_000,
+    };
+    let tail = vec!["compiling foo.cpp".to_owned(), "Killed".to_owned()];
+
+    let path = write_failure_log(&logs_dir, &meta, &tail).unwrap();
+    assert_eq!(path.parent(), Some(logs_dir.as_path()));
+    assert_eq!(
+        path.file_name().unwrap().to_str().unwrap(),
+        "run-42-broken_pkg-01234567-a2.log"
+    );
+
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        content.contains("# drv: /nix/store/0123456789abcdef0123456789abcdef-broken-pkg-1.0.drv")
+    );
+    assert!(content.contains("# pkg_key: ../broken/pkg"));
+    assert!(content.contains("# attempt: 2"));
+    assert!(content.contains("# cores: 4"));
+    assert!(content.contains("# phase: buildPhase"));
+    assert!(content.contains("# exit_code: 137"));
+    assert!(content.contains("# failure_class: oom_or_resource"));
+    assert!(content.contains("# oom_source: cgroup_memory_events"));
+    assert!(content.contains("compiling foo.cpp\nKilled\n"));
+}
+
+#[test]
+fn running_tracker_ignores_unpopulated_zero_snapshots_and_records_phase_timeline() {
+    let drv = DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-demo-1.0.drv");
+    let mut tracker = RunningBuildTracker::new(TrackerInit {
+        drv_path: drv,
+        pkg_key: PkgKey::from("demo"),
+        child_cancel: BuildCancel::new(),
+        out_link: None,
+        started_unix: 1000,
+        started_ms: 1_000_000,
+        host_threads: 16,
+        slice_oom_kills_at_start: None,
+    });
+
+    // Zero-activity unpopulated cgroup sample must be ignored completely.
+    tracker.record_sample(
+        &CgroupSample {
+            stats: CgroupStats::default(),
+            source: AttributionSource::CgroupV2,
+        },
+        0.2,
+    );
+    assert!(!tracker.saw_sample());
+    assert_eq!(tracker.to_summary().peak_total_mem_bytes, None);
+
+    // Real populated sample records peak memory and non-zero summary.
+    tracker.record_phase_transition("unpackPhase".into(), 0.0);
+    tracker.record_phase_transition("buildPhase".into(), 1.5);
+    tracker.record_sample(
+        &CgroupSample {
+            stats: CgroupStats {
+                anon_bytes: 512 * MIB,
+                pids_current: 4,
+                cpu_user_sec: 2.0,
+                ..Default::default()
+            },
+            source: AttributionSource::CgroupV2,
+        },
+        2.0,
+    );
+    assert!(tracker.saw_sample());
+    assert_eq!(tracker.to_summary().peak_total_mem_bytes, Some(512 * MIB));
+    assert_eq!(tracker.to_summary().peak_active_cores, None);
+
+    let spans = tracker
+        .resolve_phase_timeline(1_005_000, &[], &BTreeMap::new())
+        .unwrap();
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0].phase, "unpackPhase");
+    assert_eq!(spans[0].start_ms, 1_000_000);
+    assert_eq!(spans[0].dur_ms, 1_500);
+    assert_eq!(spans[1].phase, "buildPhase");
+    assert_eq!(spans[1].start_ms, 1_001_500);
+    assert_eq!(spans[1].dur_ms, 3_500);
+
+    // Authoritative LogStreamParser `outcome.phase_timeline` takes precedence when non-empty.
+    let parsed_timeline = vec![PhaseSpan {
+        phase: "configurePhase".to_owned(),
+        start_ms: 1_000_100,
+        dur_ms: 400,
+    }];
+    let resolved = tracker
+        .resolve_phase_timeline(1_005_000, &parsed_timeline, &BTreeMap::new())
+        .unwrap();
+    assert_eq!(resolved, parsed_timeline);
+}
+
+#[test]
+fn running_tracker_peak_active_cores_2s_window_filters_short_jitter_and_clamps_to_host_threads() {
+    let drv = DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-burst-1.0.drv");
+    let sample_cpu = |cpu_user_sec: f64| CgroupSample {
+        stats: CgroupStats {
+            anon_bytes: 256 * MIB,
+            pids_current: 8,
+            cpu_user_sec,
+            ..Default::default()
+        },
+        source: AttributionSource::CgroupV2,
+    };
+
+    // Short span (< 1.0s) must NOT update peak_active_cores even on a 200ms jitter spike.
+    let mut short_tracker = RunningBuildTracker::new(TrackerInit {
+        drv_path: drv.clone(),
+        pkg_key: PkgKey::from("burst"),
+        child_cancel: BuildCancel::new(),
+        out_link: None,
+        started_unix: 1000,
+        started_ms: 1_000_000,
+        host_threads: 16,
+        slice_oom_kills_at_start: None,
+    });
+    short_tracker.record_sample(&sample_cpu(0.2), 0.2);
+    short_tracker.record_sample(&sample_cpu(3.0), 0.4);
+    short_tracker.record_sample(&sample_cpu(3.2), 1.0); // span = 0.8s < 1.0s
+    assert_eq!(short_tracker.to_summary().peak_active_cores, None);
+
+    // Steady 8-core compile burst over 2.0s window -> peak_active_cores == 8.0.
+    let mut tracker = RunningBuildTracker::new(TrackerInit {
+        drv_path: drv.clone(),
+        pkg_key: PkgKey::from("burst"),
+        child_cancel: BuildCancel::new(),
+        out_link: None,
+        started_unix: 1000,
+        started_ms: 1_000_000,
+        host_threads: 16,
+        slice_oom_kills_at_start: None,
+    });
+    let mut cpu = 1.6;
+    tracker.record_sample(&sample_cpu(cpu), 0.2);
+    for step in 1..=15 {
+        let t = 0.2 + 0.2 * f64::from(step);
+        cpu += 1.6; // 8.0 cores * 0.2s
+        tracker.record_sample(&sample_cpu(cpu), t);
+    }
+    let burst_peak = tracker
+        .to_summary()
+        .peak_active_cores
+        .expect("peak recorded after >= 1s span");
+    assert!(
+        (burst_peak - 8.0).abs() < 1e-6,
+        "expected ~8.0 peak cores during compile burst, got {burst_peak:.2}"
+    );
+
+    // Subsequent 1-core link tail for 4 seconds must NOT dilute the recorded peak.
+    for step in 1..=20 {
+        let t = 3.2 + 0.2 * f64::from(step);
+        cpu += 0.2; // 1.0 core * 0.2s
+        tracker.record_sample(&sample_cpu(cpu), t);
+    }
+    let after_tail_peak = tracker.to_summary().peak_active_cores.unwrap();
+    assert!(
+        (after_tail_peak - burst_peak).abs() < 1e-9,
+        "expected peak {burst_peak:.2} preserved after 1c tail, got {after_tail_peak:.2}"
+    );
+
+    // CPU counter overshoot above host_threads (16) is clamped to <= 16.0.
+    tracker.record_sample(&sample_cpu(cpu + 100.0), 9.2);
+    assert_eq!(tracker.to_summary().peak_active_cores, Some(16.0));
+
+    // LogOnly samples never populate peak_active_cores.
+    let mut log_only_tracker = RunningBuildTracker::new(TrackerInit {
+        drv_path: drv,
+        pkg_key: PkgKey::from("logonly"),
+        child_cancel: BuildCancel::new(),
+        out_link: None,
+        started_unix: 1000,
+        started_ms: 1_000_000,
+        host_threads: 16,
+        slice_oom_kills_at_start: None,
+    });
+    log_only_tracker.record_sample(
+        &CgroupSample {
+            stats: CgroupStats {
+                anon_bytes: 128 * MIB,
+                pids_current: 2,
+                cpu_user_sec: 1.0,
+                ..Default::default()
+            },
+            source: AttributionSource::LogOnly,
+        },
+        0.2,
+    );
+    log_only_tracker.record_sample(
+        &CgroupSample {
+            stats: CgroupStats {
+                anon_bytes: 128 * MIB,
+                pids_current: 2,
+                cpu_user_sec: 10.0,
+                ..Default::default()
+            },
+            source: AttributionSource::LogOnly,
+        },
+        2.2,
+    );
+    assert_eq!(log_only_tracker.to_summary().peak_active_cores, None);
+}
+
+#[test]
+fn mid_run_profile_refreshes_candidate_timing_and_preserves_downstream_work() {
+    let drv = DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-gettext-0.22.drv");
+    let node = DagNode {
+        drv_path: drv,
+        pkg_key: PkgKey::from("gettext"),
+        name: "gettext-0.22".into(),
+        pname: "gettext".into(),
+        version: "0.22".into(),
+        mode: ScheduleMode::Parallel,
+        mode_source: ModeSource::Default,
+        accelerator: Accelerator::None,
+        quiet_host: false,
+        build_kind: BuildKind::Standard,
+        is_lightweight: false,
+        manual_min_cores: None,
+        manual_max_cores: None,
+        timing: BuildKind::Standard.initial_timing(),
+        max_retries: 2,
+        is_mem_heavy: false,
+        matched_rule: None,
+        required_outputs: vec!["out".into()],
+        est_wall_sec: 45.0,
+        critical_path_sec: 145.0,
+        downstream_compute_count: 12,
+        downstream_compute_work_sec: 2_400.0,
+        attempts: 0,
+        prior_tail_hash: None,
+        retry_constraint: None,
+        state: NodeState::Ready,
+    };
+
+    let fresh_profile = PkgProfile {
+        pkg_key: PkgKey::from("gettext"),
+        sample_count: 1,
+        serial_sec: 18.0,
+        parallel_work_sec: 320.0,
+        peak_active_cores: Some(12.0),
+        max_useful_cores: Some(14),
+        peak_commit_bytes: Some(512 * MIB),
+        p95_peak_swap_bytes: Some(0),
+        base_mem_bytes: None,
+        mem_per_core_bytes: None,
+        single_point_ref_cores: Some(12),
+        is_calibrated: false,
+        max_tested_cores: Some(12),
+        oversubscription_max: None,
+        is_oversubscriber: false,
+        observed_mode: Some(ScheduleMode::Parallel),
+        observed_pgo: false,
+        accelerator: Accelerator::None,
+        flaky_rate: 0.0,
+        consecutive_clean_passes: 1,
+        oom_rate: 0.0,
+        last_oom_cores: None,
+        last_oom_host_mem_bytes: None,
+        confidence: 0.33,
+        builds_since_mode_change: 0,
+        last_mode_change_at: None,
+        updated_at: 1_700_000_000,
+    };
+
+    let reprobe = BTreeSet::new();
+    let sc_live = node_sizer_candidate(&node, Some(&fresh_profile), &reprobe, true);
+    assert_eq!(sc_live.timing.serial_sec, 18.0);
+    assert_eq!(sc_live.timing.parallel_work_sec, 320.0);
+    assert_eq!(sc_live.timing.max_useful_cores, Some(14));
+    assert_eq!(sc_live.downstream_compute_count, 12);
+    assert_eq!(sc_live.downstream_compute_work_sec, 2_400.0);
+
+    // With auto_apply_profiles = false, empirical timing still refreshes while empirical
+    // max_useful_cores cap resets to build_kind default (None for Standard).
+    let lc_no_auto = node_launch_candidate(&node, Some(&fresh_profile), &reprobe, false, false);
+    assert_eq!(lc_no_auto.sizer.timing.serial_sec, 18.0);
+    assert_eq!(lc_no_auto.sizer.timing.parallel_work_sec, 320.0);
+    assert_eq!(lc_no_auto.sizer.timing.max_useful_cores, None);
+    assert_eq!(lc_no_auto.sizer.downstream_compute_count, 12);
+    assert_eq!(lc_no_auto.sizer.downstream_compute_work_sec, 2_400.0);
+    assert!(!lc_no_auto.is_lightweight);
+    assert!(!lc_no_auto.quiet_host);
+    assert!(!lc_no_auto.force_solo);
+}
+
+#[test]
+fn phase_transitions_persist_safe_tail_across_post_fixup_hooks_and_restore_on_install_check() {
+    struct DummyBackend;
+    #[async_trait::async_trait]
+    impl NixBackend for DummyBackend {
+        async fn check_trusted_user(&self) -> Result<crate::types::TrustStatus> {
+            Ok(crate::types::TrustStatus::Trusted)
+        }
+        async fn probe_daemon_config(&self, _cancel: BuildCancel) -> Result<DaemonConfig> {
+            Ok(DaemonConfig::default())
+        }
+        async fn eval_toplevel(
+            &self,
+            _flake_ref: &str,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<DrvPath> {
+            unreachable!()
+        }
+        async fn dry_run_plan(
+            &self,
+            _top_drv: &DrvPath,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<DryRunPlan> {
+            unreachable!()
+        }
+        async fn prefetch_substitutes(
+            &self,
+            _paths: &[StorePath],
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn load_derivations(&self, _drvs: &[DrvPath]) -> Result<BTreeMap<DrvPath, DrvMeta>> {
+            unreachable!()
+        }
+        async fn run_build(
+            &self,
+            _req: BuildRequest,
+            _tx: mpsc::Sender<WorkerEvent>,
+            _cancel: BuildCancel,
+        ) -> Result<BuildOutcome> {
+            unreachable!()
+        }
+        async fn resolve_out_path(
+            &self,
+            _top_drv: &DrvPath,
+            _out_link: &Path,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<StorePath> {
+            unreachable!()
+        }
+    }
+
+    struct NullUi;
+    impl UiSink for NullUi {
+        fn on_event(&mut self, _event: &UiEvent) {}
+        fn on_snapshot(&mut self, _snapshot: &UiSnapshot) {}
+        fn finish(&mut self) {}
+    }
+
+    let drv = DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-qtbase-6.8.drv");
+    let meta = DrvMeta {
+        drv_path: drv.clone(),
+        name: "qtbase-6.8".into(),
+        pname: "qtbase".into(),
+        version: "6.8".into(),
+        system: "x86_64-linux".into(),
+        builder: "/bin/sh".into(),
+        builder_args: Vec::new(),
+        outputs: BTreeMap::new(),
+        input_drvs: BTreeMap::new(),
+        input_srcs: Vec::new(),
+        env: BTreeMap::new(),
+        is_fod: false,
+        required_system_features: Vec::new(),
+        accelerator: Accelerator::None,
+        has_pgo_markers: false,
+    };
+    let mut metas = BTreeMap::new();
+    metas.insert(drv.clone(), meta);
+    let mut specs = BTreeMap::new();
+    specs.insert(
+        drv.clone(),
+        DagNodeSpec {
+            drv_path: drv.clone(),
+            pkg_key: PkgKey::from("qtbase"),
+            mode: ScheduleMode::Parallel,
+            mode_source: ModeSource::Default,
+            accelerator: Accelerator::None,
+            quiet_host: false,
+            build_kind: BuildKind::BigParallel,
+            is_lightweight: false,
+            manual_min_cores: None,
+            manual_max_cores: None,
+            timing: BuildKind::BigParallel.initial_timing(),
+            max_retries: 2,
+            is_mem_heavy: false,
+            matched_rule: None,
+            est_wall_sec: Some(120.0),
+            explicit_outputs: vec!["out".into()],
+        },
+    );
+    let mut dag = BuildDag::new(std::slice::from_ref(&drv), &metas, specs, Some(&drv), 30)
+        .expect("valid single-node DAG");
+    dag.mark_started(
+        &drv,
+        ActiveBuild {
+            drv_path: drv.clone(),
+            pkg_key: PkgKey::from("qtbase"),
+            mode: ScheduleMode::Parallel,
+            mode_source: ModeSource::Default,
+            accelerator: Accelerator::None,
+            quiet_host: false,
+            force_solo: false,
+            is_mem_heavy: false,
+            is_lightweight: false,
+            assigned_cores: 24,
+            effective_core_footprint: 24,
+            predicted_peak_bytes: 8 * GIB,
+            live_commit_bytes: 2 * GIB,
+            ram_commit_bytes: 2 * GIB,
+            est_wall_sec: 120.0,
+            started_unix: 1_700_000_000,
+            elapsed_sec: 60.0,
+            current_phase: Some("buildPhase".into()),
+            in_safe_tail: false,
+            attempt: 1,
+            concurrent_jobs_start: 1,
+            concurrent_jobs_max: 1,
+            pressure_band_at_start: PressureBand::Green,
+            mem_avail_at_start: 64 * GIB,
+            preempting: false,
+        },
+    )
+    .expect("mark_started");
+
+    let mut trackers = BTreeMap::new();
+    trackers.insert(
+        drv.clone(),
+        RunningBuildTracker::new(TrackerInit {
+            drv_path: drv.clone(),
+            pkg_key: PkgKey::from("qtbase"),
+            child_cancel: BuildCancel::new(),
+            out_link: None,
+            started_unix: 1_700_000_000,
+            started_ms: 1_700_000_000_000,
+            host_threads: 32,
+            slice_oom_kills_at_start: None,
+        }),
+    );
+
+    let (worker_tx, _worker_rx) = mpsc::channel(8);
+    let caps = HostCapabilities {
+        host_threads: 32,
+        online_threads: 32,
+        mem_total_bytes: 128 * GIB,
+        ..Default::default()
+    };
+    let snapshot = SystemSnapshot {
+        timestamp_unix: 1_700_000_060,
+        mem: MemInfo {
+            mem_total_bytes: 128 * GIB,
+            mem_available_bytes: 80 * GIB,
+            ..Default::default()
+        },
+        psi_cpu: Some(PsiMetric {
+            some_avg10: 4.5,
+            ..Default::default()
+        }),
+        user_psi_cpu: Some(PsiMetric {
+            some_avg10: 1.2,
+            ..Default::default()
+        }),
+        system_psi_cpu: Some(PsiMetric {
+            some_avg10: 0.4,
+            ..Default::default()
+        }),
+        non_build_busy_cores: Some(2.25),
+        host_cpu_busy_ratio: Some(0.50),
+        host_threads: 32,
+        ..Default::default()
+    };
+
+    let mut state = RunState {
+        run_id: 1,
+        top_drv: drv.clone(),
+        start_instant: TokioInstant::now(),
+        start_unix: 1_700_000_000,
+        start_unix_ms: 1_700_000_000_000,
+        dag,
+        metas,
+        profiles: BTreeMap::new(),
+        reprobe_keys: BTreeSet::new(),
+        caps: caps.clone(),
+        snapshot,
+        admission: AdmissionController::new(BudgetsConfig::default(), caps),
+        drain: DrainController::new(Default::default()),
+        running_trackers: trackers,
+        task_drvs: BTreeMap::new(),
+        join_set: JoinSet::new(),
+        worker_tx,
+        engine_cancel: BuildCancel::new(),
+        intermediate_gcroots: Vec::new(),
+        top_gcroot: None,
+        top_realized_out_path: None,
+        noticed_profiles: BTreeSet::new(),
+        profile_notices: Vec::new(),
+        telemetry_buffer: Vec::new(),
+        last_telemetry_sec: None,
+        last_exhaustion_warn_sec: None,
+        retry_attempts: 0,
+        preemptions: 0,
+        completed_builds: Vec::new(),
+        shutting_down: false,
+        disk_full_aborted: false,
+        probe_warned: false,
+    };
+
+    let mut engine = SchedulerEngine::new(
+        SchedulerConfig::new(PolicyConfig::default(), ".#test", ActivateAction::Build),
+        Arc::new(DummyBackend),
+        Arc::new(StubProbe::default()),
+        Store::open_in_memory().expect("in-memory store"),
+        Box::new(NullUi),
+    );
+
+    let active_footprint = |s: &RunState| match &s.dag.node(&drv).unwrap().state {
+        NodeState::Running(a) => (a.is_in_safe_tail(), a.active_core_footprint()),
+        other => panic!("expected Running, got {other:?}"),
+    };
+
+    // Entering fixupPhase latches safe tail and reports newly entered safe tail.
+    assert!(engine.handle_worker_event_buffered(
+        WorkerEvent::PhaseChanged {
+            drv_path: drv.clone(),
+            phase: "fixupPhase".into(),
+            elapsed_sec: 61.0,
+        },
+        &mut state,
+    ));
+    assert_eq!(active_footprint(&state), (true, 1));
+
+    // Post-fixup hook (`postPatchMkspecs`) keeps safe tail active without snapping back to 24c.
+    assert!(!engine.handle_worker_event_buffered(
+        WorkerEvent::PhaseChanged {
+            drv_path: drv.clone(),
+            phase: "postPatchMkspecs".into(),
+            elapsed_sec: 63.0,
+        },
+        &mut state,
+    ));
+    assert_eq!(active_footprint(&state), (true, 1));
+
+    // Explicit check phase (`installCheckPhase`) exits safe tail and restores full 24c footprint.
+    assert!(!engine.handle_worker_event_buffered(
+        WorkerEvent::PhaseChanged {
+            drv_path: drv.clone(),
+            phase: "installCheckPhase".into(),
+            elapsed_sec: 65.0,
+        },
+        &mut state,
+    ));
+    assert_eq!(active_footprint(&state), (false, 24));
+
+    // Re-entering distPhase latches safe tail again and triggers dispatch wakeup.
+    assert!(engine.handle_worker_event_buffered(
+        WorkerEvent::PhaseChanged {
+            drv_path: drv.clone(),
+            phase: "distPhase".into(),
+            elapsed_sec: 70.0,
+        },
+        &mut state,
+    ));
+    assert_eq!(active_footprint(&state), (true, 1));
+
+    // Verify CPU/contention telemetry fields are persisted into RunTelemetrySample.
+    state.capture_telemetry_sample(70.0);
+    let sample = state.telemetry_buffer.last().expect("telemetry captured");
+    assert_eq!(sample.psi_cpu_some10, Some(4.5));
+    assert_eq!(sample.user_psi_cpu_some10, Some(1.2));
+    assert_eq!(sample.system_psi_cpu_some10, Some(0.4));
+    assert_eq!(sample.non_build_busy_cores, Some(2.25));
+}
+
+#[test]
+fn compute_effective_cores_keeps_budget_anchored_across_solo_overlap_and_yellow_transitions() {
+    let make_active =
+        |name: &str, mode: ScheduleMode, is_lightweight: bool, cores: u16| ActiveBuild {
+            drv_path: DrvPath::from(format!(
+                "/nix/store/0123456789abcdef0123456789abcdef-{name}-1.0.drv"
+            )),
+            pkg_key: PkgKey::from(name),
+            mode,
+            mode_source: ModeSource::Default,
+            accelerator: Accelerator::None,
+            quiet_host: false,
+            force_solo: false,
+            is_mem_heavy: false,
+            is_lightweight,
+            assigned_cores: cores,
+            effective_core_footprint: cores,
+            predicted_peak_bytes: GIB,
+            live_commit_bytes: GIB,
+            ram_commit_bytes: GIB,
+            est_wall_sec: 60.0,
+            started_unix: 1_700_000_000,
+            elapsed_sec: 10.0,
+            current_phase: Some("buildPhase".into()),
+            in_safe_tail: false,
+            attempt: 1,
+            concurrent_jobs_start: 1,
+            concurrent_jobs_max: 1,
+            pressure_band_at_start: PressureBand::Green,
+            mem_avail_at_start: 80 * GIB,
+            preempting: false,
+        };
+
+    let caps = HostCapabilities {
+        host_threads: 32,
+        online_threads: 32,
+        mem_total_bytes: 128 * GIB,
+        psi_mem_io_available: true,
+        ..Default::default()
+    };
+    let green_admission = AdmissionController::new(BudgetsConfig::default(), caps.clone());
+    assert_eq!(green_admission.band(), PressureBand::Green);
+    assert_eq!(green_admission.core_budget(32), 30);
+    assert_eq!(green_admission.solo_core_budget(32), 32);
+
+    let mut yellow_admission = AdmissionController::new(BudgetsConfig::default(), caps);
+    let yellow_snap = SystemSnapshot {
+        timestamp_unix: 1_700_000_010,
+        mem: MemInfo {
+            mem_total_bytes: 128 * GIB,
+            mem_available_bytes: 80 * GIB,
+            ..Default::default()
+        },
+        psi_memory: PsiMetric {
+            some_avg10: 12.0,
+            ..Default::default()
+        },
+        host_threads: 32,
+        ..Default::default()
+    };
+    yellow_admission.update_pressure(&yellow_snap, 10.0);
+    assert_eq!(yellow_admission.band(), PressureBand::Yellow);
+    assert_eq!(yellow_admission.core_budget(32), 16);
+    assert_eq!(yellow_admission.solo_core_budget(32), 16);
+
+    // 1. Single solo build at 32c in Green (green=30, solo=32) -> (32, 32).
+    let solo_32 = make_active("solo-pkg", ScheduleMode::Parallel, false, 32);
+    assert_eq!(
+        compute_effective_cores(std::slice::from_ref(&solo_32), &green_admission, 32),
+        (32, 32)
+    );
+
+    // 2. Single build at 32c after pressure drops to Yellow (green=16, solo=16) -> (32, 16).
+    assert_eq!(
+        compute_effective_cores(std::slice::from_ref(&solo_32), &yellow_admission, 32),
+        (32, 16)
+    );
+
+    // 3. Concurrent builds with temporary installCheckPhase overlap
+    //    (cores_used=36, green=30, solo=32) -> (36, 30), never inflated to 36 or 32.
+    let mut qt_check = make_active("qtbase", ScheduleMode::Parallel, false, 24);
+    qt_check.update_phase(Some("fixupPhase".into()));
+    qt_check.update_phase(Some("installCheckPhase".into()));
+    let concurrent_12 = make_active("peer-pkg", ScheduleMode::Parallel, false, 12);
+    assert_eq!(
+        compute_effective_cores(&[qt_check, concurrent_12], &green_admission, 32),
+        (36, 30)
+    );
+
+    // 4. Concurrent builds when pressure drops to Yellow (cores_used=30, green=16, solo=16)
+    //    -> (30, 16).
+    let peer_a = make_active("peer-a", ScheduleMode::Parallel, false, 15);
+    let peer_b = make_active("peer-b", ScheduleMode::Parallel, false, 15);
+    assert_eq!(
+        compute_effective_cores(&[peer_a.clone(), peer_b], &yellow_admission, 32),
+        (30, 16)
+    );
+
+    // 5. Single build at 15c <= green=30 -> (15, 30).
+    assert_eq!(
+        compute_effective_cores(&[peer_a], &green_admission, 32),
+        (15, 30)
+    );
+
+    // 6. Fast-lane (Fetch + Lightweight) builds alongside a single 32c solo build
+    //    keep active_compute == 1 -> (32, 32).
+    let fetch_job = make_active("src-tarball", ScheduleMode::Fetch, false, 1);
+    let lightweight_job = make_active("wrap-bin", ScheduleMode::Parallel, true, 1);
+    assert_eq!(
+        compute_effective_cores(&[solo_32, fetch_job, lightweight_job], &green_admission, 32),
+        (32, 32)
+    );
+
+    // Extra guard: single build exceeding solo_budget never stretches denominator past solo_budget,
+    // and idle builds report active budget cleanly.
+    let oversub_solo = make_active("oversub", ScheduleMode::Parallel, false, 36);
+    assert_eq!(
+        compute_effective_cores(&[oversub_solo], &green_admission, 32),
+        (36, 32)
+    );
+    assert_eq!(compute_effective_cores(&[], &green_admission, 32), (0, 30));
+    assert_eq!(compute_effective_cores(&[], &yellow_admission, 32), (0, 16));
+}

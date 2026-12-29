@@ -10,19 +10,14 @@ pub fn oom_retry_mem_multiplier(next_attempt: u8) -> f64 {
 pub struct RetryDecisionInput<'a> {
     pub failure_class: FailureClass,
     pub mode: ScheduleMode,
-    /// Effective host thread count used to scale `safe_retry_cap(T)`.
     pub host_threads: u16,
     /// 1-based attempt number that just failed (1 = initial attempt, 2 = first retry, ...).
     pub failed_attempt: u8,
     /// Maximum retries allowed after attempt 1 (e.g. 2 allows attempts 1, 2, 3).
     pub max_retries: u8,
-    /// Core count used on the failed attempt.
     pub prev_cores: u16,
-    /// Peak number of concurrent active jobs during the failed attempt.
     pub concurrent_jobs: u16,
-    /// Whether a parallel `make` race signature was detected.
     pub parallel_make_race: bool,
-    /// Normalized tail hash of this failure.
     pub tail_hash: Option<&'a str>,
     /// Prior normalized tail hash from either an earlier attempt in this run or a persisted
     /// SQLite `drv_state.last_tail_hash` (e.g. when re-running under `--retry-failed`).
@@ -81,89 +76,109 @@ pub fn decide_retry(input: &RetryDecisionInput<'_>) -> RetryDecision {
             }
         }
         FailureClass::TransientFlaky => {
-            if retries_used >= input.max_retries {
-                return RetryDecision::FailPermanent {
-                    reason: "transient/flaky retry budget exhausted",
-                };
-            }
-            let next_attempt = failed_attempt.saturating_add(1);
-            if input.mode == ScheduleMode::Fetch {
-                return RetryDecision::Retry {
-                    next_attempt,
-                    next_cores: 1,
-                    force_solo: false,
-                    mem_multiplier: 1.0,
-                    reason: "fetch transient network retry at 1 core",
-                };
-            }
-            if input.mode == ScheduleMode::Serial {
-                return RetryDecision::Retry {
-                    next_attempt,
-                    next_cores: 1,
-                    force_solo: true,
-                    mem_multiplier: 1.0,
-                    reason: "serial transient/flaky retry solo at 1 core",
-                };
-            }
-            let final_attempt = input.max_retries.saturating_add(1);
-            let (next_cores, reason) = if input.parallel_make_race {
-                (1, "parallel make race retry solo at 1 core")
-            } else if next_attempt == 2 {
-                (
-                    prev_cores.min(cap),
-                    "transient/flaky retry solo within safe retry cap",
-                )
-            } else if next_attempt >= final_attempt {
-                (1, "transient/flaky final retry solo at 1 core")
-            } else {
-                (
-                    (prev_cores / 2).max(1).min(cap),
-                    "transient/flaky retry solo with reduced cores",
-                )
-            };
-            RetryDecision::Retry {
-                next_attempt,
-                next_cores,
-                force_solo: true,
-                mem_multiplier: 1.0,
-                reason,
-            }
+            decide_transient_retry(input, failed_attempt, prev_cores, retries_used, cap)
         }
         FailureClass::Unknown => {
-            // Stop immediately if a previous run or prior attempt produced the exact same
-            // normalized failure tail, even before spending the single unknown retry.
-            if let (Some(curr), Some(prev)) = (input.tail_hash, input.prev_tail_hash)
-                && curr == prev
-            {
-                return RetryDecision::FailPermanent {
-                    reason: "unknown failure repeated with identical normalized tail hash",
-                };
-            }
-            let allowed_retries = input.max_retries.min(1);
-            if retries_used >= allowed_retries {
-                return RetryDecision::FailPermanent {
-                    reason: "unknown failure retry budget exhausted",
-                };
-            }
-            let was_concurrent = input.concurrent_jobs > 1 || prev_cores > cap;
-            if !was_concurrent {
-                return RetryDecision::FailPermanent {
-                    reason: "unknown failure already ran solo within safe retry cap",
-                };
-            }
-            let next_cores = if input.mode.is_single_core() {
-                1
-            } else {
-                prev_cores.min(cap)
-            };
-            RetryDecision::Retry {
-                next_attempt: failed_attempt.saturating_add(1),
-                next_cores,
-                force_solo: true,
-                mem_multiplier: 1.0,
-                reason: "unknown concurrent failure single solo retry",
-            }
+            decide_unknown_retry(input, failed_attempt, prev_cores, retries_used, cap)
         }
+    }
+}
+
+fn decide_transient_retry(
+    input: &RetryDecisionInput<'_>,
+    failed_attempt: u8,
+    prev_cores: u16,
+    retries_used: u8,
+    cap: u16,
+) -> RetryDecision {
+    if retries_used >= input.max_retries {
+        return RetryDecision::FailPermanent {
+            reason: "transient/flaky retry budget exhausted",
+        };
+    }
+    let next_attempt = failed_attempt.saturating_add(1);
+    if input.mode == ScheduleMode::Fetch {
+        return RetryDecision::Retry {
+            next_attempt,
+            next_cores: 1,
+            force_solo: false,
+            mem_multiplier: 1.0,
+            reason: "fetch transient network retry at 1 core",
+        };
+    }
+    if input.mode == ScheduleMode::Serial {
+        return RetryDecision::Retry {
+            next_attempt,
+            next_cores: 1,
+            force_solo: true,
+            mem_multiplier: 1.0,
+            reason: "serial transient/flaky retry solo at 1 core",
+        };
+    }
+    let final_attempt = input.max_retries.saturating_add(1);
+    let (next_cores, reason) = if input.parallel_make_race {
+        (1, "parallel make race retry solo at 1 core")
+    } else if next_attempt == 2 {
+        (
+            prev_cores.min(cap),
+            "transient/flaky retry solo within safe retry cap",
+        )
+    } else if next_attempt >= final_attempt {
+        (1, "transient/flaky final retry solo at 1 core")
+    } else {
+        (
+            (prev_cores / 2).max(1).min(cap),
+            "transient/flaky retry solo with reduced cores",
+        )
+    };
+    RetryDecision::Retry {
+        next_attempt,
+        next_cores,
+        force_solo: true,
+        mem_multiplier: 1.0,
+        reason,
+    }
+}
+
+fn decide_unknown_retry(
+    input: &RetryDecisionInput<'_>,
+    failed_attempt: u8,
+    prev_cores: u16,
+    retries_used: u8,
+    cap: u16,
+) -> RetryDecision {
+    // Stop immediately if a previous run or prior attempt produced the exact same
+    // normalized failure tail, even before spending the single unknown retry.
+    if let (Some(curr), Some(prev)) = (input.tail_hash, input.prev_tail_hash)
+        && curr == prev
+    {
+        return RetryDecision::FailPermanent {
+            reason: "unknown failure repeated with identical normalized tail hash",
+        };
+    }
+    let allowed_retries = input.max_retries.min(1);
+    if retries_used >= allowed_retries {
+        return RetryDecision::FailPermanent {
+            reason: "unknown failure retry budget exhausted",
+        };
+    }
+    let was_concurrent = input.concurrent_jobs > 1 || prev_cores > cap;
+    if !was_concurrent {
+        return RetryDecision::FailPermanent {
+            reason: "unknown failure already ran solo within safe retry cap",
+        };
+    }
+    let next_cores = if input.mode.is_single_core() {
+        1
+    } else {
+        prev_cores.min(cap)
+    };
+    RetryDecision::Retry {
+        next_attempt: failed_attempt.saturating_add(1),
+        next_cores,
+        force_solo: true,
+        mem_multiplier: 1.0,
+        reason: "unknown concurrent failure single solo retry",
     }
 }
 
