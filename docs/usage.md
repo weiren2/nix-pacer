@@ -2,6 +2,8 @@
 
 This guide covers setting up `pacer` on NixOS, configuring policies and scheduling rules, running day-to-day builds and activations, inspecting failure logs and Perfetto traces, reading learned timing/memory profiles, sharing profiles across a fleet, and diagnosing host capabilities with `pacer doctor`.
 
+For scheduler internals, cgroup v2 telemetry, and SQLite Schema v1 persistence, see [Architecture & Design](architecture.md). For scheduling rationale and the exact mathematical specification, see [Design Decisions & Algorithms](algorithms.md).
+
 ---
 
 ## 1. Prerequisites
@@ -114,6 +116,8 @@ If you run `pacer` without the NixOS module (or want to test an alternate policy
 ```
 
 ### Understanding Scheduling Modes & Fast Lanes
+
+**Why behavioral modes instead of size classes?** Notice that `programs.pacer.rules` has no `small` or `heavy` mode: whether a package is memory-heavy depends on the current machine's RAM and is computed live from learned profiles rather than baked into rules. Behavioral modes capture only *how* a derivation executes across any host, keeping your declarative rules portable across laptops, desktops, and build servers.
 
 Every derivation is assigned one behavioral mode—resolved in strict precedence **`Manual` > `Empirical` > `Heuristic` > `Default`**—alongside a static `BuildKind` (`fetch`, `lightweight`, `single-core`, `low-parallel`, `standard`, `parallel-tooling`, `big-parallel`, `cuda`, `rocm`, `exclusive-pgo`):
 
@@ -263,25 +267,29 @@ pacer: run #42 finished [partial_failed] in 14m22s
   trace   : pacer trace 42
 ```
 
-### Saved Failure Logs & Retention
+### Saved Failure Logs
 
 Whenever a build attempt fails (whether permanently or before a retry), `pacer` writes a self-contained failure log to **`$XDG_STATE_HOME/pacer/logs/`** (default `~/.local/state/pacer/logs/`, or `<dir-of-state-db>/logs/` when `--state-db` is set):
 
 - **Filename format**: `run-<run_id>-<sanitized_pkg_key>-<drv_hash8>-a<attempt>.log`
 - **Contents**: structured metadata header (`drv`, `pkg_key`, `attempt`, `cores`, `phase`, `exit_code`, `failure_class`, `oom_source`, `timestamp`) followed by up to 256 KiB of the build's buffered log tail.
 - **Best-effort write**: if disk space is exhausted (`ENOSPC`) or the directory cannot be written, `pacer` continues cleanly and falls back to printing `nix log <drv>`.
-- **Durable active-run GC roots (`$XDG_STATE_HOME/pacer/gcroots/`)**: During `build`, `switch`, `test`, and `boot`, `pacer` holds indirect GC root symlinks (`gcroot-<pid>-<seq>`) under `<state_dir>/gcroots/` covering the evaluated top-level `.drv` (protecting all unbuilt transitive `.drv`s and `inputSrcs`), prefetched binary substitutes, realized intermediate build outputs, and the final closure through activation. Storing roots alongside `state.db` instead of `$XDG_RUNTIME_DIR` keeps detached builds protected even if an SSH session logs out without linger, and all active roots are unlinked cleanly when `pacer` exits. If a derivation still vanishes mid-run (for example due to manual store modification), `pacer` classifies it as `store_path_missing`, halts without pointless retries, and records `interrupted` rather than `failed_permanent` so re-running `pacer` recovers cleanly without `--retry-failed`.
-- **Automatic pruning on startup**: each new build run automatically prunes:
-  - Failure `.log` files older than **30 days** or beyond the newest **100** files.
+- **Failure-log retention**: startup maintenance automatically removes `.log` files older than **30 days** or beyond the newest **100** files.
+
+### Active-Run GC Roots & Retention
+
+- **Durable active-run GC roots (`$XDG_STATE_HOME/pacer/gcroots/`)**: During `build`, `switch`, `test`, and `boot`, `pacer` holds indirect GC root symlinks (`gcroot-<pid>-<seq>`) under `<state_dir>/gcroots/` covering the evaluated top-level `.drv` (protecting all unbuilt transitive `.drv`s and `inputSrcs`), prefetched binary substitutes, realized intermediate build outputs, and the final closure through activation. Storing roots alongside `state.db` instead of `$XDG_RUNTIME_DIR` keeps detached builds protected even if an SSH session logs out without linger, and all active roots are unlinked cleanly when `pacer` exits.
+- **Vanished-derivation recovery (`aborted_store_path_missing`)**: If a derivation still vanishes mid-run (for example due to manual store modification), `pacer` classifies the failure as `store_path_missing`, halts scheduling with run outcome `aborted_store_path_missing` (cancelling in-flight siblings cleanly without pointless retries), and records `interrupted` in `drv_state` rather than `failed_permanent` so re-running `pacer` recovers cleanly without `--retry-failed`.
+- **SQLite & stale-root startup retention**: Each new build run automatically prunes:
+  - Stale dead-PID GC-root symlinks (`gcroot-<pid>-*`) left behind by crashed processes in `<state_dir>/gcroots/` (as well as legacy `$XDG_RUNTIME_DIR/pacer`).
   - Per-run time-series rows (`run_telemetry`) for runs older than **30 days** or beyond the newest **20** runs.
   - Raw `build_samples` older than **180 days** while always preserving at least the newest **24** samples per `pkg_key`.
-  - Stale dead-PID GC-root symlinks (`gcroot-<pid>-*`) left behind by crashed processes in `<state_dir>/gcroots/` (as well as legacy `$XDG_RUNTIME_DIR/pacer`).
 
 ---
 
 ## 5. Timeline Tracing (`pacer trace`)
 
-During every run, `pacer` records sub-second build timestamps, ordered Nix phase timelines, peak active cores, and 1-second host telemetry snapshots into SQLite. `pacer trace` exports any recorded run as a Perfetto / Chrome Trace Event JSON file (`pacer-trace/v1`):
+During every run, `pacer` records sub-second build timestamps (`started_ms`, `finished_ms`), ordered Nix phase timelines, peak active cores, I/O totals, and 1-second host telemetry snapshots into SQLite. `pacer trace` exports any recorded run as a Perfetto / Chrome Trace Event JSON file (`pacer-trace/v1`):
 
 ```sh
 # Export the most recent run to a file
@@ -310,11 +318,10 @@ pacer trace | jq '.metadata'
 
 Each trace contains:
 
-- **Builds process (`Worker 1..N` lanes)**: non-overlapping duration spans color-coded by outcome (`succeeded`, `failed`, `oom`, `preempted`); clicking any span reveals `drv`, `cores`, `peak_active_cores` (when observed), `mode`, `peak_ram_mib`, `peak_swap_bytes`, `retry_count`, `failure_class`, `oom_source`, and `log_path`.
+- **Builds process (`Worker 1..N` lanes)**: non-overlapping duration spans color-coded by outcome (`succeeded`, `failed`, `oom`, `preempted`); clicking any span reveals `drv`, `cores`, `mode`, `mode_source`, `attribution_source` (`cgroup_v2`, `proc_solo`, or `log_only`), `peak_active_cores` (when observed), `peak_ram_mib`, `peak_swap_bytes`, `io_read_bytes` and `io_write_bytes` (when recorded), `retry_count`, `failure_class`, `failed_phase`, `oom_source`, and `log_path`.
 - **Nested Nix phase slices**: ordered spans (`unpackPhase`, `configurePhase`, `buildPhase`, `checkPhase`, `installPhase`, `fixupPhase`, ...) nested directly inside each build bar.
-- **System Telemetry counter tracks**: `Active Jobs`, `Cores` (`cores_used` vs. `core_budget`), `Memory (MiB)` (`mem_avail`, `effective_ram`, `admit_budget`), `ZFS ARC (MiB)` (on ZFS hosts), `Swap (MiB)` (`disk_swap_used`, `zram_used`), `PSI (%)` (`psi_mem_some10`, `psi_mem_full10`, and `psi_io_full10` — preferring cgroup-scoped `build_io_psi` when available, falling back to global `/proc/pressure/io`), `CPU Busy (%)`, `CPU PSI (%)` (`psi_cpu_some10`, `user_psi_cpu_some10`, and `system_psi_cpu_some10` when a dedicated build slice is active), and `Non-Build Busy Cores` (`non_build_busy_cores`). Optional tracks and series appear only when sampled with finite values on the host.
+- **System Telemetry counter tracks**: `Active Jobs`, `Cores` (`cores_used` vs. `core_budget`), `Memory (MiB)` (`mem_avail_mib`, `effective_ram_mib`, `admit_budget_mib`), `ZFS ARC (MiB)` (`arc_size_mib`, `arc_reclaim_mib`, on ZFS hosts), `Swap (MiB)` (`disk_swap_used_mib`, `zram_used_mib`), `PSI (%)` (`psi_mem_some10`, `psi_mem_full10`, and `psi_io_full10` — preferring cgroup-scoped `build_io_psi` when available, falling back to global `/proc/pressure/io`), `CPU Busy (%)` (`cpu_busy_pct`), `CPU PSI (%)` (`psi_cpu_some10`, `user_psi_cpu_some10`, and `system_psi_cpu_some10` when a dedicated build slice is active), and `Non-Build Busy Cores` (`non_build_busy_cores`). Optional tracks and series appear only when sampled with finite values on the host, and runs without periodic telemetry samples still export build spans cleanly.
 - **Event markers**: instant markers for `Pressure` band transitions, `Retry #N`, `OOM`, `Preempted`, and `Failed` events.
-- **Fallback span synthesis**: runs recorded without sub-second timestamps or periodic telemetry samples still export cleanly with synthesized `[finished_at - wall_sec, finished_at]` build spans.
 
 ---
 
@@ -341,7 +348,7 @@ pacer profile inspect python3-torch+cuda
 | --- | --- |
 | `PKG_KEY` | Normalized, version-independent package key. |
 | `MODE(SRC)` | Effective scheduling mode and source (`man`, `emp`, `heu`, `def`). |
-| `N` | Number of non-preempted samples in the rolling window (up to 12). |
+| `N` | Number of profile-eligible samples (non-preempted, excluding environmental aborts `disk_full` and `store_path_missing`) in the rolling window (up to 12). |
 | `EST_WALL` | Predicted wall-clock duration at the package's reference tested core count. |
 | `SERIAL` | Learned non-parallel serial time ($`t_{\mathrm{serial}}`$). |
 | `PAR_WORK` | Learned total parallel CPU work ($`w_{\mathrm{par}}`$). |
@@ -352,7 +359,7 @@ pacer profile inspect python3-torch+cuda
 | `OVERSUB` | Max `peak_pids / assigned_cores` ratio (`!` indicates an oversubscriber). |
 | `FLAKY%` / `OOM%` | Episode flaky-retry and OOM kill rates across the rolling window. |
 
-`pacer profile inspect <pkg_key> --history` expands this view with `Serial time`, `Parallel work`, `Est wall`, `Peak active`, `Max useful cores`, `60%-eff cores`, average phase durations, detected flags, and a per-sample history table including `PEAK_C`.
+`pacer profile inspect <pkg_key> --history` expands this view with `Serial time`, `Parallel work`, `Est wall`, `Peak active`, `Max useful cores`, `60%-eff cores`, average phase durations, detected flags, and a per-sample history table (`VERSION`, `MODE`, `CORES`, `PEAK_C`, `WALL`, `PEAK_MEM`, `SWAP`, `PIDS`, `SOURCE`, `STATUS`). `SOURCE` shows `attribution_source` (`cgroup_v2`, `proc_solo`, or `log_only`), and failed rows display their uppercase failure class (for example `DISK_FULL`, `STORE_PATH_MISSING`, or `DETERMINISTIC_COMPILE`) instead of a generic `FAIL`—including environmental aborts, which remain visible in `--history` even though they are excluded from profile aggregation.
 
 ### Generating Declarative Rules (`profile suggest`)
 
@@ -388,7 +395,7 @@ cat fleet-profiles.json | pacer profile import - --strategy merge
 ```
 
 **What gets exported (`pacer-profile-bundle/v2`)**:
-- Aggregated `profiles` plus up to the latest `12` non-preempted `samples` per `pkg_key` (including `peak_active_cores`).
+- Aggregated `profiles` plus up to the latest `12` profile-eligible `samples` per `pkg_key` (non-preempted and excluding environmental aborts `disk_full` and `store_path_missing`, including `peak_active_cores`).
 - **Host-scrubbed by design**: `sample_id`, `run_id`, and `log_path` are stripped, and `nixos-system-*` profiles are excluded by default when no `--pkg` globs are provided so local machine hostnames are never leaked accidentally (opt in explicitly with `--pkg "nixos-system-*"` if ever needed).
 - Including rolling-window samples ensures that subsequent local builds **preserve and merge** with imported history rather than overwriting an imported profile with a single new sample, and lets `profile import` recompute profiles atomically on the target host.
 
