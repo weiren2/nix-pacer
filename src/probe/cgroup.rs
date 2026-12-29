@@ -549,31 +549,26 @@ pub fn journal_line_matches_drv_oom(line: &str, drv_hash: &str) -> bool {
         || lower.contains("killed process")
 }
 
-/// Reads and parses `io.pressure` from a cgroup v2 directory if present and readable.
 pub fn read_cgroup_io_psi(dir: &Path) -> Option<PsiMetric> {
     let raw = fs::read_to_string(dir.join("io.pressure")).ok()?;
     parse_psi(&raw).ok()
 }
 
-/// Reads and parses `cpu.pressure` from a cgroup v2 directory if present and readable.
 pub fn read_cgroup_cpu_psi(dir: &Path) -> Option<PsiMetric> {
     let raw = fs::read_to_string(dir.join("cpu.pressure")).ok()?;
     parse_psi(&raw).ok()
 }
 
-/// Reads `usage_usec` from `<dir>/cpu.stat` if present and readable.
 pub fn read_cgroup_cpu_usage_usec(dir: &Path) -> Option<u64> {
     let raw = fs::read_to_string(dir.join("cpu.stat")).ok()?;
     parse_cgroup_cpu_usage_usec(&raw)
 }
 
-/// Reads `cpu.weight` from a cgroup v2 directory if present and valid (`1..=10000`).
 pub fn read_cgroup_cpu_weight(dir: &Path) -> Option<u64> {
     let raw = fs::read_to_string(dir.join("cpu.weight")).ok()?;
     parse_cgroup_cpu_weight(&raw)
 }
 
-/// Reads `io.weight` from a cgroup v2 directory if present and valid (`1..=10000`).
 pub fn read_cgroup_io_weight(dir: &Path) -> Option<u64> {
     let raw = fs::read_to_string(dir.join("io.weight")).ok()?;
     parse_cgroup_io_weight(&raw)
@@ -600,7 +595,6 @@ pub enum CgroupPopulation {
     Unknown,
 }
 
-/// Parses `populated <0|1>` from cgroup v2 `cgroup.events`.
 pub fn parse_cgroup_events_populated(raw: &str) -> Option<bool> {
     for line in raw.lines() {
         let mut parts = line.split_whitespace();

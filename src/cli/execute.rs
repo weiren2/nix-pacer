@@ -59,6 +59,8 @@ pub(crate) async fn cmd_execute(
         probe_host_capabilities(probe.as_ref(), backend.as_ref(), BuildCancel::new()).await;
     policy.validate_for_host(startup_caps.host_threads.max(1))?;
 
+    // Sweep only once `RunLock` is held: no other pacer run on this state dir can then be creating
+    // or relying on `gcroot-*` links, so every dead-PID link found is truly orphaned.
     let _run_lock = RunLock::acquire(&state_dir, &target.flake_ref)?;
     let gcroot_dir = default_gcroot_dir(&state_dir);
     let mut swept_gcroots = sweep_stale_gcroots(&gcroot_dir);
@@ -87,61 +89,47 @@ pub(crate) async fn cmd_execute(
 
     // Pin `top_drv` (the `.drv` file itself) immediately after evaluation so concurrent Nix GC
     // cannot reap unbuilt transitive `.drv` files or `inputSrcs` mid-run.
-    let (top_drv, _top_drv_gcroot) = match eval_and_pin_toplevel(
-        backend.as_ref(),
-        &target.flake_ref,
-        &gcroot_dir,
-        &extra_args,
-        cancel.clone(),
-    )
-    .await
-    {
-        Ok(pinned) => pinned,
-        Err(err) => {
-            if let Some(code) = interrupted_exit_code(&signal_handle, &cancel) {
-                return Ok(code);
-            }
-            return Err(err);
-        }
-    };
-    let dry_run = match backend
-        .dry_run_plan(&top_drv, &extra_args, cancel.clone())
-        .await
-    {
-        Ok(plan) => plan,
-        Err(err) => {
-            if let Some(code) = interrupted_exit_code(&signal_handle, &cancel) {
-                return Ok(code);
-            }
-            return Err(err);
-        }
-    };
+    let (top_drv, _top_drv_gcroot) = ok_or_interrupted!(
+        eval_and_pin_toplevel(
+            backend.as_ref(),
+            &target.flake_ref,
+            &gcroot_dir,
+            &extra_args,
+            cancel.clone(),
+        )
+        .await,
+        &signal_handle,
+        &cancel
+    );
+    let dry_run = ok_or_interrupted!(
+        backend
+            .dry_run_plan(&top_drv, &extra_args, cancel.clone())
+            .await,
+        &signal_handle,
+        &cancel
+    );
 
     let _prefetch_gcroots: Vec<GcRootGuard> = if !dry_run.to_fetch.is_empty() {
         eprintln!(
             "pacer: pre-fetching {} substitute path(s)...",
             dry_run.to_fetch.len()
         );
-        match backend
-            .prefetch_substitutes(
-                &dry_run.to_fetch,
-                Some(&gcroot_dir),
-                &extra_args,
-                cancel.clone(),
-            )
-            .await
-        {
-            Ok(links) => links
-                .into_iter()
-                .map(GcRootGuard::from_existing_link)
-                .collect(),
-            Err(err) => {
-                if let Some(code) = interrupted_exit_code(&signal_handle, &cancel) {
-                    return Ok(code);
-                }
-                return Err(err);
-            }
-        }
+        let links = ok_or_interrupted!(
+            backend
+                .prefetch_substitutes(
+                    &dry_run.to_fetch,
+                    Some(&gcroot_dir),
+                    &extra_args,
+                    cancel.clone(),
+                )
+                .await,
+            &signal_handle,
+            &cancel
+        );
+        links
+            .into_iter()
+            .map(GcRootGuard::from_existing_link)
+            .collect()
     } else {
         Vec::new()
     };
@@ -176,7 +164,9 @@ pub(crate) async fn cmd_execute(
         eprint!("{}", format_run_summary(&result, dry_run.to_fetch.len()));
     } else if matches!(
         result.outcome,
-        RunOutcome::PartialFailed | RunOutcome::AbortedDiskFull
+        RunOutcome::PartialFailed
+            | RunOutcome::AbortedDiskFull
+            | RunOutcome::AbortedStorePathMissing
     ) {
         print_failure_summary(&result);
     }
@@ -188,7 +178,9 @@ pub(crate) async fn cmd_execute(
 
     match result.outcome {
         RunOutcome::Interrupted => return Ok(ExitCode::from(130)),
-        RunOutcome::PartialFailed | RunOutcome::AbortedDiskFull => {
+        RunOutcome::PartialFailed
+        | RunOutcome::AbortedDiskFull
+        | RunOutcome::AbortedStorePathMissing => {
             return Ok(ExitCode::FAILURE);
         }
         RunOutcome::Succeeded => {}
@@ -215,18 +207,13 @@ pub(crate) async fn cmd_execute(
                 })?;
                 let link_path = allocate_link_path(&gcroot_dir);
                 let gcroot = GcRootGuard::from_existing_link(link_path.clone());
-                let out_path = match backend
-                    .resolve_out_path(&top_drv, &link_path, &extra_args, cancel.clone())
-                    .await
-                {
-                    Ok(p) => p,
-                    Err(err) => {
-                        if let Some(code) = interrupted_exit_code(&signal_handle, &cancel) {
-                            return Ok(code);
-                        }
-                        return Err(err);
-                    }
-                };
+                let out_path = ok_or_interrupted!(
+                    backend
+                        .resolve_out_path(&top_drv, &link_path, &extra_args, cancel.clone())
+                        .await,
+                    &signal_handle,
+                    &cancel
+                );
                 (gcroot, out_path)
             }
         };

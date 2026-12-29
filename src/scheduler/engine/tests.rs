@@ -334,7 +334,6 @@ fn mid_run_profile_refreshes_candidate_timing_and_preserves_downstream_work() {
         last_oom_host_mem_bytes: None,
         confidence: 0.33,
         builds_since_mode_change: 0,
-        last_mode_change_at: None,
         updated_at: 1_700_000_000,
     };
 
@@ -491,10 +490,8 @@ fn phase_transitions_persist_safe_tail_across_post_fixup_hooks_and_restore_on_in
             current_phase: Some("buildPhase".into()),
             in_safe_tail: false,
             attempt: 1,
-            concurrent_jobs_start: 1,
             concurrent_jobs_max: 1,
             pressure_band_at_start: PressureBand::Green,
-            mem_avail_at_start: 64 * GIB,
             preempting: false,
         },
     )
@@ -674,10 +671,8 @@ fn compute_effective_cores_keeps_budget_anchored_across_solo_overlap_and_yellow_
             current_phase: Some("buildPhase".into()),
             in_safe_tail: false,
             attempt: 1,
-            concurrent_jobs_start: 1,
             concurrent_jobs_max: 1,
             pressure_band_at_start: PressureBand::Green,
-            mem_avail_at_start: 80 * GIB,
             preempting: false,
         };
 

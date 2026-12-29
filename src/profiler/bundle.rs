@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::profiler::aggregator::{ROLLING_WINDOW, aggregate_profile};
 use crate::store::db::Store;
-use crate::types::{BuildSample, EnumParseError, FailureClass, PkgKey, PkgProfile};
+use crate::types::{BuildSample, EnumParseError, PkgKey, PkgProfile};
 
 pub const PROFILE_BUNDLE_SCHEMA_VERSION: &str = "pacer-profile-bundle/v2";
 
@@ -266,14 +266,6 @@ struct GroupedBundlePackage<'a> {
     samples: Vec<BuildSample>,
 }
 
-fn is_profile_sample(sample: &BuildSample) -> bool {
-    !sample.preempted
-        && !matches!(
-            sample.failure_class,
-            Some(FailureClass::DiskFull | FailureClass::StorePathMissing)
-        )
-}
-
 fn group_bundle_by_pkg(bundle: &ProfileBundle) -> BTreeMap<PkgKey, GroupedBundlePackage<'_>> {
     let mut grouped: BTreeMap<PkgKey, GroupedBundlePackage<'_>> = BTreeMap::new();
 
@@ -288,7 +280,7 @@ fn group_bundle_by_pkg(bundle: &ProfileBundle) -> BTreeMap<PkgKey, GroupedBundle
     }
 
     for sample in &bundle.samples {
-        if !is_profile_sample(sample) {
+        if !sample.is_profile_eligible() {
             continue;
         }
         let mut clean = sample.clone();
@@ -342,7 +334,10 @@ fn plan_package_import(
     existing_profile: Option<&PkgProfile>,
     existing_samples: &[BuildSample],
 ) -> PackageImportPlan {
-    let has_local = existing_profile.is_some() || existing_samples.iter().any(is_profile_sample);
+    let has_local = existing_profile.is_some()
+        || existing_samples
+            .iter()
+            .any(BuildSample::is_profile_eligible);
 
     match strategy {
         ImportStrategy::PreferLocal => {
@@ -552,8 +547,8 @@ pub fn format_import_summary(summary: &ImportSummary, strategy: ImportStrategy) 
 mod tests {
     use super::*;
     use crate::types::{
-        AttributionSource, DrvPath, GIB, ModeSource, OomAttributionSource, PressureBand,
-        ScheduleMode, TelemetryCompleteness,
+        AttributionSource, DrvPath, FailureClass, GIB, ModeSource, OomAttributionSource,
+        PressureBand, ScheduleMode, TelemetryCompleteness,
     };
 
     fn sample_for(
@@ -575,7 +570,6 @@ mod tests {
             assigned_mode: ScheduleMode::Parallel,
             mode_source: ModeSource::Default,
             assigned_cores: cores,
-            concurrent_jobs_start: 1,
             concurrent_jobs_max: 1,
             wall_sec: 120.0,
             phase_durations_json: r#"{"buildPhase":110.0}"#.to_owned(),
@@ -583,7 +577,6 @@ mod tests {
             cpu_user_sec: Some(110.0 * f64::from(cores) * 0.8),
             cpu_sys_sec: Some(5.0),
             build_phase_cpu_sec: Some(110.0 * f64::from(cores) * 0.8),
-            peak_anon_commit_bytes: Some(peak_gib * GIB),
             peak_total_mem_bytes: Some(peak_gib * GIB),
             cgroup_memory_peak_bytes: Some((peak_gib + 1) * GIB),
             peak_swap_bytes: Some(0),
@@ -602,12 +595,11 @@ mod tests {
             retry_count: 0,
             flaky_pass: false,
             pressure_band_at_start: PressureBand::Green,
-            mem_avail_at_start: Some(64 * GIB),
             host_mem_total_bytes: Some(128 * GIB),
             host_threads: Some(32),
             finished_at,
-            started_ms: Some((finished_at - 120) * 1000),
-            finished_ms: Some(finished_at * 1000),
+            started_ms: (finished_at - 120) * 1000,
+            finished_ms: finished_at * 1000,
             phase_timeline_json: None,
             log_path: Some("/home/alice/.local/state/pacer/logs/run-99-secret.log".into()),
             peak_active_cores: Some(f64::from(cores) * 0.90),

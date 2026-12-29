@@ -404,10 +404,8 @@ fn build_active_record(
         current_phase: None,
         in_safe_tail: false,
         attempt: node.next_attempt(),
-        concurrent_jobs_start: new_concurrency,
         concurrent_jobs_max: new_concurrency,
         pressure_band_at_start: state.admission.band(),
-        mem_avail_at_start: state.snapshot.mem.mem_available_bytes,
         preempting: false,
     }
 }

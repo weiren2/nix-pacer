@@ -16,7 +16,7 @@ use crate::types::{BuildCancel, NixBackend, NodeState, PkgProfile, ScheduleMode}
 use crate::ui::{UiMode, collect_plan_badges, format_bytes, format_duration, truncate_chars};
 
 use super::args::PlanArgs;
-use super::{interrupted_exit_code, probe_host_capabilities, resolve_db_and_state_dir};
+use super::{probe_host_capabilities, resolve_db_and_state_dir};
 
 #[derive(Serialize)]
 struct PlanNodeJson {
@@ -71,30 +71,20 @@ pub(crate) async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
     let caps = probe_host_capabilities(probe.as_ref(), &backend, cancel.child_token()).await;
     policy.validate_for_host(caps.host_threads.max(1))?;
 
-    let top_drv = match backend
-        .eval_toplevel(&target.flake_ref, &extra_args, cancel.clone())
-        .await
-    {
-        Ok(drv) => drv,
-        Err(err) => {
-            if let Some(code) = interrupted_exit_code(&signal_handle, &cancel) {
-                return Ok(code);
-            }
-            return Err(err);
-        }
-    };
-    let dry_run = match backend
-        .dry_run_plan(&top_drv, &extra_args, cancel.clone())
-        .await
-    {
-        Ok(plan) => plan,
-        Err(err) => {
-            if let Some(code) = interrupted_exit_code(&signal_handle, &cancel) {
-                return Ok(code);
-            }
-            return Err(err);
-        }
-    };
+    let top_drv = ok_or_interrupted!(
+        backend
+            .eval_toplevel(&target.flake_ref, &extra_args, cancel.clone())
+            .await,
+        &signal_handle,
+        &cancel
+    );
+    let dry_run = ok_or_interrupted!(
+        backend
+            .dry_run_plan(&top_drv, &extra_args, cancel.clone())
+            .await,
+        &signal_handle,
+        &cancel
+    );
     let metas = backend.load_derivations(&dry_run.to_build).await?;
     let planned = build_planned_dag(
         &dry_run,
@@ -394,7 +384,6 @@ mod tests {
             last_oom_host_mem_bytes: last_oom.map(|_| 128 * GIB),
             confidence: 0.85,
             builds_since_mode_change: 4,
-            last_mode_change_at: None,
             updated_at: 1_750_000_000,
         };
         let cap = |node: &DagNode, prof: Option<&PkgProfile>, auto_apply: bool| {

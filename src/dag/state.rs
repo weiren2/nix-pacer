@@ -262,10 +262,8 @@ mod tests {
             current_phase: Some("buildPhase".into()),
             in_safe_tail: false,
             attempt: 1,
-            concurrent_jobs_start: 1,
             concurrent_jobs_max: 1,
             pressure_band_at_start: PressureBand::Green,
-            mem_avail_at_start: 64 * 1024,
             preempting: false,
         }
     }

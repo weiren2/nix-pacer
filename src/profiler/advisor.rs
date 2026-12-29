@@ -12,7 +12,7 @@ use crate::types::{
     Accelerator, BuildSample, BuildTiming, CoreSpec, DetectedFlags, EnumParseError, ModeSource,
     PkgKey, PkgProfile, ScheduleMode,
 };
-use crate::ui::{format_bytes, format_duration};
+use crate::ui::{format_bytes, format_duration, truncate_chars};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -271,7 +271,7 @@ pub fn format_report(
         let _ = writeln!(
             out,
             "{:<pkg_width$}  {:<15}  {:>3}  {:>8}  {:>8}  {:>8}  {:>6}  {:>5}  {:>10}  {:>18}  {:>7}  {:>5.0}%  {:>4.0}%",
-            truncate(r.pkg_key.as_str(), pkg_width),
+            truncate_chars(r.pkg_key.as_str(), pkg_width),
             mode_col,
             r.sample_count,
             format_duration(r.est_wall_sec),
@@ -486,25 +486,26 @@ fn write_inspect_history(out: &mut String, samples: &[BuildSample]) {
     let _ = writeln!(out, "\nRecent Samples:");
     let _ = writeln!(
         out,
-        "  {:<12}  {:<10}  {:>5}  {:>6}  {:>8}  {:>10}  {:>8}  {:>5}  STATUS",
-        "VERSION", "MODE", "CORES", "PEAK_C", "WALL", "PEAK_MEM", "SWAP", "PIDS"
+        "  {:<12}  {:<10}  {:>5}  {:>6}  {:>8}  {:>10}  {:>8}  {:>5}  {:<9}  STATUS",
+        "VERSION", "MODE", "CORES", "PEAK_C", "WALL", "PEAK_MEM", "SWAP", "PIDS", "SOURCE"
     );
     for s in samples {
         let status = if s.oom_killed {
-            "OOM"
+            "OOM".to_owned()
         } else if s.preempted {
-            "PREEMPTED"
+            "PREEMPTED".to_owned()
         } else if s.flaky_pass {
-            "FLAKY_PASS"
+            "FLAKY_PASS".to_owned()
         } else if s.succeeded {
-            "OK"
+            "OK".to_owned()
         } else {
-            "FAIL"
+            s.failure_class
+                .map_or_else(|| "FAIL".to_owned(), |c| c.as_str().to_ascii_uppercase())
         };
         let _ = writeln!(
             out,
-            "  {:<12}  {:<10}  {:>5}  {:>6}  {:>8}  {:>10}  {:>8}  {:>5}  {}",
-            truncate(&s.version, 12),
+            "  {:<12}  {:<10}  {:>5}  {:>6}  {:>8}  {:>10}  {:>8}  {:>5}  {:<9}  {}",
+            truncate_chars(&s.version, 12),
             s.assigned_mode,
             s.assigned_cores,
             s.peak_active_cores
@@ -521,6 +522,7 @@ fn write_inspect_history(out: &mut String, samples: &[BuildSample]) {
             s.peak_pids
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "-".into()),
+            s.attribution_source.as_str(),
             status,
         );
     }
@@ -982,16 +984,6 @@ fn compare_rows(a: &ReportRow, b: &ReportRow, sort: ReportSort) -> Ordering {
     primary.then_with(|| a.pkg_key.cmp(&b.pkg_key))
 }
 
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.chars().count() <= max_len {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(max_len.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,7 +1034,6 @@ mod tests {
             last_oom_host_mem_bytes: None,
             confidence: conf,
             builds_since_mode_change: 4,
-            last_mode_change_at: Some(1_700_000_000),
             updated_at: 1_700_000_500,
         }
     }
@@ -1224,7 +1215,7 @@ mod tests {
         let row = table.lines().nth(1).unwrap();
         let first_col = row.split_whitespace().next().unwrap();
         assert!(first_col.chars().count() <= 36);
-        assert!(first_col.ends_with('…'));
+        assert!(first_col.ends_with("..."));
     }
 
     #[test]
@@ -1286,5 +1277,108 @@ mod tests {
             Some(CoreSpec::Absolute(6))
         );
         assert!(mid_res.suggestions[0].comment.contains("max_useful 6c"));
+    }
+
+    #[test]
+    fn inspect_history_surfaces_attribution_source_and_failure_classes() {
+        use crate::types::{
+            AttributionSource, DrvPath, FailureClass, ModeSource, OomAttributionSource,
+            PressureBand, TelemetryCompleteness,
+        };
+
+        let make_sample =
+            |version: &str,
+             source: AttributionSource,
+             succeeded: bool,
+             failure_class: Option<FailureClass>| BuildSample {
+                sample_id: Some(1),
+                run_id: Some(1),
+                drv_path: DrvPath::from(format!(
+                    "/nix/store/0123456789abcdef0123456789abcdef-pkg-{version}.drv"
+                )),
+                pkg_key: PkgKey::from("pkg"),
+                pname: "pkg".into(),
+                version: version.into(),
+                assigned_mode: ScheduleMode::Parallel,
+                mode_source: ModeSource::Default,
+                assigned_cores: 8,
+                concurrent_jobs_max: 2,
+                wall_sec: 12.0,
+                phase_durations_json: "{}".into(),
+                phase_timeline_json: None,
+                detected_flags_json: "{}".into(),
+                cpu_user_sec: Some(20.0),
+                cpu_sys_sec: Some(1.0),
+                build_phase_cpu_sec: Some(18.0),
+                peak_active_cores: Some(4.2),
+                peak_total_mem_bytes: Some(2 * GIB),
+                cgroup_memory_peak_bytes: Some(2 * GIB),
+                peak_swap_bytes: Some(0),
+                peak_pids: Some(12),
+                io_read_bytes: None,
+                io_write_bytes: None,
+                attribution_source: source,
+                telemetry_completeness: TelemetryCompleteness::Full,
+                oom_killed: false,
+                oom_attribution_source: OomAttributionSource::None,
+                preempted: false,
+                exit_code: i32::from(!succeeded),
+                succeeded,
+                failure_class,
+                failed_phase: (!succeeded).then(|| "buildPhase".into()),
+                log_path: None,
+                retry_count: 0,
+                flaky_pass: false,
+                pressure_band_at_start: PressureBand::Green,
+                host_mem_total_bytes: Some(64 * GIB),
+                host_threads: Some(16),
+                started_ms: 1_700_000_000_000,
+                finished_ms: 1_700_000_012_000,
+                finished_at: 1_700_000_012,
+            };
+
+        let prof = sample_profile("pkg", ScheduleMode::Parallel, 4, 4, 0.80);
+        let samples = vec![
+            make_sample(
+                "1.0",
+                AttributionSource::CgroupV2,
+                false,
+                Some(FailureClass::DiskFull),
+            ),
+            make_sample(
+                "1.1",
+                AttributionSource::ProcSolo,
+                false,
+                Some(FailureClass::StorePathMissing),
+            ),
+            make_sample(
+                "1.2",
+                AttributionSource::LogOnly,
+                false,
+                Some(FailureClass::DeterministicCompile),
+            ),
+            make_sample("1.3", AttributionSource::CgroupV2, true, None),
+            make_sample("1.4", AttributionSource::LogOnly, false, None),
+        ];
+
+        let text = format_inspect(&prof, &samples, &PolicyConfig::default(), true);
+        let history_lines: Vec<&str> = text
+            .lines()
+            .skip_while(|l| *l != "Recent Samples:")
+            .skip(1)
+            .collect();
+        assert_eq!(history_lines.len(), 6);
+        assert!(history_lines[0].contains("SOURCE") && history_lines[0].contains("STATUS"));
+        assert!(history_lines[1].contains("cgroup_v2") && history_lines[1].ends_with("DISK_FULL"));
+        assert!(
+            history_lines[2].contains("proc_solo")
+                && history_lines[2].ends_with("STORE_PATH_MISSING")
+        );
+        assert!(
+            history_lines[3].contains("log_only")
+                && history_lines[3].ends_with("DETERMINISTIC_COMPILE")
+        );
+        assert!(history_lines[4].contains("cgroup_v2") && history_lines[4].ends_with("OK"));
+        assert!(history_lines[5].contains("log_only") && history_lines[5].ends_with("FAIL"));
     }
 }

@@ -2,15 +2,56 @@
 # Deterministic fake `nix` / `nix-store` binary for offline subprocess integration tests.
 set -eu
 
+# Appends `subcmd=<$1>` plus the observed NIX_USER_CONF_FILES / NIX_CONFIG state to
+# $FAKE_NIX_ENV_LOG so tests can assert on the environment each invocation received.
+log_env() {
+    [ -n "${FAKE_NIX_ENV_LOG:-}" ] || return 0
+    {
+        printf 'subcmd=%s\n' "$1"
+        if [ "${NIX_USER_CONF_FILES+SET}" = "SET" ]; then
+            printf 'NIX_USER_CONF_FILES_SET=1\n'
+            printf 'NIX_USER_CONF_FILES=%s\n' "$NIX_USER_CONF_FILES"
+        else
+            printf 'NIX_USER_CONF_FILES_SET=0\n'
+        fi
+        if [ "${NIX_CONFIG+SET}" = "SET" ]; then
+            printf 'NIX_CONFIG_SET=1\n'
+            printf 'NIX_CONFIG_BEGIN\n%s\nNIX_CONFIG_END\n' "$NIX_CONFIG"
+        else
+            printf 'NIX_CONFIG_SET=0\n'
+        fi
+    } >> "$FAKE_NIX_ENV_LOG"
+}
+
+# Appends `stage=<$1>` plus every live `gcroot-*` symlink in $FAKE_NIX_GCROOT_DIR to
+# $FAKE_NIX_GCROOT_SNAPSHOT_LOG so tests can check which GC roots exist at each stage.
+snapshot_gcroots() {
+    if [ -z "${FAKE_NIX_GCROOT_SNAPSHOT_LOG:-}" ] || [ -z "${FAKE_NIX_GCROOT_DIR:-}" ]; then
+        return 0
+    fi
+    {
+        printf 'stage=%s\n' "$1"
+        if [ -d "$FAKE_NIX_GCROOT_DIR" ]; then
+            for entry in "$FAKE_NIX_GCROOT_DIR"/gcroot-*; do
+                if [ -L "$entry" ]; then
+                    printf 'link=%s -> %s\n' "$(basename "$entry")" "$(readlink "$entry")"
+                fi
+            done
+        fi
+    } >> "$FAKE_NIX_GCROOT_SNAPSHOT_LOG"
+}
+
 if [ -n "${FAKE_NIX_ARGV_LOG:-}" ]; then
     printf '%s\n' "$*" >> "$FAKE_NIX_ARGV_LOG"
 fi
 
 if [ -n "${FAKE_NIX_ARG_LINES_LOG:-}" ]; then
-    for a in "$@"; do
-        printf '[%s]\n' "$a" >> "$FAKE_NIX_ARG_LINES_LOG"
-    done
-    printf '===END===\n' >> "$FAKE_NIX_ARG_LINES_LOG"
+    {
+        for a in "$@"; do
+            printf '[%s]\n' "$a"
+        done
+        printf '===END===\n'
+    } >> "$FAKE_NIX_ARG_LINES_LOG"
 fi
 
 # Detect `nix-store` invocation (hardened flags + `--add-root <link> --indirect -r <target>`).
@@ -23,23 +64,7 @@ for arg in "$@"; do
 done
 
 if [ "$is_nix_store" -eq 1 ]; then
-    if [ -n "${FAKE_NIX_ENV_LOG:-}" ]; then
-        {
-            printf 'subcmd=nix-store\n'
-            if [ "${NIX_USER_CONF_FILES+SET}" = "SET" ]; then
-                printf 'NIX_USER_CONF_FILES_SET=1\n'
-                printf 'NIX_USER_CONF_FILES=%s\n' "$NIX_USER_CONF_FILES"
-            else
-                printf 'NIX_USER_CONF_FILES_SET=0\n'
-            fi
-            if [ "${NIX_CONFIG+SET}" = "SET" ]; then
-                printf 'NIX_CONFIG_SET=1\n'
-                printf 'NIX_CONFIG_BEGIN\n%s\nNIX_CONFIG_END\n' "$NIX_CONFIG"
-            else
-                printf 'NIX_CONFIG_SET=0\n'
-            fi
-        } >> "$FAKE_NIX_ENV_LOG"
-    fi
+    log_env nix-store
     link_path=""
     target=""
     saw_max_jobs_zero=0
@@ -119,23 +144,7 @@ done
 subcmd="${1:-}"
 shift || true
 
-if [ -n "${FAKE_NIX_ENV_LOG:-}" ]; then
-    {
-        printf 'subcmd=%s\n' "$subcmd"
-        if [ "${NIX_USER_CONF_FILES+SET}" = "SET" ]; then
-            printf 'NIX_USER_CONF_FILES_SET=1\n'
-            printf 'NIX_USER_CONF_FILES=%s\n' "$NIX_USER_CONF_FILES"
-        else
-            printf 'NIX_USER_CONF_FILES_SET=0\n'
-        fi
-        if [ "${NIX_CONFIG+SET}" = "SET" ]; then
-            printf 'NIX_CONFIG_SET=1\n'
-            printf 'NIX_CONFIG_BEGIN\n%s\nNIX_CONFIG_END\n' "$NIX_CONFIG"
-        else
-            printf 'NIX_CONFIG_SET=0\n'
-        fi
-    } >> "$FAKE_NIX_ENV_LOG"
-fi
+log_env "$subcmd"
 
 case "$subcmd" in
     store)
@@ -298,18 +307,7 @@ case "$subcmd" in
                 printf 'error: dry_run_plan missing local isolation flags (max_jobs=%s, builders=%s)\n' "$max_jobs" "$saw_builders_empty" >&2
                 exit 2
             fi
-            if [ -n "${FAKE_NIX_GCROOT_SNAPSHOT_LOG:-}" ] && [ -n "${FAKE_NIX_GCROOT_DIR:-}" ]; then
-                {
-                    printf 'stage=dry_run\n'
-                    if [ -d "$FAKE_NIX_GCROOT_DIR" ]; then
-                        for entry in "$FAKE_NIX_GCROOT_DIR"/gcroot-*; do
-                            if [ -L "$entry" ]; then
-                                printf 'link=%s -> %s\n' "$(basename "$entry")" "$(readlink "$entry")"
-                            fi
-                        done
-                    fi
-                } >> "$FAKE_NIX_GCROOT_SNAPSHOT_LOG"
-            fi
+            snapshot_gcroots dry_run
             if [ "${FAKE_NIX_DRY_RUN_OUTPUT+SET}" = "SET" ]; then
                 printf '%s' "$FAKE_NIX_DRY_RUN_OUTPUT" >&2
             else
@@ -334,18 +332,7 @@ EOF
                 printf 'error: resolve_out_path missing required flags\n' >&2
                 exit 2
             fi
-            if [ -n "${FAKE_NIX_GCROOT_SNAPSHOT_LOG:-}" ] && [ -n "${FAKE_NIX_GCROOT_DIR:-}" ]; then
-                {
-                    printf 'stage=resolve_out_path\n'
-                    if [ -d "$FAKE_NIX_GCROOT_DIR" ]; then
-                        for entry in "$FAKE_NIX_GCROOT_DIR"/gcroot-*; do
-                            if [ -L "$entry" ]; then
-                                printf 'link=%s -> %s\n' "$(basename "$entry")" "$(readlink "$entry")"
-                            fi
-                        done
-                    fi
-                } >> "$FAKE_NIX_GCROOT_SNAPSHOT_LOG"
-            fi
+            snapshot_gcroots resolve_out_path
             resolved="${FAKE_NIX_RESOLVED_OUT:-/nix/store/99999999999999999999999999999999-nixos-system-resolved}"
             ln -s "$resolved" "$out_link"
             printf '%s\n' "$resolved"
@@ -397,16 +384,27 @@ EOF
                 cur_batch=$(wc -l < "$FAKE_NIX_PREFETCH_LOG" | tr -d ' ')
                 if [ "$cur_batch" = "$FAKE_NIX_PREFETCH_FAIL_BATCH" ]; then
                     if [ -n "$out_link" ]; then
-                        first_path=$(printf '%s\n' "$prefetch_paths" | awk '{print $1}')
+                        first_path="${prefetch_paths%% *}"
                         ln -s "$first_path" "$out_link"
                     fi
                     printf 'error: simulated substitute download failure in batch %s\n' "$cur_batch" >&2
                     exit 1
                 fi
             fi
-            if [ -n "$out_link" ]; then
+            if [ -n "$out_link" ] && [ -n "$prefetch_paths" ]; then
                 idx=0
-                for p in $prefetch_paths; do
+                rest="$prefetch_paths"
+                while [ -n "$rest" ]; do
+                    case "$rest" in
+                        *" "*)
+                            p="${rest%% *}"
+                            rest="${rest#* }"
+                            ;;
+                        *)
+                            p="$rest"
+                            rest=""
+                            ;;
+                    esac
                     if [ "$idx" -eq 0 ]; then
                         ln -s "$p" "$out_link"
                     else
@@ -425,18 +423,7 @@ EOF
             printf 'error: run_build missing worker isolation flags\n' >&2
             exit 2
         fi
-        if [ -n "${FAKE_NIX_GCROOT_SNAPSHOT_LOG:-}" ] && [ -n "${FAKE_NIX_GCROOT_DIR:-}" ]; then
-            {
-                printf 'stage=run_build\n'
-                if [ -d "$FAKE_NIX_GCROOT_DIR" ]; then
-                    for entry in "$FAKE_NIX_GCROOT_DIR"/gcroot-*; do
-                        if [ -L "$entry" ]; then
-                            printf 'link=%s -> %s\n' "$(basename "$entry")" "$(readlink "$entry")"
-                        fi
-                    done
-                fi
-            } >> "$FAKE_NIX_GCROOT_SNAPSHOT_LOG"
-        fi
+        snapshot_gcroots run_build
 
         drv="${target%%^*}"
         drv="${drv%%!*}"
@@ -475,11 +462,7 @@ EOF
                 ;;
 
             *hang-graceful-term*)
-                on_term() {
-                    printf '@nix {"action":"result","fields":["CLEAN_TERM_SHUTDOWN"],"id":304,"type":101}\n' >&2
-                    exit 143
-                }
-                trap on_term TERM
+                trap 'printf "@nix {\"action\":\"result\",\"fields\":[\"CLEAN_TERM_SHUTDOWN\"],\"id\":304,\"type\":101}\n" >&2; exit 143' TERM
                 printf '@nix {"action":"start","fields":["%s","",1,1],"id":304,"text":"building '\''%s'\''","type":105}\n' "$drv" "$drv" >&2
                 printf '@nix {"action":"result","fields":["buildPhase"],"id":304,"type":104}\n' >&2
                 while :; do
@@ -497,14 +480,14 @@ EOF
 
             *rocm-build*)
                 printf '@nix {"action":"start","fields":["%s","",1,1],"id":505,"text":"building '\''%s'\''","type":105}\n' "$drv" "$drv" >&2
-                printf '@nix {"action":"result","fields":["buildPhase"],"id":505,"type":104}\n' "$drv" "$drv" >&2
+                printf '@nix {"action":"result","fields":["buildPhase"],"id":505,"type":104}\n' >&2
                 printf '@nix {"action":"result","fields":["/nix/store/0123456789abcdef0123456789abcdef-clr-6.3.2/bin/hipcc --offload-arch=gfx1100 -c gemm.hip -lrocblas"],"id":505,"type":101}\n' >&2
                 printf '@nix {"action":"stop","id":505}\n' >&2
                 exit 0
                 ;;
 
             *)
-                printf '@nix {"action":"start","fields":["/nix/store/ffffffffffffffffffffffffffffffff-sibling.drv","",1,1],"id":999,"text":"building '\''/nix/store/ffffffffffffffffffffffffffffffff-sibling.drv'\''","type":105}\n' "$drv" "$drv" >&2
+                printf '@nix {"action":"start","fields":["/nix/store/ffffffffffffffffffffffffffffffff-sibling.drv","",1,1],"id":999,"text":"building '\''/nix/store/ffffffffffffffffffffffffffffffff-sibling.drv'\''","type":105}\n' >&2
                 printf '@nix {"action":"result","fields":["checkPhase"],"id":999,"type":104}\n' >&2
                 printf '@nix {"action":"result","fields":["nvcc -c sibling-only.cu"],"id":999,"type":101}\n' >&2
 

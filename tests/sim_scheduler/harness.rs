@@ -643,7 +643,6 @@ impl NixBackend for FakeNixBackend {
                     cpu_user_sec: Some(cpu_user),
                     cpu_sys_sec: Some(cpu_sys),
                     build_phase_cpu_sec: Some(cpu_user + cpu_sys),
-                    peak_anon_commit_bytes: Some(cg.anon_commit_bytes()),
                     peak_total_mem_bytes: Some(cg.live_commit_bytes()),
                     cgroup_memory_peak_bytes: cg.memory_peak_bytes,
                     peak_swap_bytes: cg.swap_peak_bytes,
@@ -853,7 +852,6 @@ pub(crate) fn seed_calibrated_profile(
             last_oom_host_mem_bytes: None,
             confidence: 0.86,
             builds_since_mode_change: 5,
-            last_mode_change_at: None,
             updated_at: 1_750_000_000,
         })
         .unwrap();
@@ -977,7 +975,6 @@ pub(crate) fn make_timing_profile(
         last_oom_host_mem_bytes: None,
         confidence: 0.86,
         builds_since_mode_change: 5,
-        last_mode_change_at: None,
         updated_at: 1_750_000_000,
     }
 }

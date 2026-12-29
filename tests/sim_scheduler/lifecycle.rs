@@ -1488,7 +1488,7 @@ async fn sim_17_store_path_missing_halts_without_retry_poisoning_or_profile_corr
             .await
             .unwrap();
 
-        assert_eq!(res.outcome, RunOutcome::PartialFailed);
+        assert_eq!(res.outcome, RunOutcome::AbortedStorePathMissing);
         assert!(
             !caller_cancel.graceful.is_cancelled(),
             "internal StorePathMissing abort must not mutate caller BuildCancel"
@@ -1521,7 +1521,7 @@ async fn sim_17_store_path_missing_halts_without_retry_poisoning_or_profile_corr
         let store = engine.into_store();
         assert_eq!(
             store.get_run(res.run_id).unwrap().unwrap().outcome,
-            RunOutcome::PartialFailed
+            RunOutcome::AbortedStorePathMissing
         );
         let drv_state = store.get_drv_state(&vanished).unwrap().unwrap();
         assert_eq!(

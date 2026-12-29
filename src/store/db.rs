@@ -8,8 +8,8 @@ use rusqlite::{
 use crate::store::rows::{
     BUILD_SAMPLE_COLS, INSERT_RUN_TELEMETRY_SQL, PKG_PROFILE_COLS, RUN_TELEMETRY_COLS,
     RawBuildSampleRow, RawDrvStateRow, RawPkgProfileRow, RawRunRow, RawRunTelemetryRow,
-    bool_to_int, execute_insert_run_telemetry, opt_u64_to_i64, sanitize_f64, sanitize_opt_f64,
-    usize_to_i64,
+    bool_to_int, execute_insert_run_telemetry, sanitize_f64, sanitize_opt_f64, try_int,
+    try_opt_int,
 };
 use crate::types::{
     ActivateAction, BuildSample, DrvPath, DrvStateRecord, DrvStateStatus, EnumParseError,
@@ -332,7 +332,10 @@ impl Store {
              LIMIT ?1",
         )?;
         let rows = stmt
-            .query_map(params![usize_to_i64("limit", limit)?], RawRunRow::from_row)?
+            .query_map(
+                params![try_int::<_, i64>("limit", limit)?],
+                RawRunRow::from_row,
+            )?
             .collect::<Result<Vec<_>, _>>()?;
         rows.into_iter().map(RawRunRow::into_record).collect()
     }
@@ -437,7 +440,7 @@ impl Store {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(
-                params![pkg_key.as_str(), usize_to_i64("limit", limit)?],
+                params![pkg_key.as_str(), try_int::<_, i64>("limit", limit)?],
                 RawBuildSampleRow::from_row,
             )?
             .collect::<Result<Vec<_>, _>>()?;
@@ -453,8 +456,9 @@ impl Store {
         list_all_samples_for_pkg_on(&self.conn, pkg_key)
     }
 
-    /// Queries only non-preempted samples so a burst of `CRITICAL` preemptions cannot starve
-    /// the profiler's rolling window.
+    /// Queries only profile-eligible samples (excluding `CRITICAL` preemptions and environmental
+    /// aborts `disk_full` / `store_path_missing`) so bursts of either cannot starve the profiler's
+    /// rolling window.
     pub fn list_non_preempted_samples_for_pkg(
         &self,
         pkg_key: &PkgKey,
@@ -509,7 +513,7 @@ impl Store {
             "SELECT {RUN_TELEMETRY_COLS}
              FROM run_telemetry
              WHERE run_id = ?1
-             ORDER BY t_ms ASC, rowid ASC"
+             ORDER BY timestamp_ms ASC, rowid ASC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
@@ -745,34 +749,28 @@ fn insert_build_sample_on(conn: &Connection, sample: &BuildSample) -> Result<i64
     conn.execute(
         "INSERT INTO build_samples (
              run_id, drv_path, pkg_key, pname, version,
-             assigned_mode, mode_source, assigned_cores,
-             concurrent_jobs_start, concurrent_jobs_max,
-             wall_sec, phase_durations_json, detected_flags_json,
-             cpu_user_sec, cpu_sys_sec, build_phase_cpu_sec,
-             peak_anon_commit_bytes, peak_total_mem_bytes,
-             cgroup_memory_peak_bytes, peak_swap_bytes, peak_pids,
+             assigned_mode, mode_source, assigned_cores, concurrent_jobs_max,
+             wall_sec, phase_durations_json, phase_timeline_json, detected_flags_json,
+             cpu_user_sec, cpu_sys_sec, build_phase_cpu_sec, peak_active_cores,
+             peak_total_mem_bytes, cgroup_memory_peak_bytes, peak_swap_bytes, peak_pids,
              io_read_bytes, io_write_bytes,
              attribution_source, telemetry_completeness,
              oom_killed, oom_attribution_source, preempted,
-             exit_code, succeeded, failure_class, failed_phase,
+             exit_code, succeeded, failure_class, failed_phase, log_path,
              retry_count, flaky_pass, pressure_band_at_start,
-             mem_avail_at_start, host_mem_total_bytes, host_threads, finished_at,
-             started_ms, finished_ms, phase_timeline_json, log_path, peak_active_cores
+             host_mem_total_bytes, host_threads, started_ms, finished_ms, finished_at
          ) VALUES (
              ?1, ?2, ?3, ?4, ?5,
-             ?6, ?7, ?8,
-             ?9, ?10,
-             ?11, ?12, ?13,
-             ?14, ?15, ?16,
-             ?17, ?18,
-             ?19, ?20, ?21,
+             ?6, ?7, ?8, ?9,
+             ?10, ?11, ?12, ?13,
+             ?14, ?15, ?16, ?17,
+             ?18, ?19, ?20, ?21,
              ?22, ?23,
              ?24, ?25,
              ?26, ?27, ?28,
-             ?29, ?30, ?31, ?32,
-             ?33, ?34, ?35,
-             ?36, ?37, ?38, ?39,
-             ?40, ?41, ?42, ?43, ?44
+             ?29, ?30, ?31, ?32, ?33,
+             ?34, ?35, ?36,
+             ?37, ?38, ?39, ?40, ?41
          )",
         params![
             sample.run_id,
@@ -783,21 +781,21 @@ fn insert_build_sample_on(conn: &Connection, sample: &BuildSample) -> Result<i64
             sample.assigned_mode.as_str(),
             sample.mode_source.as_str(),
             i64::from(sample.assigned_cores),
-            i64::from(sample.concurrent_jobs_start),
             i64::from(sample.concurrent_jobs_max),
             sanitize_f64(sample.wall_sec),
             &sample.phase_durations_json,
+            sample.phase_timeline_json.as_deref(),
             &sample.detected_flags_json,
             sanitize_opt_f64(sample.cpu_user_sec),
             sanitize_opt_f64(sample.cpu_sys_sec),
             sanitize_opt_f64(sample.build_phase_cpu_sec),
-            opt_u64_to_i64("peak_anon_commit_bytes", sample.peak_anon_commit_bytes)?,
-            opt_u64_to_i64("peak_total_mem_bytes", sample.peak_total_mem_bytes)?,
-            opt_u64_to_i64("cgroup_memory_peak_bytes", sample.cgroup_memory_peak_bytes)?,
-            opt_u64_to_i64("peak_swap_bytes", sample.peak_swap_bytes)?,
+            sanitize_opt_f64(sample.peak_active_cores),
+            try_opt_int::<_, i64>("peak_total_mem_bytes", sample.peak_total_mem_bytes)?,
+            try_opt_int::<_, i64>("cgroup_memory_peak_bytes", sample.cgroup_memory_peak_bytes)?,
+            try_opt_int::<_, i64>("peak_swap_bytes", sample.peak_swap_bytes)?,
             sample.peak_pids.map(i64::from),
-            opt_u64_to_i64("io_read_bytes", sample.io_read_bytes)?,
-            opt_u64_to_i64("io_write_bytes", sample.io_write_bytes)?,
+            try_opt_int::<_, i64>("io_read_bytes", sample.io_read_bytes)?,
+            try_opt_int::<_, i64>("io_write_bytes", sample.io_write_bytes)?,
             sample.attribution_source.as_str(),
             sample.telemetry_completeness.as_str(),
             bool_to_int(sample.oom_killed),
@@ -807,18 +805,15 @@ fn insert_build_sample_on(conn: &Connection, sample: &BuildSample) -> Result<i64
             bool_to_int(sample.succeeded),
             sample.failure_class.map(FailureClass::as_str),
             sample.failed_phase.as_deref(),
+            sample.log_path.as_deref(),
             i64::from(sample.retry_count),
             bool_to_int(sample.flaky_pass),
             sample.pressure_band_at_start.as_str(),
-            opt_u64_to_i64("mem_avail_at_start", sample.mem_avail_at_start)?,
-            opt_u64_to_i64("host_mem_total_bytes", sample.host_mem_total_bytes)?,
+            try_opt_int::<_, i64>("host_mem_total_bytes", sample.host_mem_total_bytes)?,
             sample.host_threads.map(i64::from),
-            sample.finished_at,
             sample.started_ms,
             sample.finished_ms,
-            sample.phase_timeline_json.as_deref(),
-            sample.log_path.as_deref(),
-            sanitize_opt_f64(sample.peak_active_cores),
+            sample.finished_at,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -853,6 +848,7 @@ fn list_non_preempted_samples_for_pkg_on(
          FROM build_samples
          WHERE pkg_key = ?1
            AND preempted = 0
+           -- Mirrors `BuildSample::is_profile_eligible` / `FailureClass::is_environmental_abort`.
            AND (failure_class IS NULL OR failure_class NOT IN ('disk_full', 'store_path_missing'))
          ORDER BY finished_at DESC, sample_id DESC
          LIMIT ?2"
@@ -860,7 +856,7 @@ fn list_non_preempted_samples_for_pkg_on(
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
         .query_map(
-            params![pkg_key.as_str(), usize_to_i64("limit", limit)?],
+            params![pkg_key.as_str(), try_int::<_, i64>("limit", limit)?],
             RawBuildSampleRow::from_row,
         )?
         .collect::<Result<Vec<_>, _>>()?;
@@ -888,7 +884,7 @@ fn upsert_pkg_profile_on(conn: &Connection, profile: &PkgProfile) -> Result<(), 
              observed_mode, observed_pgo, accelerator,
              flaky_rate, consecutive_clean_passes,
              oom_rate, last_oom_cores, last_oom_host_mem_bytes,
-             confidence, builds_since_mode_change, last_mode_change_at, updated_at
+             confidence, builds_since_mode_change, updated_at
          ) VALUES (
              ?1, ?2, ?3, ?4,
              ?5, ?6,
@@ -898,7 +894,7 @@ fn upsert_pkg_profile_on(conn: &Connection, profile: &PkgProfile) -> Result<(), 
              ?16, ?17, ?18,
              ?19, ?20,
              ?21, ?22, ?23,
-             ?24, ?25, ?26, ?27
+             ?24, ?25, ?26
          )
          ON CONFLICT(pkg_key) DO UPDATE SET
              sample_count = excluded.sample_count,
@@ -925,7 +921,6 @@ fn upsert_pkg_profile_on(conn: &Connection, profile: &PkgProfile) -> Result<(), 
              last_oom_host_mem_bytes = excluded.last_oom_host_mem_bytes,
              confidence = excluded.confidence,
              builds_since_mode_change = excluded.builds_since_mode_change,
-             last_mode_change_at = excluded.last_mode_change_at,
              updated_at = excluded.updated_at",
         params![
             profile.pkg_key.as_str(),
@@ -934,10 +929,10 @@ fn upsert_pkg_profile_on(conn: &Connection, profile: &PkgProfile) -> Result<(), 
             sanitize_f64(profile.parallel_work_sec),
             sanitize_opt_f64(profile.peak_active_cores),
             profile.max_useful_cores.map(i64::from),
-            opt_u64_to_i64("peak_commit_bytes", profile.peak_commit_bytes)?,
-            opt_u64_to_i64("p95_peak_swap_bytes", profile.p95_peak_swap_bytes)?,
-            opt_u64_to_i64("base_mem_bytes", profile.base_mem_bytes)?,
-            opt_u64_to_i64("mem_per_core_bytes", profile.mem_per_core_bytes)?,
+            try_opt_int::<_, i64>("peak_commit_bytes", profile.peak_commit_bytes)?,
+            try_opt_int::<_, i64>("p95_peak_swap_bytes", profile.p95_peak_swap_bytes)?,
+            try_opt_int::<_, i64>("base_mem_bytes", profile.base_mem_bytes)?,
+            try_opt_int::<_, i64>("mem_per_core_bytes", profile.mem_per_core_bytes)?,
             profile.single_point_ref_cores.map(i64::from),
             bool_to_int(profile.is_calibrated),
             profile.max_tested_cores.map(i64::from),
@@ -950,10 +945,9 @@ fn upsert_pkg_profile_on(conn: &Connection, profile: &PkgProfile) -> Result<(), 
             i64::from(profile.consecutive_clean_passes),
             sanitize_f64(profile.oom_rate),
             profile.last_oom_cores.map(i64::from),
-            opt_u64_to_i64("last_oom_host_mem_bytes", profile.last_oom_host_mem_bytes)?,
+            try_opt_int::<_, i64>("last_oom_host_mem_bytes", profile.last_oom_host_mem_bytes)?,
             sanitize_f64(profile.confidence),
             i64::from(profile.builds_since_mode_change),
-            profile.last_mode_change_at,
             profile.updated_at,
         ],
     )?;
@@ -996,15 +990,15 @@ fn prune_run_telemetry_on(
     keep_newest_runs: usize,
 ) -> Result<usize, StoreError> {
     let cutoff_ms = cutoff_unix_days_ago(now_unix, retention_days).saturating_mul(1000);
-    let keep_runs = usize_to_i64("keep_newest_runs", keep_newest_runs)?;
+    let keep_runs = try_int::<_, i64>("keep_newest_runs", keep_newest_runs)?;
     let count = conn.execute(
         "DELETE FROM run_telemetry
          WHERE run_id NOT IN (
              SELECT run_id
              FROM run_telemetry
              GROUP BY run_id
-             HAVING MAX(t_ms) >= ?1
-             ORDER BY MAX(t_ms) DESC, run_id DESC
+             HAVING MAX(timestamp_ms) >= ?1
+             ORDER BY MAX(timestamp_ms) DESC, run_id DESC
              LIMIT ?2
          )",
         params![cutoff_ms, keep_runs],
@@ -1082,7 +1076,7 @@ fn prune_old_samples_on(
     min_keep_per_pkg: usize,
 ) -> Result<usize, StoreError> {
     let cutoff = cutoff_unix_days_ago(now_unix, retention_days);
-    let min_keep = usize_to_i64("min_keep_per_pkg", min_keep_per_pkg)?;
+    let min_keep = try_int::<_, i64>("min_keep_per_pkg", min_keep_per_pkg)?;
     let count = conn.execute(
         "DELETE FROM build_samples
          WHERE sample_id IN (
@@ -1127,7 +1121,6 @@ mod tests {
             assigned_mode: ScheduleMode::Parallel,
             mode_source: ModeSource::Manual,
             assigned_cores: 16,
-            concurrent_jobs_start: 1,
             concurrent_jobs_max: 2,
             wall_sec: 342.5,
             phase_durations_json: r#"{"unpackPhase":2.1,"buildPhase":330.0}"#.into(),
@@ -1135,7 +1128,6 @@ mod tests {
             cpu_user_sec: Some(4100.2),
             cpu_sys_sec: Some(180.5),
             build_phase_cpu_sec: Some(4050.0),
-            peak_anon_commit_bytes: Some(22 * GIB),
             peak_total_mem_bytes: Some(24 * GIB),
             cgroup_memory_peak_bytes: Some(30 * GIB),
             peak_swap_bytes: Some(2 * GIB),
@@ -1154,12 +1146,11 @@ mod tests {
             retry_count: 0,
             flaky_pass: false,
             pressure_band_at_start: PressureBand::Green,
-            mem_avail_at_start: Some(90 * GIB),
             host_mem_total_bytes: Some(256 * GIB),
             host_threads: Some(32),
             finished_at,
-            started_ms: Some((finished_at - 342) * 1000),
-            finished_ms: Some(finished_at * 1000),
+            started_ms: (finished_at - 342) * 1000,
+            finished_ms: finished_at * 1000,
             phase_timeline_json: Some(
                 r#"[{"phase":"unpackPhase","start_ms":1000,"dur_ms":2100}]"#.into(),
             ),
@@ -1196,8 +1187,8 @@ mod tests {
             let expected_tables = [
                 ("runs", 8_i64),
                 ("drv_state", 8_i64),
-                ("build_samples", 45_i64),
-                ("pkg_profiles", 27_i64),
+                ("build_samples", 42_i64),
+                ("pkg_profiles", 26_i64),
                 ("run_telemetry", 21_i64),
             ];
             assert_eq!(count_user_tables(&store.conn).unwrap(), 5);
@@ -1230,7 +1221,6 @@ mod tests {
                 vec![
                     "idx_drv_state_status",
                     "idx_run_telemetry_run_time",
-                    "idx_samples_drv",
                     "idx_samples_pkg_time",
                     "idx_samples_run",
                 ]
@@ -1239,6 +1229,76 @@ mod tests {
 
         let store = Store::open(&db_path).unwrap();
         assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn schema_check_constraints_reject_out_of_domain_values() {
+        let store = Store::open_in_memory().unwrap();
+        let top = DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-top.drv");
+
+        // `pacer plan` is read-only and never records a run.
+        assert!(
+            store
+                .conn
+                .execute(
+                    "INSERT INTO runs (flake_ref, action, top_drv, started_at)
+                     VALUES ('.#host', 'plan', ?1, 1)",
+                    params![top.as_str()],
+                )
+                .is_err()
+        );
+
+        let run_id = store
+            .create_run(".#host", None, ActivateAction::Build, &top, 1000)
+            .unwrap();
+        store
+            .finish_run(run_id, RunOutcome::AbortedStorePathMissing, 1100)
+            .unwrap();
+        assert_eq!(
+            store.get_run(run_id).unwrap().unwrap().outcome,
+            RunOutcome::AbortedStorePathMissing
+        );
+
+        let sample_id = store
+            .insert_build_sample(&sample_fixture("checked", Some(run_id), 1100))
+            .unwrap();
+        for (column, value) in [
+            ("failure_class", "'bogus'"),
+            ("oom_killed", "2"),
+            ("preempted", "-1"),
+            ("succeeded", "2"),
+            ("flaky_pass", "2"),
+            ("assigned_cores", "0"),
+            ("retry_count", "-1"),
+            ("started_ms", "NULL"),
+            ("finished_ms", "NULL"),
+        ] {
+            let sql = format!("UPDATE build_samples SET {column} = {value} WHERE sample_id = ?1");
+            assert!(
+                store.conn.execute(&sql, params![sample_id]).is_err(),
+                "build_samples.{column} = {value} must violate a CHECK/NOT NULL constraint"
+            );
+        }
+
+        let mut state = DrvStateRecord {
+            drv_path: top.clone(),
+            pkg_key: PkgKey::from("top"),
+            status: DrvStateStatus::Interrupted,
+            attempts: 1,
+            last_failure_class: Some(FailureClass::StorePathMissing),
+            last_tail_hash: None,
+            last_error_excerpt: None,
+            updated_at: 1100,
+        };
+        store.upsert_drv_state(&state).unwrap();
+        for sql in [
+            "UPDATE drv_state SET last_failure_class = 'bogus'",
+            "UPDATE drv_state SET attempts = -1",
+        ] {
+            assert!(store.conn.execute(sql, []).is_err(), "{sql} must fail");
+        }
+        state.last_failure_class = None;
+        store.upsert_drv_state(&state).unwrap();
     }
 
     #[test]
@@ -1479,7 +1539,6 @@ mod tests {
             last_oom_host_mem_bytes: Some(128 * GIB),
             confidence: 0.80,
             builds_since_mode_change: 2,
-            last_mode_change_at: Some(1100),
             updated_at: 1200,
         };
         store.upsert_pkg_profile(&profile).unwrap();
@@ -1860,7 +1919,6 @@ mod tests {
                     last_oom_host_mem_bytes: None,
                     confidence: 0.33,
                     builds_since_mode_change: 1,
-                    last_mode_change_at: None,
                     updated_at: 1200,
                 }),
             )
@@ -1913,10 +1971,7 @@ mod tests {
         // Rolling window returns all 12 valid samples without eviction by the 3 newer aborts.
         let window = store.list_non_preempted_samples_for_pkg(&key, 12).unwrap();
         assert_eq!(window.len(), 12);
-        assert!(window.iter().all(|s| !matches!(
-            s.failure_class,
-            Some(FailureClass::DiskFull | FailureClass::StorePathMissing)
-        )));
+        assert!(window.iter().all(BuildSample::is_profile_eligible));
 
         // Trace (`list_samples_for_run`) and history (`list_samples_for_pkg`) still retain all 15 rows.
         assert_eq!(store.list_samples_for_run(run_id).unwrap().len(), 15);

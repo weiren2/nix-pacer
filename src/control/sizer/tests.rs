@@ -84,7 +84,6 @@ fn sample_profile(max_useful: Option<u16>, observed_mode: Option<ScheduleMode>) 
         last_oom_host_mem_bytes: None,
         confidence: 0.86,
         builds_since_mode_change: 4,
-        last_mode_change_at: None,
         updated_at: 0,
     }
 }
@@ -111,10 +110,8 @@ fn active_compute_build(name: &str, cores: u16, est_wall: f64, elapsed: f64) -> 
         current_phase: Some("buildPhase".into()),
         in_safe_tail: false,
         attempt: 1,
-        concurrent_jobs_start: 1,
         concurrent_jobs_max: 2,
         pressure_band_at_start: PressureBand::Green,
-        mem_avail_at_start: 64 * GIB,
         preempting: false,
     }
 }

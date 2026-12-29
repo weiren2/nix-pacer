@@ -361,6 +361,9 @@ impl SchedulerEngine {
         self.check_per_drv_oom(tracker, outcome).await;
 
         let is_fod = state.metas.get(drv_path).is_some_and(detect_fod);
+        // Without per-build cgroups, fall back to the shared slice's `memory.events` OOM counter.
+        // Take a fresh sample: the periodic 1s `state.snapshot` can predate the kernel's increment
+        // for the build that was just killed.
         let shared_cgroup_oom = if !self.probe.cgroup_attribution_available() {
             let latest_slice_oom_kills = match self.probe.sample_system().await {
                 Ok(fresh) => fresh.nix_build_slice_oom_kills,
@@ -600,11 +603,13 @@ impl SchedulerEngine {
         let pkg_key = &active.pkg_key;
         let current_mode = active.mode;
         let host_threads = state.caps.host_threads.max(1);
+        // Still persist the `build_samples` row for traces/history, but FODs are network-bound
+        // and environmental aborts say nothing about the derivation, so neither may reshape the
+        // package's learned profile.
         let skip_profile = pkg_key.as_str().starts_with("fod:")
-            || matches!(
-                sample.failure_class,
-                Some(FailureClass::DiskFull | FailureClass::StorePathMissing)
-            );
+            || sample
+                .failure_class
+                .is_some_and(FailureClass::is_environmental_abort);
         let prev_profile = state.profiles.get(pkg_key).cloned();
         let fallback_parallel_fraction = state
             .dag
@@ -679,6 +684,8 @@ impl SchedulerEngine {
                 state.profiles.get(pkg_key),
                 self.config.policy.auto_apply_profiles,
             );
+            // Refresh mid-run so still-unstarted nodes of this `pkg_key` pick up the new timing in
+            // critical-path priority and core sizing within the same run.
             let solo_budget = self.config.policy.budgets.resolved_solo_cores(host_threads);
             state
                 .dag

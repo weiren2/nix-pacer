@@ -201,69 +201,81 @@ impl<'a> FailureInput<'a> {
     }
 }
 
-static DISK_FULL_SET: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new([
-        r"(?i)No space left on device",
-        r"\bENOSPC\b",
-        r"(?i)write error:\s*No space",
-    ])
-    .expect("valid DiskFull regexes")
-});
+// Signature patterns shared verbatim between a classifier set and `EXCERPT_HINT_SET`, so the
+// excerpt keeps highlighting the line that drove the classification.
+const DISK_FULL_PATTERNS: &[&str] = &[
+    r"(?i)No space left on device",
+    r"\bENOSPC\b",
+    r"(?i)write error:\s*No space",
+];
+
+const STORE_PATH_MISSING_PATTERNS: &[&str] = &[
+    r"don't know how to build these paths:",
+    r"(?i)failed to obtain derivation of\b",
+    r"(?i)path '/nix/store/[^']+\.drv' is not valid",
+    r"opening file '/nix/store/[^']+\.drv': No such file or directory",
+];
+
+const LINK_AND_PATCH_PATTERNS: &[&str] = &[
+    r"undefined reference to",
+    r"ld\.lld: error: undefined symbol:",
+    r"error: linking with",
+    r"multiple definition of",
+    r"was not declared in this scope",
+    r"(?i)hash mismatch in fixed-output derivation",
+    r"Hunk #\d+ FAILED",
+];
+
+const OOM_ALLOCATION_PATTERNS: &[&str] = &[
+    r"memory allocation of \d+ bytes failed",
+    r"JavaScript heap out of memory",
+    r"Reached heap limit Allocation failed",
+    r"Cannot allocate memory",
+];
+
+const FOD_CURL_NETWORK_PATTERN: &str = r"curl:\s*\((6|7|18|28|35|52|56|92)\)";
+
+static DISK_FULL_SET: LazyLock<RegexSet> =
+    LazyLock::new(|| RegexSet::new(DISK_FULL_PATTERNS).expect("valid DiskFull regexes"));
 
 static STORE_PATH_MISSING_SET: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new([
-        r"don't know how to build these paths:",
-        r"(?i)failed to obtain derivation of\b",
-        r"(?i)path '/nix/store/[^']+\.drv' is not valid",
-        r"opening file '/nix/store/[^']+\.drv': No such file or directory",
-    ])
-    .expect("valid StorePathMissing regexes")
+    RegexSet::new(STORE_PATH_MISSING_PATTERNS).expect("valid StorePathMissing regexes")
 });
 
 static DETERMINISTIC_COMPILE_SET: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new([
+    let compiler_patterns: &[&str] = &[
         r"unrecognized command-line option",
         r"fatal error: .*: No such file or directory",
-        r"undefined reference to",
-        r"ld\.lld: error: undefined symbol:",
-        r"error: linking with",
-        r"multiple definition of",
         r"error\[E0\d+\]:",
         r"nvcc fatal",
         r"CMake Error at",
         r"meson\.build:.*ERROR:",
         r"command not found",
-        r"was not declared in this scope",
         r"internal compiler error:",
-        r"(?i)hash mismatch in fixed-output derivation",
-        r"Hunk #\d+ FAILED",
-    ])
-    .expect("valid DeterministicCompile regexes")
+    ];
+    RegexSet::new([compiler_patterns, LINK_AND_PATCH_PATTERNS].concat())
+        .expect("valid DeterministicCompile regexes")
 });
 
 static OOM_LOG_SET: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new([
+    let kill_patterns: &[&str] = &[
         r"Killed signal terminated program",
         r"internal compiler error:\s*Killed",
         r"failed due to signal 9 \(Killed\)",
         r"unable to execute command:\s*Killed",
         r"\(signal: 9, SIGKILL",
         r"failed:\s*signal:\s*9\b",
-        r"memory allocation of \d+ bytes failed",
         r"fatal runtime error: out of memory",
-        r"JavaScript heap out of memory",
-        r"Reached heap limit Allocation failed",
         r"\bOutOfMemoryError\b",
         r"\bstd::bad_alloc\b",
         r"cc1(?:plus)?: out of memory",
         r"LLVM ERROR: out of memory",
-        r"Cannot allocate memory",
         r"nvcc.*Killed",
         r"hipcc.*Killed",
         r"ld.*memory exhausted",
         r"terminated with signal 9",
-    ])
-    .expect("valid OOM log regexes")
+    ];
+    RegexSet::new([kill_patterns, OOM_ALLOCATION_PATTERNS].concat()).expect("valid OOM log regexes")
 });
 
 static CHECK_FLAKY_SET: LazyLock<RegexSet> = LazyLock::new(|| {
@@ -288,7 +300,7 @@ static EAGAIN_SET: LazyLock<RegexSet> = LazyLock::new(|| {
 });
 
 static FOD_CURL_NETWORK_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"curl:\s*\((6|7|18|28|35|52|56|92)\)").expect("valid curl regex"));
+    LazyLock::new(|| Regex::new(FOD_CURL_NETWORK_PATTERN).expect("valid curl regex"));
 
 static MAKE_RACE_SET: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
@@ -300,16 +312,26 @@ static MAKE_RACE_SET: LazyLock<RegexSet> = LazyLock::new(|| {
 });
 
 static EXCERPT_HINT_SET: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new([
-        r"(?i)No space left on device|\bENOSPC\b",
-        r"(?i)don't know how to build these paths:|failed to obtain derivation of|path '/nix/store/[^']+\.drv' is not valid|opening file '/nix/store/[^']+\.drv': No such file or directory",
-        r"(?i)\b(fatal error|internal compiler error|error\[E0\d+\]|CMake Error|nvcc fatal)\b",
-        r"(?i)(out of memory|OutOfMemoryError|JavaScript heap out of memory|Reached heap limit Allocation failed|memory exhausted|Cannot allocate memory|Killed signal terminated|memory allocation of \d+ bytes failed|std::bad_alloc|failed due to signal 9)",
-        r"(undefined reference to|ld\.lld: error: undefined symbol:|error: linking with|multiple definition of|was not declared in this scope|hash mismatch in fixed-output derivation|Hunk #\d+ FAILED)",
-        r"(FAILED tests/|BrokenPipeError|pgo training items timed out|curl:\s*\((6|7|18|28|35|52|56|92)\))",
-        r"(?i)(^|\s)(error|fatal):",
-    ])
-    .expect("valid excerpt hint regexes")
+    let case_insensitive = [
+        DISK_FULL_PATTERNS,
+        STORE_PATH_MISSING_PATTERNS,
+        OOM_ALLOCATION_PATTERNS,
+    ]
+    .concat()
+    .into_iter()
+    .map(|pattern| format!("(?i){pattern}"));
+    let verbatim = LINK_AND_PATCH_PATTERNS
+        .iter()
+        .copied()
+        .chain([
+            FOD_CURL_NETWORK_PATTERN,
+            r"(?i)\b(fatal error|internal compiler error|error\[E0\d+\]|CMake Error|nvcc fatal)\b",
+            r"(?i)(out of memory|OutOfMemoryError|memory exhausted|Killed signal terminated|std::bad_alloc|failed due to signal 9)",
+            r"(FAILED tests/|BrokenPipeError|pgo training items timed out)",
+            r"(?i)(^|\s)(error|fatal):",
+        ])
+        .map(str::to_owned);
+    RegexSet::new(case_insensitive.chain(verbatim)).expect("valid excerpt hint regexes")
 });
 
 static ANSI_CSI_RE: LazyLock<Regex> =
@@ -1113,7 +1135,6 @@ mod tests {
             last_oom_host_mem_bytes: None,
             confidence,
             builds_since_mode_change: 0,
-            last_mode_change_at: None,
             updated_at: 1_700_000_000,
         }
     }

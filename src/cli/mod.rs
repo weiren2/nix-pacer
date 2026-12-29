@@ -1,3 +1,19 @@
+/// Unwraps a cancellable step's `Result`; when the failure was caused by SIGINT/SIGTERM, returns
+/// the signal-derived exit code instead so interrupts never surface as spurious step errors.
+macro_rules! ok_or_interrupted {
+    ($result:expr, $signal_handle:expr, $cancel:expr $(,)?) => {
+        match $result {
+            Ok(value) => value,
+            Err(err) => {
+                if let Some(code) = $crate::cli::interrupted_exit_code($signal_handle, $cancel) {
+                    return Ok(code);
+                }
+                return Err(err);
+            }
+        }
+    };
+}
+
 mod args;
 mod doctor;
 mod execute;
@@ -394,12 +410,12 @@ fn cmd_status(args: StatusArgs) -> Result<ExitCode> {
     } else {
         println!("\nRecent Runs:");
         println!(
-            "  {:>5}  {:<8}  {:<18}  {:<24}  TARGET",
+            "  {:>5}  {:<8}  {:<26}  {:<24}  TARGET",
             "ID", "ACTION", "OUTCOME", "FLAKE_REF"
         );
         for run in &recent_runs {
             println!(
-                "  {:>5}  {:<8}  {:<18}  {:<24}  {}",
+                "  {:>5}  {:<8}  {:<26}  {:<24}  {}",
                 run.run_id,
                 run.action,
                 run.outcome,

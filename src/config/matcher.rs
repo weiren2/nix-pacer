@@ -362,7 +362,6 @@ mod tests {
             last_oom_host_mem_bytes: None,
             confidence,
             builds_since_mode_change: 0,
-            last_mode_change_at: None,
             updated_at: 1_700_000_000,
         }
     }

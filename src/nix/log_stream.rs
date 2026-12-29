@@ -157,7 +157,6 @@ impl LogStreamParser {
         self
     }
 
-    /// Returns the completed ordered phase spans recorded so far.
     pub fn phase_timeline(&self) -> &[PhaseSpan] {
         &self.phase_timeline
     }

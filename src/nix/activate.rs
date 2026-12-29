@@ -584,10 +584,6 @@ mod tests {
             Err(ActivationError::NonActivatableAction(ActivateAction::Build))
         ));
         assert!(matches!(
-            ActivationPlan::build(ActivateAction::Plan, &out, None),
-            Err(ActivationError::NonActivatableAction(ActivateAction::Plan))
-        ));
-        assert!(matches!(
             ActivationPlan::build(
                 ActivateAction::Switch,
                 &StorePath::from("/tmp/not-store"),

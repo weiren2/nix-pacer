@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::types::{
-    Accelerator, BuildKind, BuildSample, DetectedFlags, FailureClass, PkgKey, PkgProfile,
-    PressureBand, ScheduleMode, TelemetryCompleteness,
+    Accelerator, BuildKind, BuildSample, DetectedFlags, PkgKey, PkgProfile, PressureBand,
+    ScheduleMode, TelemetryCompleteness,
 };
 
 pub const ROLLING_WINDOW: usize = 12;
@@ -256,13 +256,6 @@ pub fn sample_is_saturated(sample: &BuildSample) -> bool {
     }
 }
 
-fn is_environmental_abort(sample: &BuildSample) -> bool {
-    matches!(
-        sample.failure_class,
-        Some(FailureClass::DiskFull | FailureClass::StorePathMissing)
-    )
-}
-
 /// Determines whether a package with an empirical parallelism cap (`max_useful_cores` or empirical
 /// `ScheduleMode::Serial`) should receive a one-off higher-core re-probe:
 /// - Newest 3 succeeded full-telemetry samples all saturated `max_useful_cores`, or
@@ -273,7 +266,7 @@ fn is_environmental_abort(sample: &BuildSample) -> bool {
 pub fn should_reprobe_parallelism(profile: &PkgProfile, recent_samples: &[BuildSample]) -> bool {
     let mut ordered: Vec<&BuildSample> = recent_samples
         .iter()
-        .filter(|s| !s.preempted && !is_environmental_abort(s))
+        .filter(|s| s.is_profile_eligible())
         .collect();
     ordered.sort_by_key(|s| (s.finished_at, s.sample_id.unwrap_or(0)));
 
@@ -375,10 +368,8 @@ pub fn aggregate_profile_with_fallback(
     now_unix: i64,
     fallback_parallel_fraction: f64,
 ) -> PkgProfile {
-    let mut ordered: Vec<&BuildSample> = samples
-        .iter()
-        .filter(|s| !s.preempted && !is_environmental_abort(s))
-        .collect();
+    let mut ordered: Vec<&BuildSample> =
+        samples.iter().filter(|s| s.is_profile_eligible()).collect();
     ordered.sort_by_key(|s| (s.finished_at, s.sample_id.unwrap_or(0)));
     let start = ordered.len().saturating_sub(ROLLING_WINDOW);
     let window = &ordered[start..];
@@ -408,8 +399,7 @@ pub fn aggregate_profile_with_fallback(
         consecutive_clean_passes: episodes.consecutive_clean_passes,
     };
 
-    let (observed_mode, builds_since_mode_change, last_mode_change_at) =
-        derive_mode_with_hysteresis(&mode_inputs, prev, now_unix);
+    let (observed_mode, builds_since_mode_change) = derive_mode_with_hysteresis(&mode_inputs, prev);
 
     PkgProfile {
         pkg_key: pkg_key.clone(),
@@ -437,7 +427,6 @@ pub fn aggregate_profile_with_fallback(
         last_oom_host_mem_bytes: episodes.last_oom_host_mem_bytes,
         confidence,
         builds_since_mode_change,
-        last_mode_change_at,
         updated_at: now_unix,
     }
 }
@@ -814,57 +803,39 @@ struct ModeInputs<'a> {
 fn derive_mode_with_hysteresis(
     mode_inputs: &ModeInputs<'_>,
     prev: Option<&PkgProfile>,
-    now_unix: i64,
-) -> (Option<ScheduleMode>, u32, Option<i64>) {
-    if mode_inputs.sample_count == 0 {
-        return (
-            prev.and_then(|p| p.observed_mode),
-            prev.map_or(0, |p| p.builds_since_mode_change),
-            prev.and_then(|p| p.last_mode_change_at),
-        );
-    }
-
+) -> (Option<ScheduleMode>, u32) {
     let prev_mode = prev.and_then(|p| p.observed_mode);
     let prev_builds_since = prev.map_or(0, |p| p.builds_since_mode_change);
-    let prev_changed_at = prev.and_then(|p| p.last_mode_change_at);
+    if mode_inputs.sample_count == 0 {
+        return (prev_mode, prev_builds_since);
+    }
 
     let candidate = raw_empirical_mode(mode_inputs, prev_mode);
 
     let Some(old) = prev_mode else {
-        // Cold-start `Parallel` default must not lock out `Serial` promotion at n=3 behind a
-        // 3-build cooldown.
+        // Cold-start `Parallel` is seeded with an already-satisfied cooldown so the default never
+        // locks out `Serial` promotion at n=3 behind a 3-build wait.
         if candidate == ScheduleMode::Parallel {
-            return (Some(ScheduleMode::Parallel), MODE_CHANGE_COOLDOWN, None);
+            return (Some(ScheduleMode::Parallel), MODE_CHANGE_COOLDOWN);
         }
-        return (Some(candidate), 0, Some(now_unix));
+        return (Some(candidate), 0);
     };
 
+    let builds_since = prev_builds_since.saturating_add(1);
     if candidate == old {
-        return (
-            Some(old),
-            prev_builds_since.saturating_add(1),
-            prev_changed_at,
-        );
+        return (Some(old), builds_since);
     }
 
     let is_safety_escalation = candidate == ScheduleMode::Fetch
         || (candidate.is_safety_upgrade() && safety_rank(candidate) > safety_rank(old));
     if is_safety_escalation {
-        return (Some(candidate), 0, Some(now_unix));
+        return (Some(candidate), 0);
     }
 
-    let is_initial_parallel = old == ScheduleMode::Parallel && prev_changed_at.is_none();
-    let cooldown_met =
-        is_initial_parallel || prev_builds_since.saturating_add(1) >= MODE_CHANGE_COOLDOWN;
-
-    if cooldown_met && target_sample_gate_met(old, candidate, mode_inputs) {
-        (Some(candidate), 0, Some(now_unix))
+    if builds_since >= MODE_CHANGE_COOLDOWN && target_sample_gate_met(old, candidate, mode_inputs) {
+        (Some(candidate), 0)
     } else {
-        (
-            Some(old),
-            prev_builds_since.saturating_add(1),
-            prev_changed_at,
-        )
+        (Some(old), builds_since)
     }
 }
 
@@ -1096,7 +1067,9 @@ fn median_f64(values: &mut [f64]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{AttributionSource, DrvPath, GIB, MIB, ModeSource, OomAttributionSource};
+    use crate::types::{
+        AttributionSource, DrvPath, FailureClass, GIB, MIB, ModeSource, OomAttributionSource,
+    };
 
     fn make_sample(idx: i64, cores: u16, wall_sec: f64, peak_mem_gib: u64) -> BuildSample {
         BuildSample {
@@ -1109,7 +1082,6 @@ mod tests {
             assigned_mode: ScheduleMode::Parallel,
             mode_source: ModeSource::Default,
             assigned_cores: cores,
-            concurrent_jobs_start: 1,
             concurrent_jobs_max: 1,
             wall_sec,
             phase_durations_json: format!(r#"{{"buildPhase":{wall_sec}}}"#),
@@ -1117,7 +1089,6 @@ mod tests {
             cpu_user_sec: Some(wall_sec * f64::from(cores) * 0.75),
             cpu_sys_sec: Some(wall_sec * f64::from(cores) * 0.05),
             build_phase_cpu_sec: Some(wall_sec * f64::from(cores) * 0.80),
-            peak_anon_commit_bytes: Some(peak_mem_gib * GIB),
             peak_total_mem_bytes: Some(peak_mem_gib * GIB),
             cgroup_memory_peak_bytes: Some((peak_mem_gib + 2) * GIB),
             peak_swap_bytes: Some(0),
@@ -1136,12 +1107,11 @@ mod tests {
             retry_count: 0,
             flaky_pass: false,
             pressure_band_at_start: PressureBand::Green,
-            mem_avail_at_start: Some(64 * GIB),
             host_mem_total_bytes: Some(128 * GIB),
             host_threads: Some(32),
             finished_at: 1_700_000_000 + idx * 100,
-            started_ms: None,
-            finished_ms: None,
+            started_ms: (1_700_000_000 + idx * 100) * 1000 - (wall_sec * 1000.0).round() as i64,
+            finished_ms: (1_700_000_000 + idx * 100) * 1000,
             phase_timeline_json: None,
             log_path: None,
             peak_active_cores: Some(f64::from(cores) * 0.90),
@@ -1402,38 +1372,38 @@ mod tests {
         assert_eq!(prof_contended.max_useful_cores, None);
 
         // Fallback saturation check when peak_active_cores is None.
-        let mut migrated_sat = make_sample(1, 16, 100.0, 4);
-        migrated_sat.peak_active_cores = None;
-        migrated_sat.build_phase_cpu_sec = Some(1200.0); // 12.0 >= 0.70 * 16 (11.2)
-        assert!(sample_is_saturated(&migrated_sat));
-        migrated_sat.build_phase_cpu_sec = Some(600.0);
-        migrated_sat.cpu_user_sec = Some(550.0);
-        migrated_sat.cpu_sys_sec = Some(50.0); // 6.0 < 11.2
-        assert!(!sample_is_saturated(&migrated_sat));
+        let mut unmeasured_sat = make_sample(1, 16, 100.0, 4);
+        unmeasured_sat.peak_active_cores = None;
+        unmeasured_sat.build_phase_cpu_sec = Some(1200.0); // 12.0 >= 0.70 * 16 (11.2)
+        assert!(sample_is_saturated(&unmeasured_sat));
+        unmeasured_sat.build_phase_cpu_sec = Some(600.0);
+        unmeasured_sat.cpu_user_sec = Some(550.0);
+        unmeasured_sat.cpu_sys_sec = Some(50.0); // 6.0 < 11.2
+        assert!(!sample_is_saturated(&unmeasured_sat));
 
         // Unmeasured bimodal sample (peak_active_cores = None, c=32, avg_par=11.24) must NOT
         // infer `max_useful_cores`, while preserving summary `peak_active_cores` as a lower bound.
-        let mut legacy_bimodal = make_sample(10, 32, 1000.0, 12);
-        legacy_bimodal.peak_active_cores = None;
-        legacy_bimodal.cpu_user_sec = Some(10_800.0);
-        legacy_bimodal.cpu_sys_sec = Some(440.0);
-        legacy_bimodal.build_phase_cpu_sec = Some(11_240.0);
-        let prof_legacy = aggregate_profile(
-            &PkgKey::from("bimodal-v2"),
-            &[legacy_bimodal],
+        let mut unmeasured_bimodal = make_sample(10, 32, 1000.0, 12);
+        unmeasured_bimodal.peak_active_cores = None;
+        unmeasured_bimodal.cpu_user_sec = Some(10_800.0);
+        unmeasured_bimodal.cpu_sys_sec = Some(440.0);
+        unmeasured_bimodal.build_phase_cpu_sec = Some(11_240.0);
+        let prof_unmeasured = aggregate_profile(
+            &PkgKey::from("bimodal-unmeasured"),
+            &[unmeasured_bimodal],
             None,
             32,
             1_700_000_900,
         );
-        assert_eq!(prof_legacy.max_useful_cores, None);
-        assert!((prof_legacy.peak_active_cores.unwrap() - 11.24).abs() < 1e-6);
+        assert_eq!(prof_unmeasured.max_useful_cores, None);
+        assert!((prof_unmeasured.peak_active_cores.unwrap() - 11.24).abs() < 1e-6);
 
         // Sample with measured peak_active_cores = Some(4.2) at 16c infers `ceil(1.25 * 4.2) = 6`.
-        let mut measured_v3 = make_sample(11, 16, 120.0, 4);
-        measured_v3.peak_active_cores = Some(4.2);
+        let mut measured_capped = make_sample(11, 16, 120.0, 4);
+        measured_capped.peak_active_cores = Some(4.2);
         let prof_measured = aggregate_profile(
-            &PkgKey::from("capped-v3"),
-            &[measured_v3],
+            &PkgKey::from("capped-measured"),
+            &[measured_capped],
             None,
             32,
             1_700_000_950,
@@ -1706,7 +1676,6 @@ mod tests {
         let real_build = make_sample(1, 8, 120.0, 8);
         let mut wrapper_row = make_sample(2, 1, 0.4, 1);
         wrapper_row.phase_durations_json = "{}".into();
-        wrapper_row.peak_anon_commit_bytes = Some(32 * MIB);
         wrapper_row.peak_total_mem_bytes = Some(32 * MIB);
         wrapper_row.cgroup_memory_peak_bytes = Some(32 * MIB);
 
@@ -1732,8 +1701,6 @@ mod tests {
         gc_abort.failure_class = Some(FailureClass::StorePathMissing);
         gc_abort.telemetry_completeness = TelemetryCompleteness::LogOnly;
         gc_abort.peak_total_mem_bytes = None;
-        gc_abort.peak_anon_commit_bytes = None;
-
         let mut enospc = make_sample(3, 8, 12.0, 4);
         enospc.succeeded = false;
         enospc.exit_code = 1;

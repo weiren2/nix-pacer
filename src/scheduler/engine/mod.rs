@@ -653,6 +653,8 @@ impl SchedulerEngine {
             .await?;
 
         if let Some(reason) = abort_reason {
+            // `DiskFull` is sticky: during the shutdown race other in-flight builds often fail with
+            // missing-path errors caused by the same full store, which must not mask the root cause.
             if state.abort_reason != Some(AbortReason::DiskFull) {
                 state.abort_reason = Some(reason);
             }
@@ -833,7 +835,7 @@ impl SchedulerEngine {
         let stats = state.dag.stats();
         let outcome = match state.abort_reason {
             Some(AbortReason::DiskFull) => RunOutcome::AbortedDiskFull,
-            Some(AbortReason::StorePathMissing) => RunOutcome::PartialFailed,
+            Some(AbortReason::StorePathMissing) => RunOutcome::AbortedStorePathMissing,
             None if state.shutting_down && !stats.all_realized() => RunOutcome::Interrupted,
             None if stats.all_realized() => RunOutcome::Succeeded,
             None => RunOutcome::PartialFailed,

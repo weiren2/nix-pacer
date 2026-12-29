@@ -106,7 +106,6 @@ pub struct CgroupSummary {
     pub build_phase_cpu_sec: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_active_cores: Option<f64>,
-    pub peak_anon_commit_bytes: Option<u64>,
     pub peak_total_mem_bytes: Option<u64>,
     pub cgroup_memory_peak_bytes: Option<u64>,
     pub peak_swap_bytes: Option<u64>,
@@ -229,6 +228,17 @@ string_enum!(FailureClass, "FailureClass" {
     Unknown => "unknown",
 });
 
+impl FailureClass {
+    /// Host-environment aborts (`ENOSPC`, GC-deleted inputs) that say nothing about the
+    /// derivation itself, so they never poison `drv_state` or feed `pkg_profiles`.
+    ///
+    /// Invariant: the rolling-window SQL in `store::db::list_non_preempted_samples_for_pkg_on`
+    /// hard-codes the same set (`'disk_full', 'store_path_missing'`); keep both in sync.
+    pub const fn is_environmental_abort(self) -> bool {
+        matches!(self, Self::DiskFull | Self::StorePathMissing)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailureReport {
     pub class: FailureClass,
@@ -266,10 +276,8 @@ pub struct ActiveBuild {
     #[serde(default)]
     pub in_safe_tail: bool,
     pub attempt: u8,
-    pub concurrent_jobs_start: u16,
     pub concurrent_jobs_max: u16,
     pub pressure_band_at_start: PressureBand,
-    pub mem_avail_at_start: u64,
     pub preempting: bool,
 }
 
@@ -385,7 +393,6 @@ pub enum NodeState {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivateAction {
-    Plan,
     Build,
     Switch,
     Test,
@@ -393,7 +400,6 @@ pub enum ActivateAction {
 }
 
 string_enum!(ActivateAction, "ActivateAction" {
-    Plan => "plan",
     Build => "build",
     Switch => "switch",
     Test => "test",
@@ -408,6 +414,7 @@ pub enum RunOutcome {
     PartialFailed,
     Interrupted,
     AbortedDiskFull,
+    AbortedStorePathMissing,
     Crashed,
 }
 
@@ -417,6 +424,7 @@ string_enum!(RunOutcome, "RunOutcome" {
     PartialFailed => "partial_failed",
     Interrupted => "interrupted",
     AbortedDiskFull => "aborted_disk_full",
+    AbortedStorePathMissing => "aborted_store_path_missing",
     Crashed => "crashed",
 });
 
@@ -469,15 +477,17 @@ pub struct BuildSample {
     pub assigned_mode: ScheduleMode,
     pub mode_source: ModeSource,
     pub assigned_cores: u16,
-    pub concurrent_jobs_start: u16,
     pub concurrent_jobs_max: u16,
     pub wall_sec: f64,
     pub phase_durations_json: String,
+    #[serde(default)]
+    pub phase_timeline_json: Option<String>,
     pub detected_flags_json: String,
     pub cpu_user_sec: Option<f64>,
     pub cpu_sys_sec: Option<f64>,
     pub build_phase_cpu_sec: Option<f64>,
-    pub peak_anon_commit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_active_cores: Option<f64>,
     pub peak_total_mem_bytes: Option<u64>,
     pub cgroup_memory_peak_bytes: Option<u64>,
     pub peak_swap_bytes: Option<u64>,
@@ -493,23 +503,27 @@ pub struct BuildSample {
     pub succeeded: bool,
     pub failure_class: Option<FailureClass>,
     pub failed_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
     pub retry_count: u8,
     pub flaky_pass: bool,
     pub pressure_band_at_start: PressureBand,
-    pub mem_avail_at_start: Option<u64>,
     pub host_mem_total_bytes: Option<u64>,
     pub host_threads: Option<u16>,
+    pub started_ms: i64,
+    pub finished_ms: i64,
     pub finished_at: i64,
-    #[serde(default)]
-    pub started_ms: Option<i64>,
-    #[serde(default)]
-    pub finished_ms: Option<i64>,
-    #[serde(default)]
-    pub phase_timeline_json: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub log_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peak_active_cores: Option<f64>,
+}
+
+impl BuildSample {
+    /// Whether this sample may feed `pkg_profiles` aggregation: preempted builds and
+    /// environmental aborts are retained for traces/history but excluded from learning.
+    pub fn is_profile_eligible(&self) -> bool {
+        !self.preempted
+            && !self
+                .failure_class
+                .is_some_and(FailureClass::is_environmental_abort)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -541,7 +555,6 @@ pub struct PkgProfile {
     pub last_oom_host_mem_bytes: Option<u64>,
     pub confidence: f64,
     pub builds_since_mode_change: u32,
-    pub last_mode_change_at: Option<i64>,
     pub updated_at: i64,
 }
 
@@ -616,10 +629,8 @@ mod tests {
             current_phase: Some("buildPhase".into()),
             in_safe_tail: false,
             attempt: 1,
-            concurrent_jobs_start: 1,
             concurrent_jobs_max: 1,
             pressure_band_at_start: PressureBand::Green,
-            mem_avail_at_start: 64 * GIB,
             preempting: false,
         };
 

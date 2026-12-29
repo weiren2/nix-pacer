@@ -167,7 +167,6 @@ pub fn format_swap_status(snapshot: &UiSnapshot) -> Option<String> {
     }
 }
 
-/// Renders all `DeferReason` variants cleanly for status/diagnostic UI output.
 pub const fn format_defer_reason(reason: DeferReason) -> &'static str {
     match reason {
         DeferReason::PressureRed => "memory/IO pressure RED",

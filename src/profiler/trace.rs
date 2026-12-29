@@ -18,8 +18,7 @@ struct NormalizedBuild<'a> {
 /// build samples, and periodic system telemetry samples.
 ///
 /// Emits sub-second build spans, nested phase slices, peak active cores, and periodic system
-/// counters when present, and falls back to synthesizing `[finished_at - wall_sec, finished_at]`
-/// build spans when millisecond timestamps and telemetry samples are absent.
+/// counters when present.
 pub fn build_trace_json(
     run: &RunRecord,
     samples: &[BuildSample],
@@ -28,12 +27,6 @@ pub fn build_trace_json(
     let mut normalized: Vec<NormalizedBuild<'_>> =
         samples.iter().map(normalize_build_bounds).collect();
     normalized.sort_by_key(|b| (b.start_ms, b.end_ms, b.sample.sample_id.unwrap_or(0)));
-
-    let legacy_v1_fallback = telemetry.is_empty()
-        && !samples.is_empty()
-        && samples
-            .iter()
-            .all(|s| s.started_ms.is_none() && s.finished_ms.is_none());
 
     let origin_ms = compute_origin_ms(run, &normalized, telemetry);
 
@@ -72,7 +65,6 @@ pub fn build_trace_json(
             "finished_at": run.finished_at,
             "build_count": samples.len(),
             "telemetry_sample_count": telemetry.len(),
-            "legacy_v1_fallback": legacy_v1_fallback,
         },
         "traceEvents": events,
     })
@@ -93,18 +85,8 @@ fn normalize_build_bounds(sample: &BuildSample) -> NormalizedBuild<'_> {
     } else {
         0.0
     };
-    let wall_ms = (wall_sec * 1000.0).round() as i64;
-
-    let (start_ms, end_ms) = match (sample.started_ms, sample.finished_ms) {
-        (Some(start), Some(end)) => (start, end.max(start)),
-        (Some(start), None) => (start, start.saturating_add(wall_ms.max(0))),
-        (None, Some(end)) => (end.saturating_sub(wall_ms.max(0)), end),
-        (None, None) => {
-            let end = sample.finished_at.saturating_mul(1000);
-            let start = end.saturating_sub(wall_ms.max(0));
-            (start, end)
-        }
-    };
+    let start_ms = sample.started_ms;
+    let end_ms = sample.finished_ms.max(start_ms);
 
     let span_us = end_ms.saturating_sub(start_ms).max(0).saturating_mul(1000) as u64;
     let wall_us = (wall_sec * 1_000_000.0).round().max(0.0) as u64;
@@ -222,13 +204,21 @@ fn append_build_events(
             "failed_phase": sample.failed_phase.as_deref(),
             "oom_source": sample.oom_attribution_source.as_str(),
             "log_path": sample.log_path.as_deref(),
+            "attribution_source": sample.attribution_source.as_str(),
         });
-        if let Some(peak_cores) = sample
-            .peak_active_cores
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            && let Some(obj) = args.as_object_mut()
-        {
-            obj.insert("peak_active_cores".to_owned(), json!(clean_f64(peak_cores)));
+        if let Some(obj) = args.as_object_mut() {
+            if let Some(peak_cores) = sample
+                .peak_active_cores
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            {
+                obj.insert("peak_active_cores".to_owned(), json!(clean_f64(peak_cores)));
+            }
+            if let Some(read) = sample.io_read_bytes {
+                obj.insert("io_read_bytes".to_owned(), json!(read));
+            }
+            if let Some(write) = sample.io_write_bytes {
+                obj.insert("io_write_bytes".to_owned(), json!(write));
+            }
         }
 
         events.push(json!({
@@ -586,7 +576,6 @@ mod tests {
             assigned_mode: ScheduleMode::Parallel,
             mode_source: ModeSource::Default,
             assigned_cores: 8,
-            concurrent_jobs_start: 1,
             concurrent_jobs_max: 2,
             wall_sec,
             phase_durations_json: "{}".to_owned(),
@@ -594,7 +583,6 @@ mod tests {
             cpu_user_sec: Some(20.0),
             cpu_sys_sec: Some(2.0),
             build_phase_cpu_sec: Some(18.0),
-            peak_anon_commit_bytes: Some(2 * GIB),
             peak_total_mem_bytes: Some(2 * GIB),
             cgroup_memory_peak_bytes: Some(3 * GIB),
             peak_swap_bytes: Some(0),
@@ -613,12 +601,11 @@ mod tests {
             retry_count: 0,
             flaky_pass: false,
             pressure_band_at_start: PressureBand::Green,
-            mem_avail_at_start: Some(32 * GIB),
             host_mem_total_bytes: Some(64 * GIB),
             host_threads: Some(16),
             finished_at,
-            started_ms: None,
-            finished_ms: None,
+            started_ms: finished_at * 1000 - (wall_sec * 1000.0).round() as i64,
+            finished_ms: finished_at * 1000,
             phase_timeline_json: None,
             log_path: None,
             peak_active_cores: None,
@@ -626,14 +613,14 @@ mod tests {
     }
 
     #[test]
-    fn generates_v2_trace_with_worker_lanes_nested_phases_counters_and_markers() {
+    fn generates_trace_with_worker_lanes_nested_phases_counters_and_markers() {
         let run = test_run(1000, 1020);
         let origin_ms = 1_000_000_i64;
 
         let mut build_a = base_sample("pkg-a", 1010, 10.0);
         build_a.sample_id = Some(1);
-        build_a.started_ms = Some(origin_ms);
-        build_a.finished_ms = Some(origin_ms + 10_000);
+        build_a.started_ms = origin_ms;
+        build_a.finished_ms = origin_ms + 10_000;
         build_a.peak_active_cores = Some(6.75);
         build_a.phase_timeline_json = Some(
             serde_json::to_string(&vec![
@@ -654,8 +641,8 @@ mod tests {
         // Overlaps with pkg-a -> must be placed on Worker 2.
         let mut build_b = base_sample("pkg-b", 1008, 6.0);
         build_b.sample_id = Some(2);
-        build_b.started_ms = Some(origin_ms + 2_000);
-        build_b.finished_ms = Some(origin_ms + 8_000);
+        build_b.started_ms = origin_ms + 2_000;
+        build_b.finished_ms = origin_ms + 8_000;
         build_b.succeeded = false;
         build_b.oom_killed = true;
         build_b.oom_attribution_source = OomAttributionSource::CgroupMemoryEvents;
@@ -666,8 +653,8 @@ mod tests {
         // Starts after pkg-b finishes -> reuses Worker 2, and marks a retry + preemption.
         let mut build_c = base_sample("pkg-b", 1015, 5.0);
         build_c.sample_id = Some(3);
-        build_c.started_ms = Some(origin_ms + 9_000);
-        build_c.finished_ms = Some(origin_ms + 14_000);
+        build_c.started_ms = origin_ms + 9_000;
+        build_c.finished_ms = origin_ms + 14_000;
         build_c.retry_count = 1;
         build_c.preempted = true;
         build_c.succeeded = false;
@@ -723,7 +710,6 @@ mod tests {
 
         let json_str = format_trace_json(&run, &[build_a, build_b, build_c], &telemetry).unwrap();
         let parsed: Value = serde_json::from_str(&json_str).unwrap();
-        assert_eq!(parsed["metadata"]["legacy_v1_fallback"], false);
 
         let events = parsed["traceEvents"].as_array().unwrap();
 
@@ -786,12 +772,13 @@ mod tests {
     }
 
     #[test]
-    fn generates_legacy_v1_fallback_trace_without_telemetry_or_ms_timestamps() {
+    fn generates_build_only_trace_without_telemetry() {
         let run = test_run(2000, 2060);
-        let legacy = base_sample("legacy-pkg", 2050, 30.0);
+        let mut sample = base_sample("solo-pkg", 2050, 30.0);
+        sample.io_read_bytes = None;
+        sample.io_write_bytes = Some(4096);
 
-        let trace = build_trace_json(&run, &[legacy], &[]);
-        assert_eq!(trace["metadata"]["legacy_v1_fallback"], true);
+        let trace = build_trace_json(&run, &[sample], &[]);
 
         let events = trace["traceEvents"].as_array().unwrap();
         let build_spans: Vec<&Value> = events
@@ -802,6 +789,10 @@ mod tests {
         // Finished at 2050s with wall_sec 30s -> started at 2020s = 20s after run start (2000s).
         assert_eq!(build_spans[0]["ts"], 20_000_000);
         assert_eq!(build_spans[0]["dur"], 30_000_000);
+        let args = &build_spans[0]["args"];
+        assert_eq!(args["attribution_source"], "cgroup_v2");
+        assert!(args.get("io_read_bytes").is_none());
+        assert_eq!(args["io_write_bytes"], 4096);
         assert!(events.iter().all(|e| e["ph"] != "C"));
     }
 

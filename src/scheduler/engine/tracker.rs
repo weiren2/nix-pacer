@@ -146,7 +146,6 @@ pub(super) struct RunningBuildTracker {
     pub preempted: bool,
     seen_cgroup_v2: bool,
     seen_proc_solo: bool,
-    peak_anon_commit_bytes: u64,
     peak_total_mem_bytes: u64,
     cgroup_memory_peak_bytes: Option<u64>,
     peak_swap_bytes: Option<u64>,
@@ -182,7 +181,6 @@ impl RunningBuildTracker {
             preempted: false,
             seen_cgroup_v2: false,
             seen_proc_solo: false,
-            peak_anon_commit_bytes: 0,
             peak_total_mem_bytes: 0,
             cgroup_memory_peak_bytes: None,
             peak_swap_bytes: None,
@@ -303,7 +301,6 @@ impl RunningBuildTracker {
             self.update_peak_active_cores(elapsed_sec, monotonic_cpu);
         }
 
-        self.peak_anon_commit_bytes = self.peak_anon_commit_bytes.max(stats.anon_commit_bytes());
         self.peak_total_mem_bytes = self.peak_total_mem_bytes.max(stats.live_commit_bytes());
         self.cgroup_memory_peak_bytes = self
             .cgroup_memory_peak_bytes
@@ -377,8 +374,6 @@ impl RunningBuildTracker {
             build_phase_cpu_sec: (self.build_phase_cpu_sec > 0.0)
                 .then_some(self.build_phase_cpu_sec),
             peak_active_cores: self.peak_active_cores,
-            peak_anon_commit_bytes: (self.peak_anon_commit_bytes > 0)
-                .then_some(self.peak_anon_commit_bytes),
             peak_total_mem_bytes: (self.peak_total_mem_bytes > 0)
                 .then_some(self.peak_total_mem_bytes),
             cgroup_memory_peak_bytes: self.cgroup_memory_peak_bytes,
@@ -461,9 +456,6 @@ pub(super) fn merge_telemetry(
                     max_opt_f64(existing.build_phase_cpu_sec, tracked.build_phase_cpu_sec);
                 existing.peak_active_cores =
                     max_opt_f64(existing.peak_active_cores, tracked.peak_active_cores);
-                existing.peak_anon_commit_bytes = existing
-                    .peak_anon_commit_bytes
-                    .max(tracked.peak_anon_commit_bytes);
                 existing.peak_total_mem_bytes = existing
                     .peak_total_mem_bytes
                     .max(tracked.peak_total_mem_bytes);
@@ -533,7 +525,6 @@ pub(super) fn build_sample_record(
         assigned_mode: active.mode,
         mode_source: active.mode_source,
         assigned_cores: active.assigned_cores,
-        concurrent_jobs_start: active.concurrent_jobs_start,
         concurrent_jobs_max: active.concurrent_jobs_max,
         wall_sec: outcome.wall_sec,
         phase_durations_json,
@@ -541,7 +532,6 @@ pub(super) fn build_sample_record(
         cpu_user_sec: cg.and_then(|c| c.cpu_user_sec),
         cpu_sys_sec: cg.and_then(|c| c.cpu_sys_sec),
         build_phase_cpu_sec: cg.and_then(|c| c.build_phase_cpu_sec),
-        peak_anon_commit_bytes: cg.and_then(|c| c.peak_anon_commit_bytes),
         peak_total_mem_bytes: cg.and_then(|c| c.peak_total_mem_bytes),
         cgroup_memory_peak_bytes: cg.and_then(|c| c.cgroup_memory_peak_bytes),
         peak_swap_bytes: cg.and_then(|c| c.peak_swap_bytes),
@@ -562,12 +552,11 @@ pub(super) fn build_sample_record(
         retry_count: active.attempt.saturating_sub(1),
         flaky_pass: meta.flaky_pass,
         pressure_band_at_start: active.pressure_band_at_start,
-        mem_avail_at_start: Some(active.mem_avail_at_start),
         host_mem_total_bytes: (caps.mem_total_bytes > 0).then_some(caps.mem_total_bytes),
         host_threads: (caps.host_threads > 0).then_some(caps.host_threads),
         finished_at: meta.finished_at,
-        started_ms: Some(meta.started_ms),
-        finished_ms: Some(meta.finished_ms),
+        started_ms: meta.started_ms,
+        finished_ms: meta.finished_ms,
         phase_timeline_json,
         log_path: meta.log_path,
         peak_active_cores: cg.and_then(|c| c.peak_active_cores),

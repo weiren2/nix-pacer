@@ -32,6 +32,8 @@ use crate::types::{
 
 pub const DEFAULT_PREFETCH_BATCH_SIZE: usize = 200;
 
+const STDERR_TAIL_LINES: usize = 32;
+
 const FLAKE_OUTPUT_PREFIXES: [&str; 10] = [
     "packages.",
     "legacyPackages.",
@@ -172,35 +174,55 @@ impl RealNixBackend {
         }
         cmd.arg(resolved_ref);
 
-        let mut stderr_tail = Vec::new();
-        let res = run_piped_command(&mut cmd, cancel, self.grace_period, |line| {
-            push_tail(&mut stderr_tail, line, 32);
-            std::future::ready(())
-        })
-        .await
-        .with_context(|| {
-            format!(
-                "failed to spawn '{}' eval --raw {resolved_ref}",
-                self.nix_bin.display()
+        let subject = format!("nix eval --raw {resolved_ref}");
+        let stdout = self
+            .run_checked_command(
+                &mut cmd,
+                cancel,
+                || {
+                    format!(
+                        "failed to spawn '{}' eval --raw {resolved_ref}",
+                        self.nix_bin.display()
+                    )
+                },
+                &subject,
+                |code, tail| format!("{subject} failed (exit {code}): {tail}"),
             )
-        })?;
+            .await?;
 
-        if res.termination != TerminationKind::Exited {
-            bail!("nix eval --raw {resolved_ref} cancelled");
-        }
-        if res.exit_code != 0 {
-            bail!(
-                "nix eval --raw {resolved_ref} failed (exit {}): {}",
-                res.exit_code,
-                stderr_tail.join(" | ")
-            );
-        }
-
-        let drv = res.stdout.trim().to_owned();
+        let drv = stdout.trim().to_owned();
         if drv.is_empty() || !drv.ends_with(".drv") {
             bail!("nix eval --raw {resolved_ref} returned unexpected drvPath: {drv:?}");
         }
         Ok(drv)
+    }
+
+    /// Runs `cmd` keeping only a bounded stderr tail for diagnostics and returns its stdout;
+    /// cancellation becomes `"{subject} cancelled"` and a non-zero exit becomes the error built
+    /// by `failure(exit_code, stderr_tail)`.
+    async fn run_checked_command(
+        &self,
+        cmd: &mut Command,
+        cancel: BuildCancel,
+        spawn_context: impl FnOnce() -> String,
+        subject: &str,
+        failure: impl FnOnce(i32, String) -> String,
+    ) -> Result<String> {
+        let mut stderr_tail = Vec::new();
+        let res = run_piped_command(cmd, cancel, self.grace_period, |line| {
+            push_tail(&mut stderr_tail, line, STDERR_TAIL_LINES);
+            std::future::ready(())
+        })
+        .await
+        .with_context(spawn_context)?;
+
+        if res.termination != TerminationKind::Exited {
+            bail!("{subject} cancelled");
+        }
+        if res.exit_code != 0 {
+            bail!(failure(res.exit_code, stderr_tail.join(" | ")));
+        }
+        Ok(res.stdout)
     }
 }
 
@@ -262,32 +284,23 @@ impl NixBackend for RealNixBackend {
         .env("NIX_USER_CONF_FILES", "")
         .env_remove("NIX_CONFIG");
 
-        let mut stderr_tail = Vec::new();
-        let res = run_piped_command(&mut cmd, cancel, self.grace_period, |line| {
-            push_tail(&mut stderr_tail, line, 32);
-            std::future::ready(())
-        })
-        .await
-        .with_context(|| {
-            format!(
-                "failed to spawn '{}' config show --json",
-                self.nix_bin.display()
+        let stdout = self
+            .run_checked_command(
+                &mut cmd,
+                cancel,
+                || {
+                    format!(
+                        "failed to spawn '{}' config show --json",
+                        self.nix_bin.display()
+                    )
+                },
+                "nix config show --json",
+                |code, tail| format!("nix config show --json failed (exit {code}): {tail}"),
             )
-        })?;
+            .await?;
 
-        if res.termination != TerminationKind::Exited {
-            bail!("nix config show --json cancelled");
-        }
-        if res.exit_code != 0 {
-            bail!(
-                "nix config show --json failed (exit {}): {}",
-                res.exit_code,
-                stderr_tail.join(" | ")
-            );
-        }
-
-        let mut cfg = parse_daemon_config_json(&res.stdout)?;
-        let store_setting = parse_store_setting_from_json(&res.stdout);
+        let mut cfg = parse_daemon_config_json(&stdout)?;
+        let store_setting = parse_store_setting_from_json(&stdout);
         apply_host_multi_user_build_users_fallback(&mut cfg, store_setting.as_deref());
         Ok(cfg)
     }
@@ -383,24 +396,15 @@ impl NixBackend for RealNixBackend {
             .arg(out_link)
             .arg(clean_top_drv);
 
-        let mut stderr_tail = Vec::new();
-        let res = run_piped_command(&mut cmd, cancel, self.grace_period, |line| {
-            push_tail(&mut stderr_tail, line, 32);
-            std::future::ready(())
-        })
-        .await
-        .with_context(|| format!("failed pinning derivation GC root for {clean_top_drv}"))?;
-
-        if res.termination != TerminationKind::Exited {
-            bail!("pin_drv_path for {clean_top_drv} cancelled");
-        }
-        if res.exit_code != 0 {
-            bail!(
-                "pin_drv_path for {clean_top_drv} failed (exit {}): {}",
-                res.exit_code,
-                stderr_tail.join(" | ")
-            );
-        }
+        let subject = format!("pin_drv_path for {clean_top_drv}");
+        self.run_checked_command(
+            &mut cmd,
+            cancel,
+            || format!("failed pinning derivation GC root for {clean_top_drv}"),
+            &subject,
+            |code, tail| format!("{subject} failed (exit {code}): {tail}"),
+        )
+        .await?;
 
         let linked = std::fs::read_link(out_link).with_context(|| {
             format!(
@@ -529,25 +533,19 @@ impl NixBackend for RealNixBackend {
                 cmd.arg(path.as_str());
             }
 
-            let mut stderr_tail = Vec::new();
-            let res = run_piped_command(&mut cmd, cancel.clone(), self.grace_period, |line| {
-                push_tail(&mut stderr_tail, line, 32);
-                std::future::ready(())
-            })
-            .await
-            .context("failed running substitute prefetch batch")?;
-
-            if res.termination != TerminationKind::Exited {
-                bail!("substitute prefetch cancelled");
-            }
-            if res.exit_code != 0 {
-                bail!(
-                    "substitute prefetch batch ({} paths) failed with exit {}: {}",
-                    chunk.len(),
-                    res.exit_code,
-                    stderr_tail.join(" | ")
-                );
-            }
+            self.run_checked_command(
+                &mut cmd,
+                cancel.clone(),
+                || "failed running substitute prefetch batch".to_owned(),
+                "substitute prefetch",
+                |code, tail| {
+                    format!(
+                        "substitute prefetch batch ({} paths) failed with exit {code}: {tail}",
+                        chunk.len()
+                    )
+                },
+            )
+            .await?;
         }
 
         Ok(batch_guards.into_iter().map(GcRootGuard::disarm).collect())
@@ -743,31 +741,23 @@ impl NixBackend for RealNixBackend {
             .arg(out_link)
             .args(["--print-out-paths", &target]);
 
-        let mut stderr_tail = Vec::new();
-        let res = run_piped_command(&mut cmd, cancel, self.grace_period, |line| {
-            push_tail(&mut stderr_tail, line, 32);
-            std::future::ready(())
-        })
-        .await
-        .with_context(|| format!("failed resolving realized output path for {target}"))?;
-
-        if res.termination != TerminationKind::Exited {
-            bail!("resolve_out_path for {target} cancelled");
-        }
-        if res.exit_code != 0 {
-            bail!(
-                "resolve_out_path for {target} failed (exit {}): {}",
-                res.exit_code,
-                stderr_tail.join(" | ")
-            );
-        }
+        let subject = format!("resolve_out_path for {target}");
+        let stdout = self
+            .run_checked_command(
+                &mut cmd,
+                cancel,
+                || format!("failed resolving realized output path for {target}"),
+                &subject,
+                |code, tail| format!("{subject} failed (exit {code}): {tail}"),
+            )
+            .await?;
 
         let mut link_outputs = read_out_link_outputs(out_link);
         let resolved = link_outputs
             .remove(&default_output)
             .or_else(|| link_outputs.into_values().next())
             .or_else(|| {
-                res.stdout
+                stdout
                     .lines()
                     .map(str::trim)
                     .find(|l| !l.is_empty())
