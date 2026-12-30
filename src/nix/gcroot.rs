@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,14 +44,40 @@ pub fn default_gcroot_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("gcroots")
 }
 
+const LEGACY_RUNTIME_SUBDIRS: [&str; 2] = ["nix-pacer", "pacer"];
+
+fn xdg_runtime_dir_from(xdg: Option<&OsStr>) -> Option<&Path> {
+    xdg.filter(|v| !v.is_empty()).map(Path::new)
+}
+
 /// Returns the legacy `$XDG_RUNTIME_DIR/nix-pacer` directory when set and non-empty so startup
 /// sweeping can clean dead-PID symlinks left by older `nix-pacer` releases.
 pub fn legacy_runtime_gcroot_dir() -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_RUNTIME_DIR")?;
-    if xdg.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(xdg).join("nix-pacer"))
+    xdg_runtime_dir_from(Some(&xdg)).map(|dir| dir.join("nix-pacer"))
+}
+
+/// Returns the pre-rename v0.2/v0.3 `$XDG_RUNTIME_DIR/pacer` directory when set and non-empty
+/// so startup sweeping can clean dead-PID symlinks left before the `nix-pacer` rename.
+pub fn legacy_pacer_runtime_gcroot_dir() -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR")?;
+    xdg_runtime_dir_from(Some(&xdg)).map(|dir| dir.join("pacer"))
+}
+
+/// Returns all legacy runtime GC-root directories (`$XDG_RUNTIME_DIR/nix-pacer` and
+/// pre-rename `$XDG_RUNTIME_DIR/pacer`) when `XDG_RUNTIME_DIR` is set and non-empty.
+pub fn legacy_runtime_gcroot_dirs() -> Vec<PathBuf> {
+    legacy_runtime_gcroot_dirs_from(std::env::var_os("XDG_RUNTIME_DIR").as_deref())
+}
+
+fn legacy_runtime_gcroot_dirs_from(xdg: Option<&OsStr>) -> Vec<PathBuf> {
+    let Some(base) = xdg_runtime_dir_from(xdg) else {
+        return Vec::new();
+    };
+    LEGACY_RUNTIME_SUBDIRS
+        .iter()
+        .map(|sub| base.join(sub))
+        .collect()
 }
 
 /// Allocates a collision-free symlink path (`<runtime_dir>/gcroot-<pid>-<seq>`) suitable for
@@ -66,6 +93,38 @@ pub fn allocate_link_path(runtime_dir: &Path) -> PathBuf {
 /// process, symlinks owned by another live process, regular files, or unrelated entries.
 pub fn sweep_stale_gcroots(runtime_dir: &Path) -> usize {
     sweep_stale_gcroots_with(runtime_dir, std::process::id(), is_process_alive)
+}
+
+/// Sweeps stale `gcroot-<pid>-*` symlinks from `gcroot_dir` as well as any distinct legacy
+/// `$XDG_RUNTIME_DIR/nix-pacer` and `$XDG_RUNTIME_DIR/pacer` directories.
+pub fn sweep_stale_gcroots_with_legacy(gcroot_dir: &Path) -> usize {
+    let legacy_dirs = legacy_runtime_gcroot_dirs();
+    sweep_stale_gcroots_with_legacy_dirs(
+        gcroot_dir,
+        &legacy_dirs,
+        std::process::id(),
+        is_process_alive,
+    )
+}
+
+fn sweep_stale_gcroots_with_legacy_dirs<F>(
+    gcroot_dir: &Path,
+    legacy_dirs: &[PathBuf],
+    current_pid: u32,
+    is_alive: F,
+) -> usize
+where
+    F: Fn(u32) -> bool + Copy,
+{
+    let mut visited = BTreeSet::new();
+    let mut removed = sweep_stale_gcroots_with(gcroot_dir, current_pid, is_alive);
+    visited.insert(gcroot_dir.to_path_buf());
+    for legacy_dir in legacy_dirs {
+        if visited.insert(legacy_dir.clone()) {
+            removed += sweep_stale_gcroots_with(legacy_dir, current_pid, is_alive);
+        }
+    }
+    removed
 }
 
 fn sweep_stale_gcroots_with<F>(runtime_dir: &Path, current_pid: u32, is_alive: F) -> usize
@@ -529,5 +588,67 @@ mod tests {
 
         // Prefetch sibling filenames (`gcroot-<dead_pid>-<seq>-199`) parse owner PID cleanly.
         assert_eq!(parse_gcroot_owner_pid("gcroot-4242-0-199"), Some(4242));
+    }
+
+    #[test]
+    fn sweep_stale_gcroots_with_legacy_dirs_sweeps_both_pacer_and_nix_pacer_dirs() {
+        let tmp = TempDir::new().unwrap();
+        assert!(legacy_runtime_gcroot_dirs_from(None).is_empty());
+        assert!(legacy_runtime_gcroot_dirs_from(Some(OsStr::new(""))).is_empty());
+
+        let xdg_dir = tmp.path().join("xdg_runtime");
+        let legacy_dirs = legacy_runtime_gcroot_dirs_from(Some(xdg_dir.as_os_str()));
+        assert_eq!(
+            legacy_dirs,
+            vec![xdg_dir.join("nix-pacer"), xdg_dir.join("pacer")]
+        );
+
+        let current_gcroot_dir = tmp.path().join("state").join("gcroots");
+        let nix_pacer_dir = &legacy_dirs[0];
+        let pacer_dir = &legacy_dirs[1];
+        std::fs::create_dir_all(&current_gcroot_dir).unwrap();
+        std::fs::create_dir_all(nix_pacer_dir).unwrap();
+        std::fs::create_dir_all(pacer_dir).unwrap();
+
+        let current_pid = 4242u32;
+        let live_other_pid = 5151u32;
+        let dead_pid = 9001u32;
+
+        let cur_dead = current_gcroot_dir.join(format!("gcroot-{dead_pid}-0"));
+        let new_legacy_dead = nix_pacer_dir.join(format!("gcroot-{dead_pid}-1"));
+        let new_legacy_live = nix_pacer_dir.join(format!("gcroot-{live_other_pid}-2"));
+        let old_legacy_dead = pacer_dir.join(format!("gcroot-{dead_pid}-3"));
+        let old_legacy_dead_sib = pacer_dir.join(format!("gcroot-{dead_pid}-3-dev"));
+        let old_legacy_self = pacer_dir.join(format!("gcroot-{current_pid}-4"));
+
+        for (target, link) in [
+            ("cur", &cur_dead),
+            ("new-dead", &new_legacy_dead),
+            ("new-live", &new_legacy_live),
+            ("old-dead", &old_legacy_dead),
+            ("old-sib", &old_legacy_dead_sib),
+            ("old-self", &old_legacy_self),
+        ] {
+            symlink(
+                format!("/nix/store/11111111111111111111111111111111-{target}"),
+                link,
+            )
+            .unwrap();
+        }
+
+        let removed = sweep_stale_gcroots_with_legacy_dirs(
+            &current_gcroot_dir,
+            &legacy_dirs,
+            current_pid,
+            |pid| pid == live_other_pid,
+        );
+        assert_eq!(removed, 4);
+
+        assert!(std::fs::symlink_metadata(&cur_dead).is_err());
+        assert!(std::fs::symlink_metadata(&new_legacy_dead).is_err());
+        assert!(std::fs::symlink_metadata(&old_legacy_dead).is_err());
+        assert!(std::fs::symlink_metadata(&old_legacy_dead_sib).is_err());
+        assert!(std::fs::symlink_metadata(&new_legacy_live).is_ok());
+        assert!(std::fs::symlink_metadata(&old_legacy_self).is_ok());
     }
 }

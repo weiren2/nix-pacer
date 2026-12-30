@@ -30,17 +30,12 @@ struct LiveStateFileRef<'a> {
     snapshot: &'a UiSnapshot,
 }
 
-/// Atomically writes JSON to `path` by creating a unique temporary file in the same directory
-/// and renaming over `path`, ensuring concurrent readers never observe partial JSON.
-pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-
-    let bytes = serde_json::to_vec(value)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
 
     let pid = std::process::id();
     let file_name = path
@@ -62,7 +57,7 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Resul
         }
     };
 
-    let write_res = tmp_file.write_all(&bytes).and_then(|()| tmp_file.flush());
+    let write_res = tmp_file.write_all(bytes).and_then(|()| tmp_file.flush());
     drop(tmp_file);
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
@@ -74,6 +69,26 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> std::io::Resul
     }
 
     Ok(())
+}
+
+/// Atomically writes compact JSON to `path` by creating a unique temporary file in the same
+/// directory and renaming over `path`, ensuring concurrent readers never observe partial JSON.
+pub fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    write_bytes_atomic(path, &bytes)
+}
+
+/// Atomically writes pretty-printed JSON (with a trailing newline) to `path` using a unique
+/// temporary file and atomic rename, ensuring concurrent readers never observe partial JSON.
+pub fn write_json_pretty_atomic<T: Serialize + ?Sized>(
+    path: &Path,
+    value: &T,
+) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(value)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    bytes.push(b'\n');
+    write_bytes_atomic(path, &bytes)
 }
 
 /// RAII publisher for `<state_dir>/live.json`, writing atomic `UiSnapshot` updates during
@@ -206,5 +221,36 @@ mod tests {
         }
 
         assert!(!expected_path.exists());
+    }
+
+    #[test]
+    fn write_json_pretty_atomic_supports_unsized_values_and_cleans_temp_on_failure() {
+        let dir = TempDir::new().unwrap();
+        let pretty_path = dir.path().join("nested").join("seeded.json");
+
+        let slice: &[i32] = &[1, 2, 3];
+        write_json_pretty_atomic(&pretty_path, slice).unwrap();
+        let raw = std::fs::read_to_string(&pretty_path).unwrap();
+        assert!(raw.ends_with('\n'));
+        assert!(raw.contains('\n'));
+        let decoded: Vec<i32> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(decoded, vec![1, 2, 3]);
+
+        // Unsized `&str` works with both `write_json_atomic` and `write_json_pretty_atomic`.
+        let str_path = dir.path().join("msg.json");
+        write_json_atomic(&str_path, "hello").unwrap();
+        assert_eq!(std::fs::read_to_string(&str_path).unwrap(), "\"hello\"");
+
+        // Rename onto an existing directory fails cleanly and unlinks the temporary file.
+        let dir_target = dir.path().join("target_dir");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        let err = write_json_pretty_atomic(&dir_target, &decoded).unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::InvalidData);
+        let leftover_temps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_temps.is_empty());
     }
 }

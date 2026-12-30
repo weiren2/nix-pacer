@@ -60,6 +60,16 @@ pub struct RunDagSidecar {
     pub metas: BTreeMap<DrvPath, DrvMeta>,
 }
 
+/// Borrowed serialization view of [`RunDagSidecar`] for zero-copy sidecar writes.
+#[derive(Debug, Serialize)]
+pub struct RunDagSidecarRef<'a> {
+    pub run_id: i64,
+    pub flake_ref: &'a str,
+    pub top_drv: &'a DrvPath,
+    pub dry_run: &'a DryRunPlan,
+    pub metas: &'a BTreeMap<DrvPath, DrvMeta>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildRequest {
     pub drv_path: DrvPath,
@@ -1002,5 +1012,37 @@ mod tests {
         custom.elapsed_sec = 22.0;
         // 40s left in customCompile + (80 - 50 - 12) = 18s -> 58s.
         assert!((custom.estimate_remaining_sec() - 58.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn run_dag_sidecar_ref_serializes_identically_to_owned_sidecar() {
+        let top = DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-top-1.0.drv");
+        let dry_run = DryRunPlan {
+            to_build: vec![top.clone()],
+            to_fetch: vec![StorePath::from(
+                "/nix/store/11111111111111111111111111111111-cached",
+            )],
+            required_outputs: BTreeMap::from([(top.clone(), vec!["out".to_owned()])]),
+        };
+        let metas = BTreeMap::new();
+        let owned = RunDagSidecar {
+            run_id: 7,
+            flake_ref: ".#workstation".to_owned(),
+            top_drv: top.clone(),
+            dry_run: dry_run.clone(),
+            metas: metas.clone(),
+        };
+        let borrowed = RunDagSidecarRef {
+            run_id: 7,
+            flake_ref: ".#workstation",
+            top_drv: &top,
+            dry_run: &dry_run,
+            metas: &metas,
+        };
+
+        let borrowed_json = serde_json::to_string(&borrowed).unwrap();
+        assert_eq!(borrowed_json, serde_json::to_string(&owned).unwrap());
+        let decoded: RunDagSidecar = serde_json::from_str(&borrowed_json).unwrap();
+        assert_eq!(decoded, owned);
     }
 }

@@ -10,25 +10,63 @@ use crate::nix::activate::{ActivationError, ActivationPlan, activate_with_gcroot
 use crate::nix::backend::{RealNixBackend, has_disable_eval_cache_flag, is_raw_drv_target};
 use crate::nix::cli::parse_nix_passthrough_args;
 use crate::nix::gcroot::{
-    GcRootGuard, allocate_link_path, default_gcroot_dir, legacy_runtime_gcroot_dir,
-    sweep_stale_gcroots,
+    GcRootGuard, allocate_link_path, default_gcroot_dir, sweep_stale_gcroots_with_legacy,
 };
 use crate::probe::default_probe;
 use crate::profiler::bundle::{apply_policy_seed_profiles, format_seed_summary};
 use crate::scheduler::engine::{SchedulerConfig, SchedulerEngine, SchedulerResult};
 use crate::store::Store;
 use crate::supervisor::lock::RunLock;
-use crate::supervisor::signal::spawn_signal_listener;
+use crate::supervisor::signal::{SignalHandle, spawn_signal_listener};
 use crate::types::{
-    ActivateAction, BuildCancel, DrvPath, NixBackend, NixPassthroughArgs, RunOutcome, TrustStatus,
-    unix_now_secs,
+    ActivateAction, BuildCancel, DrvMeta, DrvPath, DryRunPlan, HostCapabilities, NixBackend,
+    NixPassthroughArgs, RunOutcome, SystemProbe, TrustStatus, unix_now_secs,
 };
 use crate::ui::{UiMode, create_ui, format_bytes, format_duration, truncate_chars};
 
-use super::args::BuildArgs;
+use super::args::{BuildArgs, TargetArgs};
 use super::{interrupted_exit_code, probe_host_capabilities, resolve_db_and_state_dir};
 
 const RUN_SUMMARY_TOP_N: usize = 5;
+
+struct ExecuteContext {
+    extra_args: NixPassthroughArgs,
+    policy: PolicyConfig,
+    state_dir: std::path::PathBuf,
+    gcroot_dir: std::path::PathBuf,
+    backend: Arc<RealNixBackend>,
+    probe: Arc<dyn SystemProbe>,
+    startup_caps: HostCapabilities,
+    store: Store,
+    _run_lock: RunLock,
+}
+
+struct PlannedClosure {
+    top_drv: DrvPath,
+    dry_run: DryRunPlan,
+    metas: std::collections::BTreeMap<DrvPath, DrvMeta>,
+    _top_drv_gcroot: GcRootGuard,
+    _prefetch_gcroots: Vec<GcRootGuard>,
+}
+
+enum StepOutcome<T> {
+    Ready(T),
+    Interrupted(ExitCode),
+}
+
+fn unwrap_or_interrupted<T>(
+    res: Result<T>,
+    signal_handle: &SignalHandle,
+    cancel: &BuildCancel,
+) -> Result<StepOutcome<T>> {
+    match res {
+        Ok(value) => Ok(StepOutcome::Ready(value)),
+        Err(err) => match interrupted_exit_code(signal_handle, cancel) {
+            Some(code) => Ok(StepOutcome::Interrupted(code)),
+            None => Err(err),
+        },
+    }
+}
 
 pub(crate) async fn cmd_execute(
     args: BuildArgs,
@@ -36,13 +74,70 @@ pub(crate) async fn cmd_execute(
     target_host: Option<String>,
 ) -> Result<ExitCode> {
     let target = args.target;
+    let ctx = load_execute_context(&target).await?;
+
+    // Keep `signal_handle` alive through eval, prefetch, build, and activation so SIGINT/SIGTERM
+    // are cleanly propagated and never dropped into a permanently swallowed Tokio signal hook.
+    let cancel = BuildCancel::new();
+    let signal_handle = spawn_signal_listener(cancel.clone())?;
+
+    let closure = match prepare_planned_closure(&ctx, &target, &signal_handle, &cancel).await? {
+        StepOutcome::Ready(closure) => closure,
+        StepOutcome::Interrupted(code) => return Ok(code),
+    };
+
+    run_and_activate(
+        ctx,
+        closure,
+        &target,
+        action,
+        target_host,
+        &signal_handle,
+        &cancel,
+    )
+    .await
+}
+
+async fn load_execute_context(target: &TargetArgs) -> Result<ExecuteContext> {
     let extra_args = parse_nix_passthrough_args(&target.nix_args)?;
     let policy = PolicyConfig::load(&target.policy_overrides())?;
     let (db_path, state_dir) = resolve_db_and_state_dir(target.paths.state_db.as_deref());
 
     let backend = Arc::new(RealNixBackend::new());
+    verify_trusted_user(backend.as_ref()).await?;
+
+    let probe = default_probe();
+    let startup_caps =
+        probe_host_capabilities(probe.as_ref(), backend.as_ref(), BuildCancel::new()).await;
+    policy.validate_for_host(startup_caps.host_threads.max(1))?;
+
+    // Sweep only once `RunLock` is held: no other nix-pacer run on this state dir can then be creating
+    // or relying on `gcroot-*` links, so every dead-PID link found is truly orphaned.
+    let run_lock = RunLock::acquire(&state_dir, &target.flake_ref)?;
+    let _ = std::fs::remove_file(crate::store::live_state_path(&state_dir));
+    let gcroot_dir = default_gcroot_dir(&state_dir);
+    let swept_gcroots = sweep_stale_gcroots_with_legacy(&gcroot_dir);
+    if swept_gcroots > 0 {
+        eprintln!("nix-pacer: removed {swept_gcroots} stale GC root symlink(s)");
+    }
+
+    let store = open_and_maintain_store(&db_path, &state_dir, &policy, &startup_caps)?;
+    Ok(ExecuteContext {
+        extra_args,
+        policy,
+        state_dir,
+        gcroot_dir,
+        backend,
+        probe,
+        startup_caps,
+        store,
+        _run_lock: run_lock,
+    })
+}
+
+async fn verify_trusted_user(backend: &dyn NixBackend) -> Result<()> {
     match backend.check_trusted_user().await? {
-        TrustStatus::Trusted => {}
+        TrustStatus::Trusted => Ok(()),
         TrustStatus::Untrusted { user, detail } => {
             bail!(
                 "user {user:?} is not a Nix trusted-user ({detail}). \
@@ -52,30 +147,18 @@ pub(crate) async fn cmd_execute(
         }
         TrustStatus::Unknown(reason) => {
             eprintln!("nix-pacer: warning: could not verify Nix trusted-user status ({reason})");
+            Ok(())
         }
     }
+}
 
-    let probe = default_probe();
-    let startup_caps =
-        probe_host_capabilities(probe.as_ref(), backend.as_ref(), BuildCancel::new()).await;
-    policy.validate_for_host(startup_caps.host_threads.max(1))?;
-
-    // Sweep only once `RunLock` is held: no other nix-pacer run on this state dir can then be creating
-    // or relying on `gcroot-*` links, so every dead-PID link found is truly orphaned.
-    let _run_lock = RunLock::acquire(&state_dir, &target.flake_ref)?;
-    let _ = std::fs::remove_file(crate::store::live_state_path(&state_dir));
-    let gcroot_dir = default_gcroot_dir(&state_dir);
-    let mut swept_gcroots = sweep_stale_gcroots(&gcroot_dir);
-    if let Some(legacy_dir) = legacy_runtime_gcroot_dir()
-        && legacy_dir != gcroot_dir
-    {
-        swept_gcroots += sweep_stale_gcroots(&legacy_dir);
-    }
-    if swept_gcroots > 0 {
-        eprintln!("nix-pacer: removed {swept_gcroots} stale GC root symlink(s)");
-    }
-
-    let mut store = Store::open(&db_path)?;
+fn open_and_maintain_store(
+    db_path: &Path,
+    state_dir: &Path,
+    policy: &PolicyConfig,
+    startup_caps: &HostCapabilities,
+) -> Result<Store> {
+    let mut store = Store::open(db_path)?;
     let maint = store.run_startup_maintenance(unix_now_secs())?;
     if maint.crashed_runs > 0 {
         eprintln!(
@@ -86,9 +169,9 @@ pub(crate) async fn cmd_execute(
     if !policy.seed_profiles.is_empty() {
         match apply_policy_seed_profiles(
             &mut store,
-            &state_dir,
+            state_dir,
             &policy.seed_profiles,
-            &startup_caps,
+            startup_caps,
             unix_now_secs(),
         ) {
             Ok(seed_summary) => {
@@ -104,99 +187,139 @@ pub(crate) async fn cmd_execute(
             }
         }
     }
+    Ok(store)
+}
 
-    // Keep `signal_handle` alive through eval, prefetch, build, and activation so SIGINT/SIGTERM
-    // are cleanly propagated and never dropped into a permanently swallowed Tokio signal hook.
-    let cancel = BuildCancel::new();
-    let signal_handle = spawn_signal_listener(cancel.clone())?;
-
+async fn prepare_planned_closure(
+    ctx: &ExecuteContext,
+    target: &TargetArgs,
+    signal_handle: &SignalHandle,
+    cancel: &BuildCancel,
+) -> Result<StepOutcome<PlannedClosure>> {
     // Pin `top_drv` (the `.drv` file itself) immediately after evaluation so concurrent Nix GC
     // cannot reap unbuilt transitive `.drv` files or `inputSrcs` mid-run.
-    let (top_drv, _top_drv_gcroot) = ok_or_interrupted!(
+    let (top_drv, top_drv_gcroot) = match unwrap_or_interrupted(
         eval_and_pin_toplevel(
-            backend.as_ref(),
+            ctx.backend.as_ref(),
             &target.flake_ref,
-            &gcroot_dir,
-            &extra_args,
+            &ctx.gcroot_dir,
+            &ctx.extra_args,
             cancel.clone(),
         )
         .await,
-        &signal_handle,
-        &cancel
-    );
-    let dry_run = ok_or_interrupted!(
-        backend
-            .dry_run_plan(&top_drv, &extra_args, cancel.clone())
-            .await,
-        &signal_handle,
-        &cancel
-    );
+        signal_handle,
+        cancel,
+    )? {
+        StepOutcome::Ready(pinned) => pinned,
+        StepOutcome::Interrupted(code) => return Ok(StepOutcome::Interrupted(code)),
+    };
 
-    let _prefetch_gcroots: Vec<GcRootGuard> = if !dry_run.to_fetch.is_empty() {
+    let dry_run = match unwrap_or_interrupted(
+        ctx.backend
+            .dry_run_plan(&top_drv, &ctx.extra_args, cancel.clone())
+            .await,
+        signal_handle,
+        cancel,
+    )? {
+        StepOutcome::Ready(plan) => plan,
+        StepOutcome::Interrupted(code) => return Ok(StepOutcome::Interrupted(code)),
+    };
+
+    let prefetch_gcroots = if dry_run.to_fetch.is_empty() {
+        Vec::new()
+    } else {
         eprintln!(
             "nix-pacer: pre-fetching {} substitute path(s)...",
             dry_run.to_fetch.len()
         );
-        let links = ok_or_interrupted!(
-            backend
+        let links = match unwrap_or_interrupted(
+            ctx.backend
                 .prefetch_substitutes(
                     &dry_run.to_fetch,
-                    Some(&gcroot_dir),
-                    &extra_args,
+                    Some(&ctx.gcroot_dir),
+                    &ctx.extra_args,
                     cancel.clone(),
                 )
                 .await,
-            &signal_handle,
-            &cancel
-        );
+            signal_handle,
+            cancel,
+        )? {
+            StepOutcome::Ready(links) => links,
+            StepOutcome::Interrupted(code) => return Ok(StepOutcome::Interrupted(code)),
+        };
         links
             .into_iter()
             .map(GcRootGuard::from_existing_link)
             .collect()
-    } else {
-        Vec::new()
     };
 
-    if let Some(code) = interrupted_exit_code(&signal_handle, &cancel) {
-        return Ok(code);
+    if let Some(code) = interrupted_exit_code(signal_handle, cancel) {
+        return Ok(StepOutcome::Interrupted(code));
     }
 
-    let metas = backend.load_derivations(&dry_run.to_build).await?;
+    let metas = ctx.backend.load_derivations(&dry_run.to_build).await?;
+    Ok(StepOutcome::Ready(PlannedClosure {
+        top_drv,
+        dry_run,
+        metas,
+        _top_drv_gcroot: top_drv_gcroot,
+        _prefetch_gcroots: prefetch_gcroots,
+    }))
+}
+
+async fn run_and_activate(
+    ctx: ExecuteContext,
+    closure: PlannedClosure,
+    target: &TargetArgs,
+    action: ActivateAction,
+    target_host: Option<String>,
+    signal_handle: &SignalHandle,
+    cancel: &BuildCancel,
+) -> Result<ExitCode> {
+    let ExecuteContext {
+        extra_args,
+        policy,
+        state_dir,
+        gcroot_dir,
+        backend,
+        probe,
+        startup_caps,
+        store,
+        _run_lock,
+    } = ctx;
+    let PlannedClosure {
+        top_drv,
+        dry_run,
+        metas,
+        _top_drv_gcroot,
+        _prefetch_gcroots,
+    } = closure;
 
     let mut sched_cfg = SchedulerConfig::new(policy, &target.flake_ref, action);
     sched_cfg.retry_failed = target.retry_failed;
     sched_cfg.target_host = target_host.clone();
     sched_cfg.gcroot_dir = Some(gcroot_dir.clone());
     sched_cfg.logs_dir = Some(state_dir.join("logs"));
-    sched_cfg.state_dir = Some(state_dir.clone());
+    sched_cfg.state_dir = Some(state_dir);
     sched_cfg.preprobed_capabilities = Some(startup_caps);
     sched_cfg.extra_args = extra_args.clone();
 
     let ui = create_ui(target.ui_mode());
-    let mut engine = SchedulerEngine::new(sched_cfg, backend.clone(), probe, store, ui);
+    let mut engine = SchedulerEngine::new(
+        sched_cfg,
+        Arc::clone(&backend) as Arc<dyn NixBackend>,
+        probe,
+        store,
+        ui,
+    );
     let result = engine
         .run(&top_drv, &dry_run, metas, cancel.clone())
         .await?;
 
-    for (pkg, current, observed, conf) in &result.profile_notices {
-        eprintln!(
-            "nix-pacer: profile notice: {pkg} ran as {current}, empirical profile observed {observed} (conf={conf:.2}); run `nix-pacer profile suggest`"
-        );
-    }
-
-    if target.ui_mode() != UiMode::Json {
-        eprint!("{}", format_run_summary(&result, dry_run.to_fetch.len()));
-    } else if matches!(
-        result.outcome,
-        RunOutcome::PartialFailed
-            | RunOutcome::AbortedDiskFull
-            | RunOutcome::AbortedStorePathMissing
-    ) {
-        print_failure_summary(&result);
-    }
+    report_run_outcome(&result, dry_run.to_fetch.len(), target.ui_mode());
 
     // Never run activation if a signal arrived (even if the final build raced to completion).
-    if let Some(code) = interrupted_exit_code(&signal_handle, &cancel) {
+    if let Some(code) = interrupted_exit_code(signal_handle, cancel) {
         return Ok(code);
     }
 
@@ -204,56 +327,117 @@ pub(crate) async fn cmd_execute(
         RunOutcome::Interrupted => return Ok(ExitCode::from(130)),
         RunOutcome::PartialFailed
         | RunOutcome::AbortedDiskFull
-        | RunOutcome::AbortedStorePathMissing => {
-            return Ok(ExitCode::FAILURE);
-        }
+        | RunOutcome::AbortedStorePathMissing
+        | RunOutcome::Running
+        | RunOutcome::Crashed => return Ok(ExitCode::FAILURE),
         RunOutcome::Succeeded => {}
-        RunOutcome::Running | RunOutcome::Crashed => return Ok(ExitCode::FAILURE),
     }
 
     if matches!(
         action,
         ActivateAction::Switch | ActivateAction::Test | ActivateAction::Boot
     ) {
-        if !result.top_drv_realized {
-            bail!("top-level derivation {top_drv} was not realized; refusing activation");
-        }
-
-        let (gcroot, out_path) = match (result.top_gcroot, result.top_realized_out_path) {
-            (Some(guard), Some(path)) => (guard, path),
-            (maybe_guard, _) => {
-                drop(maybe_guard);
-                std::fs::create_dir_all(&gcroot_dir).with_context(|| {
-                    format!(
-                        "failed to prepare GC root directory {}",
-                        gcroot_dir.display()
-                    )
-                })?;
-                let link_path = allocate_link_path(&gcroot_dir);
-                let gcroot = GcRootGuard::from_existing_link(link_path.clone());
-                let out_path = ok_or_interrupted!(
-                    backend
-                        .resolve_out_path(&top_drv, &link_path, &extra_args, cancel.clone())
-                        .await,
-                    &signal_handle,
-                    &cancel
-                );
-                (gcroot, out_path)
-            }
-        };
-
-        let activation_plan = ActivationPlan::build(action, &out_path, target_host.as_deref())?;
-        if let Err(err) = activate_with_gcroot_cancellable(&activation_plan, gcroot, &cancel).await
-        {
-            if matches!(err, ActivationError::Interrupted)
-                && let Some(code) = interrupted_exit_code(&signal_handle, &cancel)
-            {
-                return Ok(code);
-            }
-            return Err(err.into());
-        }
+        return activate_realized_toplevel(
+            ActivationTarget {
+                backend: backend.as_ref(),
+                top_drv: &top_drv,
+                gcroot_dir: &gcroot_dir,
+                extra_args: &extra_args,
+                action,
+                target_host: target_host.as_deref(),
+            },
+            result,
+            signal_handle,
+            cancel,
+        )
+        .await;
     }
 
+    Ok(ExitCode::SUCCESS)
+}
+
+fn report_run_outcome(result: &SchedulerResult, cached_count: usize, ui_mode: UiMode) {
+    for (pkg, current, observed, conf) in &result.profile_notices {
+        eprintln!(
+            "nix-pacer: profile notice: {pkg} ran as {current}, empirical profile observed {observed} (conf={conf:.2}); run `nix-pacer profile suggest`"
+        );
+    }
+
+    if ui_mode != UiMode::Json {
+        eprint!("{}", format_run_summary(result, cached_count));
+    } else if matches!(
+        result.outcome,
+        RunOutcome::PartialFailed
+            | RunOutcome::AbortedDiskFull
+            | RunOutcome::AbortedStorePathMissing
+    ) {
+        print_failure_summary(result);
+    }
+}
+
+struct ActivationTarget<'a> {
+    backend: &'a dyn NixBackend,
+    top_drv: &'a DrvPath,
+    gcroot_dir: &'a Path,
+    extra_args: &'a NixPassthroughArgs,
+    action: ActivateAction,
+    target_host: Option<&'a str>,
+}
+
+async fn activate_realized_toplevel(
+    target: ActivationTarget<'_>,
+    result: SchedulerResult,
+    signal_handle: &SignalHandle,
+    cancel: &BuildCancel,
+) -> Result<ExitCode> {
+    if !result.top_drv_realized {
+        bail!(
+            "top-level derivation {} was not realized; refusing activation",
+            target.top_drv
+        );
+    }
+
+    let (gcroot, out_path) = match (result.top_gcroot, result.top_realized_out_path) {
+        (Some(guard), Some(path)) => (guard, path),
+        (maybe_guard, _) => {
+            drop(maybe_guard);
+            std::fs::create_dir_all(target.gcroot_dir).with_context(|| {
+                format!(
+                    "failed to prepare GC root directory {}",
+                    target.gcroot_dir.display()
+                )
+            })?;
+            let link_path = allocate_link_path(target.gcroot_dir);
+            let gcroot = GcRootGuard::from_existing_link(link_path.clone());
+            let out_path = match unwrap_or_interrupted(
+                target
+                    .backend
+                    .resolve_out_path(
+                        target.top_drv,
+                        &link_path,
+                        target.extra_args,
+                        cancel.clone(),
+                    )
+                    .await,
+                signal_handle,
+                cancel,
+            )? {
+                StepOutcome::Ready(path) => path,
+                StepOutcome::Interrupted(code) => return Ok(code),
+            };
+            (gcroot, out_path)
+        }
+    };
+
+    let activation_plan = ActivationPlan::build(target.action, &out_path, target.target_host)?;
+    if let Err(err) = activate_with_gcroot_cancellable(&activation_plan, gcroot, cancel).await {
+        if matches!(err, ActivationError::Interrupted)
+            && let Some(code) = interrupted_exit_code(signal_handle, cancel)
+        {
+            return Ok(code);
+        }
+        return Err(err.into());
+    }
     Ok(ExitCode::SUCCESS)
 }
 

@@ -25,13 +25,15 @@ use crate::types::{
     UiSnapshot, WorkerEvent,
 };
 
-use super::dispatch::{compute_effective_cores, node_launch_candidate, node_sizer_candidate};
 use super::tracker::{
     FailureLogMetadata, MAX_FILENAME_COMPONENT_LEN, RunningBuildTracker, TrackerInit,
     sanitize_filename_component, write_failure_log,
 };
 use super::{
     RunState, SchedulerConfig, SchedulerEngine, build_phase_progress_profiles, scale_phase_profile,
+};
+use crate::scheduler::dispatch_common::{
+    EffectiveCores, compute_effective_cores, node_to_launch_candidate, node_to_sizer_candidate,
 };
 
 #[test]
@@ -342,7 +344,7 @@ fn mid_run_profile_refreshes_candidate_timing_and_preserves_downstream_work() {
     };
 
     let reprobe = BTreeSet::new();
-    let sc_live = node_sizer_candidate(&node, Some(&fresh_profile), &reprobe, true);
+    let sc_live = node_to_sizer_candidate(&node, Some(&fresh_profile), Some(&reprobe), true);
     assert_eq!(sc_live.timing.serial_sec, 18.0);
     assert_eq!(sc_live.timing.parallel_work_sec, 320.0);
     assert_eq!(sc_live.timing.max_useful_cores, Some(14));
@@ -351,7 +353,8 @@ fn mid_run_profile_refreshes_candidate_timing_and_preserves_downstream_work() {
 
     // With auto_apply_profiles = false, empirical timing still refreshes while empirical
     // max_useful_cores cap resets to build_kind default (None for Standard).
-    let lc_no_auto = node_launch_candidate(&node, Some(&fresh_profile), &reprobe, false, false);
+    let lc_no_auto =
+        node_to_launch_candidate(&node, Some(&fresh_profile), Some(&reprobe), false, false);
     assert_eq!(lc_no_auto.sizer.timing.serial_sec, 18.0);
     assert_eq!(lc_no_auto.sizer.timing.parallel_work_sec, 320.0);
     assert_eq!(lc_no_auto.sizer.timing.max_useful_cores, None);
@@ -727,13 +730,19 @@ fn compute_effective_cores_keeps_budget_anchored_across_solo_overlap_and_yellow_
     let solo_32 = make_active("solo-pkg", ScheduleMode::Parallel, false, 32);
     assert_eq!(
         compute_effective_cores(std::slice::from_ref(&solo_32), &green_admission, 32),
-        (32, 32)
+        EffectiveCores {
+            cores_used: 32,
+            core_budget: 32,
+        }
     );
 
     // 2. Single build at 32c after pressure drops to Yellow (green=16, solo=16) -> (32, 16).
     assert_eq!(
         compute_effective_cores(std::slice::from_ref(&solo_32), &yellow_admission, 32),
-        (32, 16)
+        EffectiveCores {
+            cores_used: 32,
+            core_budget: 16,
+        }
     );
 
     // 3. Concurrent builds with temporary installCheckPhase overlap
@@ -744,7 +753,10 @@ fn compute_effective_cores_keeps_budget_anchored_across_solo_overlap_and_yellow_
     let concurrent_12 = make_active("peer-pkg", ScheduleMode::Parallel, false, 12);
     assert_eq!(
         compute_effective_cores(&[qt_check, concurrent_12], &green_admission, 32),
-        (36, 30)
+        EffectiveCores {
+            cores_used: 36,
+            core_budget: 30,
+        }
     );
 
     // 4. Concurrent builds when pressure drops to Yellow (cores_used=30, green=16, solo=16)
@@ -753,13 +765,19 @@ fn compute_effective_cores_keeps_budget_anchored_across_solo_overlap_and_yellow_
     let peer_b = make_active("peer-b", ScheduleMode::Parallel, false, 15);
     assert_eq!(
         compute_effective_cores(&[peer_a.clone(), peer_b], &yellow_admission, 32),
-        (30, 16)
+        EffectiveCores {
+            cores_used: 30,
+            core_budget: 16,
+        }
     );
 
     // 5. Single build at 15c <= green=30 -> (15, 30).
     assert_eq!(
         compute_effective_cores(&[peer_a], &green_admission, 32),
-        (15, 30)
+        EffectiveCores {
+            cores_used: 15,
+            core_budget: 30,
+        }
     );
 
     // 6. Fast-lane (Fetch + Lightweight) builds alongside a single 32c solo build
@@ -768,7 +786,10 @@ fn compute_effective_cores_keeps_budget_anchored_across_solo_overlap_and_yellow_
     let lightweight_job = make_active("wrap-bin", ScheduleMode::Parallel, true, 1);
     assert_eq!(
         compute_effective_cores(&[solo_32, fetch_job, lightweight_job], &green_admission, 32),
-        (32, 32)
+        EffectiveCores {
+            cores_used: 32,
+            core_budget: 32,
+        }
     );
 
     // Extra guard: single build exceeding solo_budget never stretches denominator past solo_budget,
@@ -776,10 +797,26 @@ fn compute_effective_cores_keeps_budget_anchored_across_solo_overlap_and_yellow_
     let oversub_solo = make_active("oversub", ScheduleMode::Parallel, false, 36);
     assert_eq!(
         compute_effective_cores(&[oversub_solo], &green_admission, 32),
-        (36, 32)
+        EffectiveCores {
+            cores_used: 36,
+            core_budget: 32,
+        }
     );
-    assert_eq!(compute_effective_cores(&[], &green_admission, 32), (0, 30));
-    assert_eq!(compute_effective_cores(&[], &yellow_admission, 32), (0, 16));
+    let empty: &[ActiveBuild] = &[];
+    assert_eq!(
+        compute_effective_cores(empty, &green_admission, 32),
+        EffectiveCores {
+            cores_used: 0,
+            core_budget: 30,
+        }
+    );
+    assert_eq!(
+        compute_effective_cores(empty, &yellow_admission, 32),
+        EffectiveCores {
+            cores_used: 0,
+            core_budget: 16,
+        }
+    );
 }
 
 #[test]
@@ -1472,4 +1509,682 @@ fn build_ui_snapshot_populates_active_cores_across_oversub_tail_and_fast_lane() 
     let src = find(&fetched);
     assert_eq!((src.cores, src.active_cores), (1, Some(0)));
     let _ = DummyBackend;
+}
+
+#[tokio::test(start_paused = true)]
+async fn incremental_phase_profile_refresh_updates_only_completed_pkg_and_ignores_failed_samples() {
+    use crate::types::BuildSample;
+
+    struct DummyBackend;
+    #[async_trait::async_trait]
+    impl NixBackend for DummyBackend {
+        async fn check_trusted_user(&self) -> Result<crate::types::TrustStatus> {
+            Ok(crate::types::TrustStatus::Trusted)
+        }
+        async fn probe_daemon_config(&self, _cancel: BuildCancel) -> Result<DaemonConfig> {
+            Ok(DaemonConfig::default())
+        }
+        async fn eval_toplevel(
+            &self,
+            _flake_ref: &str,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<DrvPath> {
+            unreachable!()
+        }
+        async fn dry_run_plan(
+            &self,
+            _top_drv: &DrvPath,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<DryRunPlan> {
+            unreachable!()
+        }
+        async fn prefetch_substitutes(
+            &self,
+            _paths: &[StorePath],
+            _gcroot_dir: Option<&Path>,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<Vec<PathBuf>> {
+            Ok(Vec::new())
+        }
+        async fn load_derivations(&self, _drvs: &[DrvPath]) -> Result<BTreeMap<DrvPath, DrvMeta>> {
+            unreachable!()
+        }
+        async fn run_build(
+            &self,
+            _req: BuildRequest,
+            _tx: mpsc::Sender<WorkerEvent>,
+            _cancel: BuildCancel,
+        ) -> Result<BuildOutcome> {
+            unreachable!()
+        }
+        async fn resolve_out_path(
+            &self,
+            _top_drv: &DrvPath,
+            _out_link: &Path,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<StorePath> {
+            unreachable!()
+        }
+    }
+
+    struct NullUi;
+    impl UiSink for NullUi {
+        fn on_event(&mut self, _event: &UiEvent) {}
+        fn on_snapshot(&mut self, _snapshot: &UiSnapshot) {}
+        fn finish(&mut self) {}
+    }
+
+    let drv_a = DrvPath::from("/nix/store/11111111111111111111111111111111-pkg-a-1.0.drv");
+    let drv_b = DrvPath::from("/nix/store/22222222222222222222222222222222-pkg-b-1.0.drv");
+    let pkg_a = PkgKey::from("pkg-a");
+    let pkg_b = PkgKey::from("pkg-b");
+    let pkg_sentinel = PkgKey::from("sentinel-unrelated");
+
+    let mk_meta = |drv: &DrvPath, name: &str| DrvMeta {
+        drv_path: drv.clone(),
+        name: format!("{name}-1.0"),
+        pname: name.to_owned(),
+        version: "1.0".to_owned(),
+        system: "x86_64-linux".to_owned(),
+        builder: "/bin/sh".into(),
+        builder_args: Vec::new(),
+        outputs: BTreeMap::new(),
+        input_drvs: BTreeMap::new(),
+        input_srcs: Vec::new(),
+        env: BTreeMap::new(),
+        is_fod: false,
+        required_system_features: Vec::new(),
+        accelerator: Accelerator::None,
+        has_pgo_markers: false,
+    };
+    let mk_spec = |drv: &DrvPath, name: &str| DagNodeSpec {
+        drv_path: drv.clone(),
+        pkg_key: PkgKey::from(name),
+        mode: ScheduleMode::Parallel,
+        mode_source: ModeSource::Default,
+        accelerator: Accelerator::None,
+        quiet_host: false,
+        build_kind: BuildKind::Standard,
+        is_lightweight: false,
+        manual_min_cores: None,
+        manual_max_cores: None,
+        timing: BuildKind::Standard.initial_timing(),
+        max_retries: 1,
+        is_mem_heavy: false,
+        matched_rule: None,
+        est_wall_sec: Some(50.0),
+        explicit_outputs: vec!["out".into()],
+    };
+
+    let metas = BTreeMap::from([
+        (drv_a.clone(), mk_meta(&drv_a, "pkg-a")),
+        (drv_b.clone(), mk_meta(&drv_b, "pkg-b")),
+    ]);
+    let specs = BTreeMap::from([
+        (drv_a.clone(), mk_spec(&drv_a, "pkg-a")),
+        (drv_b.clone(), mk_spec(&drv_b, "pkg-b")),
+    ]);
+    let dag = BuildDag::new(&[drv_a.clone(), drv_b.clone()], &metas, specs, None, 16).unwrap();
+
+    let store = Store::open_in_memory().unwrap();
+    let run_id = store
+        .create_run(".#test", None, ActivateAction::Build, &drv_a, 1000)
+        .unwrap();
+
+    let mk_sample =
+        |drv: &DrvPath, pkg: &PkgKey, succeeded: bool, phases: &str, ts: i64| BuildSample {
+            sample_id: None,
+            run_id: Some(run_id),
+            drv_path: drv.clone(),
+            pkg_key: pkg.clone(),
+            pname: pkg.as_str().to_owned(),
+            version: "1.0".to_owned(),
+            assigned_mode: ScheduleMode::Parallel,
+            mode_source: ModeSource::Default,
+            assigned_cores: 8,
+            concurrent_jobs_max: 1,
+            wall_sec: 50.0,
+            phase_durations_json: phases.to_owned(),
+            phase_timeline_json: None,
+            detected_flags_json: "{}".to_owned(),
+            cpu_user_sec: Some(100.0),
+            cpu_sys_sec: Some(5.0),
+            build_phase_cpu_sec: None,
+            peak_active_cores: Some(7.0),
+            peak_total_mem_bytes: Some(GIB),
+            cgroup_memory_peak_bytes: Some(GIB),
+            peak_swap_bytes: Some(0),
+            peak_pids: Some(8),
+            io_read_bytes: None,
+            io_write_bytes: None,
+            attribution_source: AttributionSource::CgroupV2,
+            telemetry_completeness: crate::types::TelemetryCompleteness::Full,
+            oom_killed: false,
+            oom_attribution_source: OomAttributionSource::None,
+            preempted: false,
+            exit_code: if succeeded { 0 } else { 1 },
+            succeeded,
+            failure_class: if succeeded {
+                None
+            } else {
+                Some(FailureClass::DeterministicCompile)
+            },
+            failed_phase: None,
+            log_path: None,
+            retry_count: 0,
+            flaky_pass: false,
+            pressure_band_at_start: PressureBand::Green,
+            host_mem_total_bytes: Some(64 * GIB),
+            host_threads: Some(16),
+            started_ms: ts * 1000,
+            finished_ms: ts * 1000 + 50_000,
+            finished_at: ts,
+        };
+
+    // Prior historical samples in SQLite:
+    // - pkg-a succeeded once with buildPhase=40s
+    // - pkg-a failed once with buildPhase=2s (must NOT dilute phase average)
+    // - pkg-b succeeded with buildPhase=90s (in Store, but stale in memory vs sentinel check)
+    store
+        .insert_build_sample(&mk_sample(
+            &drv_a,
+            &pkg_a,
+            true,
+            r#"{"configurePhase":10.0,"buildPhase":40.0}"#,
+            1010,
+        ))
+        .unwrap();
+    store
+        .insert_build_sample(&mk_sample(
+            &drv_a,
+            &pkg_a,
+            false,
+            r#"{"configurePhase":10.0,"buildPhase":2.0}"#,
+            1020,
+        ))
+        .unwrap();
+    store
+        .insert_build_sample(&mk_sample(
+            &drv_b,
+            &pkg_b,
+            true,
+            r#"{"buildPhase":999.0}"#,
+            1030,
+        ))
+        .unwrap();
+
+    let (worker_tx, _worker_rx) = mpsc::channel(8);
+    let caps = HostCapabilities {
+        host_threads: 16,
+        online_threads: 16,
+        mem_total_bytes: 64 * GIB,
+        ..Default::default()
+    };
+    let existing_b_profile = PhaseProgressProfile {
+        phase_durations_sec: BTreeMap::from([("buildPhase".to_owned(), 77.0)]),
+        total_profiled_sec: 77.0,
+    };
+    let sentinel_profile = PhaseProgressProfile {
+        phase_durations_sec: BTreeMap::from([("installPhase".to_owned(), 12.0)]),
+        total_profiled_sec: 12.0,
+    };
+    let mut state = RunState {
+        run_id,
+        top_drv: drv_a.clone(),
+        start_instant: TokioInstant::now(),
+        start_unix: 1000,
+        start_unix_ms: 1_000_000,
+        dag,
+        metas,
+        profiles: BTreeMap::new(),
+        matcher: PolicyMatcher::new(&PolicyConfig::default()).unwrap(),
+        phase_profiles: BTreeMap::from([
+            (pkg_b.clone(), existing_b_profile.clone()),
+            (pkg_sentinel.clone(), sentinel_profile.clone()),
+        ]),
+        reprobe_keys: BTreeSet::new(),
+        caps: caps.clone(),
+        snapshot: SystemSnapshot::default(),
+        admission: AdmissionController::new(BudgetsConfig::default(), caps),
+        drain: DrainController::new(Default::default()),
+        running_trackers: BTreeMap::new(),
+        task_drvs: BTreeMap::new(),
+        join_set: JoinSet::new(),
+        worker_tx,
+        engine_cancel: BuildCancel::new(),
+        intermediate_gcroots: Vec::new(),
+        top_gcroot: None,
+        top_realized_out_path: None,
+        noticed_profiles: BTreeSet::new(),
+        profile_notices: Vec::new(),
+        telemetry_buffer: Vec::new(),
+        last_telemetry_sec: None,
+        last_exhaustion_warn_sec: None,
+        last_defer_reason: None,
+        live_guard: None,
+        live_warned: false,
+        retry_attempts: 0,
+        preemptions: 0,
+        completed_builds: Vec::new(),
+        shutting_down: false,
+        abort_reason: None,
+        probe_warned: false,
+    };
+
+    let mut engine = SchedulerEngine::new(
+        SchedulerConfig::new(PolicyConfig::default(), ".#test", ActivateAction::Build),
+        Arc::new(DummyBackend),
+        Arc::new(StubProbe::default()),
+        store,
+        Box::new(NullUi),
+    );
+
+    let new_active = ActiveBuild {
+        drv_path: drv_a.clone(),
+        pkg_key: pkg_a.clone(),
+        mode: ScheduleMode::Parallel,
+        mode_source: ModeSource::Default,
+        accelerator: Accelerator::None,
+        quiet_host: false,
+        force_solo: false,
+        is_mem_heavy: false,
+        is_lightweight: false,
+        assigned_cores: 8,
+        effective_core_footprint: 8,
+        predicted_peak_bytes: GIB,
+        live_commit_bytes: GIB,
+        ram_commit_bytes: GIB,
+        est_wall_sec: 70.0,
+        slack_sec: 0.0,
+        phase_profile: None,
+        phase_started_elapsed_sec: 0.0,
+        started_unix: 1050,
+        elapsed_sec: 70.0,
+        current_phase: Some("buildPhase".into()),
+        in_safe_tail: false,
+        attempt: 1,
+        concurrent_jobs_max: 1,
+        pressure_band_at_start: PressureBand::Green,
+        preempting: false,
+    };
+    let new_sample = mk_sample(
+        &drv_a,
+        &pkg_a,
+        true,
+        r#"{"configurePhase":10.0,"buildPhase":60.0}"#,
+        1120,
+    );
+
+    engine
+        .commit_completion_and_notify(&mut state, None, &new_sample, &new_active, 1120)
+        .unwrap();
+
+    // Only `pkg-a` was refreshed from the two succeeded samples (buildPhase avg = (40+60)/2 = 50s);
+    // the failed sample (buildPhase=2s) did not skew it, and `pkg-b` / `sentinel` stayed untouched!
+    let refreshed_a = state.phase_profiles.get(&pkg_a).expect("pkg-a profile");
+    assert!((refreshed_a.phase_durations_sec["configurePhase"] - 10.0).abs() < 1e-9);
+    assert!((refreshed_a.phase_durations_sec["buildPhase"] - 50.0).abs() < 1e-9);
+    assert!((refreshed_a.total_profiled_sec - 60.0).abs() < 1e-9);
+    assert_eq!(state.phase_profiles.get(&pkg_b), Some(&existing_b_profile));
+    assert_eq!(
+        state.phase_profiles.get(&pkg_sentinel),
+        Some(&sentinel_profile)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn joined_worker_and_phase_change_emit_atomic_ui_and_live_snapshots_immediately() {
+    use std::sync::Mutex;
+
+    use crate::store::live_state_path;
+    use crate::supervisor::live::{LiveStateFile, LiveStateGuard};
+    use crate::types::BuildMetrics;
+
+    struct DummyBackend;
+    #[async_trait::async_trait]
+    impl NixBackend for DummyBackend {
+        async fn check_trusted_user(&self) -> Result<crate::types::TrustStatus> {
+            Ok(crate::types::TrustStatus::Trusted)
+        }
+        async fn probe_daemon_config(&self, _cancel: BuildCancel) -> Result<DaemonConfig> {
+            Ok(DaemonConfig::default())
+        }
+        async fn eval_toplevel(
+            &self,
+            _flake_ref: &str,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<DrvPath> {
+            unreachable!()
+        }
+        async fn dry_run_plan(
+            &self,
+            _top_drv: &DrvPath,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<DryRunPlan> {
+            unreachable!()
+        }
+        async fn prefetch_substitutes(
+            &self,
+            _paths: &[StorePath],
+            _gcroot_dir: Option<&Path>,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<Vec<PathBuf>> {
+            Ok(Vec::new())
+        }
+        async fn load_derivations(&self, _drvs: &[DrvPath]) -> Result<BTreeMap<DrvPath, DrvMeta>> {
+            unreachable!()
+        }
+        async fn run_build(
+            &self,
+            req: BuildRequest,
+            _tx: mpsc::Sender<WorkerEvent>,
+            _cancel: BuildCancel,
+        ) -> Result<BuildOutcome> {
+            Ok(BuildOutcome {
+                drv_path: req.drv_path,
+                exit_code: 0,
+                succeeded: true,
+                preempted: false,
+                cancelled: false,
+                wall_sec: 1.0,
+                phase_durations: BTreeMap::new(),
+                phase_timeline: Vec::new(),
+                last_phase: None,
+                detected_flags: Default::default(),
+                log_tail: Vec::new(),
+                realized_outputs: BTreeMap::new(),
+                cgroup_summary: None,
+                attribution_source: AttributionSource::LogOnly,
+                telemetry_completeness: crate::types::TelemetryCompleteness::LogOnly,
+                oom_killed: false,
+                oom_attribution_source: OomAttributionSource::None,
+            })
+        }
+        async fn resolve_out_path(
+            &self,
+            _top_drv: &DrvPath,
+            _out_link: &Path,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<StorePath> {
+            unreachable!()
+        }
+    }
+
+    struct CaptureUi {
+        snaps: Arc<Mutex<Vec<UiSnapshot>>>,
+        live_path: PathBuf,
+        observed_live: Arc<Mutex<Vec<LiveStateFile>>>,
+    }
+    impl UiSink for CaptureUi {
+        fn on_event(&mut self, _event: &UiEvent) {}
+        fn on_snapshot(&mut self, snapshot: &UiSnapshot) {
+            self.snaps.lock().unwrap().push(snapshot.clone());
+            let parsed: LiveStateFile =
+                serde_json::from_str(&std::fs::read_to_string(&self.live_path).unwrap()).unwrap();
+            self.observed_live.lock().unwrap().push(parsed);
+        }
+        fn finish(&mut self) {}
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let live_path = live_state_path(tmp.path());
+
+    let drv1 = DrvPath::from("/nix/store/11111111111111111111111111111111-one-1.0.drv");
+    let drv2 = DrvPath::from("/nix/store/22222222222222222222222222222222-two-1.0.drv");
+    let mk_meta = |drv: &DrvPath, name: &str, deps: &[&DrvPath]| DrvMeta {
+        drv_path: drv.clone(),
+        name: format!("{name}-1.0"),
+        pname: name.to_owned(),
+        version: "1.0".to_owned(),
+        system: "x86_64-linux".to_owned(),
+        builder: "/bin/sh".into(),
+        builder_args: Vec::new(),
+        outputs: BTreeMap::new(),
+        input_drvs: deps
+            .iter()
+            .map(|d| ((*d).clone(), vec!["out".into()]))
+            .collect(),
+        input_srcs: Vec::new(),
+        env: BTreeMap::new(),
+        is_fod: false,
+        required_system_features: Vec::new(),
+        accelerator: Accelerator::None,
+        has_pgo_markers: false,
+    };
+    let mk_spec = |drv: &DrvPath, name: &str| DagNodeSpec {
+        drv_path: drv.clone(),
+        pkg_key: PkgKey::from(name),
+        mode: ScheduleMode::Parallel,
+        mode_source: ModeSource::Default,
+        accelerator: Accelerator::None,
+        quiet_host: false,
+        build_kind: BuildKind::Standard,
+        is_lightweight: false,
+        manual_min_cores: None,
+        manual_max_cores: None,
+        timing: BuildKind::Standard.initial_timing(),
+        max_retries: 1,
+        is_mem_heavy: false,
+        matched_rule: None,
+        est_wall_sec: Some(60.0),
+        explicit_outputs: vec!["out".into()],
+    };
+
+    let metas = BTreeMap::from([
+        (drv1.clone(), mk_meta(&drv1, "one", &[])),
+        (drv2.clone(), mk_meta(&drv2, "two", &[&drv1])),
+    ]);
+    let specs = BTreeMap::from([
+        (drv1.clone(), mk_spec(&drv1, "one")),
+        (drv2.clone(), mk_spec(&drv2, "two")),
+    ]);
+    let mut dag = BuildDag::new(
+        &[drv1.clone(), drv2.clone()],
+        &metas,
+        specs,
+        Some(&drv2),
+        16,
+    )
+    .unwrap();
+    dag.mark_started(
+        &drv1,
+        ActiveBuild {
+            drv_path: drv1.clone(),
+            pkg_key: PkgKey::from("one"),
+            mode: ScheduleMode::Parallel,
+            mode_source: ModeSource::Default,
+            accelerator: Accelerator::None,
+            quiet_host: false,
+            force_solo: false,
+            is_mem_heavy: false,
+            is_lightweight: false,
+            assigned_cores: 8,
+            effective_core_footprint: 8,
+            predicted_peak_bytes: GIB,
+            live_commit_bytes: GIB,
+            ram_commit_bytes: GIB,
+            est_wall_sec: 60.0,
+            slack_sec: 0.0,
+            phase_profile: None,
+            phase_started_elapsed_sec: 0.0,
+            started_unix: 1000,
+            elapsed_sec: 5.0,
+            current_phase: Some("buildPhase".into()),
+            in_safe_tail: false,
+            attempt: 1,
+            concurrent_jobs_max: 1,
+            pressure_band_at_start: PressureBand::Green,
+            preempting: false,
+        },
+    )
+    .unwrap();
+
+    let store = Store::open_in_memory().unwrap();
+    let run_id = store
+        .create_run(".#test", None, ActivateAction::Build, &drv2, 1000)
+        .unwrap();
+
+    let (worker_tx, mut worker_rx) = mpsc::channel(8);
+    let mut trackers = BTreeMap::new();
+    trackers.insert(
+        drv1.clone(),
+        RunningBuildTracker::new(TrackerInit {
+            drv_path: drv1.clone(),
+            pkg_key: PkgKey::from("one"),
+            child_cancel: BuildCancel::new(),
+            out_link: None,
+            started_unix: 1000,
+            started_ms: 1_000_000,
+            host_threads: 16,
+            slice_oom_kills_at_start: None,
+        }),
+    );
+
+    let caps = HostCapabilities {
+        host_threads: 16,
+        online_threads: 16,
+        mem_total_bytes: 64 * GIB,
+        ..Default::default()
+    };
+    let mut state = RunState {
+        run_id,
+        top_drv: drv2.clone(),
+        start_instant: TokioInstant::now(),
+        start_unix: 1000,
+        start_unix_ms: 1_000_000,
+        dag,
+        metas,
+        profiles: BTreeMap::new(),
+        matcher: PolicyMatcher::new(&PolicyConfig::default()).unwrap(),
+        phase_profiles: BTreeMap::new(),
+        reprobe_keys: BTreeSet::new(),
+        caps: caps.clone(),
+        snapshot: SystemSnapshot {
+            mem: MemInfo {
+                mem_total_bytes: 64 * GIB,
+                mem_available_bytes: 48 * GIB,
+                ..Default::default()
+            },
+            host_threads: 16,
+            ..Default::default()
+        },
+        admission: AdmissionController::new(BudgetsConfig::default(), caps),
+        drain: DrainController::new(Default::default()),
+        running_trackers: trackers,
+        task_drvs: BTreeMap::new(),
+        join_set: JoinSet::new(),
+        worker_tx,
+        engine_cancel: BuildCancel::new(),
+        intermediate_gcroots: Vec::new(),
+        top_gcroot: None,
+        top_realized_out_path: None,
+        noticed_profiles: BTreeSet::new(),
+        profile_notices: Vec::new(),
+        telemetry_buffer: Vec::new(),
+        last_telemetry_sec: None,
+        last_exhaustion_warn_sec: None,
+        last_defer_reason: None,
+        live_guard: Some(LiveStateGuard::new(
+            tmp.path(),
+            Some(run_id),
+            ".#test",
+            1000,
+        )),
+        live_warned: false,
+        retry_attempts: 0,
+        preemptions: 0,
+        completed_builds: Vec::new(),
+        shutting_down: false,
+        abort_reason: None,
+        probe_warned: false,
+    };
+
+    let snaps = Arc::new(Mutex::new(Vec::new()));
+    let observed_live = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = SchedulerEngine::new(
+        SchedulerConfig::new(PolicyConfig::default(), ".#test", ActivateAction::Build),
+        Arc::new(DummyBackend),
+        Arc::new(StubProbe::default()),
+        store,
+        Box::new(CaptureUi {
+            snaps: Arc::clone(&snaps),
+            live_path,
+            observed_live: Arc::clone(&observed_live),
+        }),
+    );
+
+    // 1. PhaseChanged immediately emits both `ui.on_snapshot` and updated `live.json`.
+    engine
+        .handle_worker_event_live(
+            WorkerEvent::PhaseChanged {
+                drv_path: drv1.clone(),
+                phase: "fixupPhase".to_owned(),
+                elapsed_sec: 6.0,
+            },
+            &mut state,
+        )
+        .await
+        .unwrap();
+    {
+        let s = snaps.lock().unwrap();
+        let l = observed_live.lock().unwrap();
+        assert_eq!(s.len(), 1);
+        assert_eq!(l.len(), 1);
+        assert_eq!(s[0], l[0].snapshot);
+        assert_eq!(s[0].cores_used, 1);
+        assert_eq!(s[0].active_builds.len(), 1);
+        assert_eq!(s[0].active_builds[0].phase.as_deref(), Some("fixupPhase"));
+        assert_eq!(s[0].active_builds[0].active_cores, Some(1));
+    }
+
+    // 2. Joined worker immediately emits atomic snapshot reflecting completion + dispatch of `drv2`.
+    let handle = state.join_set.spawn(async move {
+        (
+            drv1,
+            Ok(BuildOutcome {
+                drv_path: DrvPath::from("/nix/store/11111111111111111111111111111111-one-1.0.drv"),
+                exit_code: 0,
+                succeeded: true,
+                preempted: false,
+                cancelled: false,
+                wall_sec: 7.0,
+                phase_durations: BTreeMap::new(),
+                phase_timeline: Vec::new(),
+                last_phase: Some("fixupPhase".into()),
+                detected_flags: Default::default(),
+                log_tail: Vec::new(),
+                realized_outputs: BTreeMap::new(),
+                cgroup_summary: None,
+                attribution_source: AttributionSource::LogOnly,
+                telemetry_completeness: crate::types::TelemetryCompleteness::LogOnly,
+                oom_killed: false,
+                oom_attribution_source: OomAttributionSource::None,
+            }),
+        )
+    });
+    let joined = state.join_set.join_next().await.unwrap();
+    let _ = handle;
+    engine
+        .handle_joined_worker(joined, &mut worker_rx, &mut state)
+        .await
+        .unwrap();
+
+    let s = snaps.lock().unwrap();
+    let l = observed_live.lock().unwrap();
+    assert_eq!(s.len(), 2);
+    assert_eq!(l.len(), 2);
+    assert_eq!(s[1], l[1].snapshot);
+    assert_eq!(s[1].realized, 1);
+    assert_eq!(s[1].active_builds.len(), 1);
+    assert_eq!(s[1].active_builds[0].drv_path, drv2);
+    assert_eq!(s[1].cores_used, s[1].active_builds[0].cores);
+    let _ = BuildMetrics::default();
 }

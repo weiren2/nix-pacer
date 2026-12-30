@@ -95,15 +95,6 @@ impl<W: Write + Send> UiSink for AnsiUi<W> {
         }
 
         self.clear_footer();
-        if let Some(finished_drv) = match event {
-            UiEvent::BuildSucceeded { drv_path, .. }
-            | UiEvent::BuildFailed { drv_path, .. }
-            | UiEvent::BuildPreempted { drv_path, .. } => Some(drv_path),
-            _ => None,
-        } && let Some(snap) = &mut self.last_snapshot
-        {
-            snap.active_builds.retain(|b| &b.drv_path != finished_drv);
-        }
         if let Some(line) = format_event_line(event) {
             let _ = writeln!(self.writer, "{line}");
         }
@@ -542,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn ansi_strips_finished_build_from_footer_immediately_on_completion() {
+    fn ansi_on_event_preserves_atomic_snapshot_until_next_on_snapshot() {
         let buf = SharedBuf::default();
         let snap = sample_snapshot();
         let torch = snap.active_builds[0].drv_path.clone();
@@ -554,14 +545,23 @@ mod tests {
             wall_sec: 142.0,
             peak_mem_bytes: Some(18 * GIB),
         });
-        assert!(
-            ui.last_snapshot
-                .as_ref()
-                .unwrap()
-                .active_builds
-                .iter()
-                .all(|b| b.drv_path != torch)
-        );
+        // `on_event` must not partially mutate `active_builds` while `cores_used` / `realized`
+        // remain from the prior snapshot; the next `on_snapshot` updates all fields atomically.
+        let before_snap = ui.last_snapshot.as_ref().unwrap();
+        assert_eq!(before_snap.active_builds.len(), 1);
+        assert_eq!(before_snap.cores_used, 16);
+        assert_eq!(before_snap.realized, 5);
+
+        let mut next_snap = snap;
+        next_snap.active_builds.clear();
+        next_snap.cores_used = 0;
+        next_snap.realized = 6;
+        ui.on_snapshot(&next_snap);
+
+        let after_snap = ui.last_snapshot.as_ref().unwrap();
+        assert!(after_snap.active_builds.is_empty());
+        assert_eq!(after_snap.cores_used, 0);
+        assert_eq!(after_snap.realized, 6);
         ui.finish();
     }
 

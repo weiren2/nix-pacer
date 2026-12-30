@@ -11,14 +11,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
 
 use crate::config::matcher::PolicyMatcher;
 use crate::config::policy::PolicyConfig;
-use crate::control::admission::{AdmissionConfig, AdmissionController, sample_ram_commit_bytes};
+use crate::control::admission::{
+    AdmissionConfig, AdmissionController, HeadroomSnapshot, sample_ram_commit_bytes,
+};
 use crate::control::drain::{DEFAULT_GIANT_WAIT_SEC, DrainController};
 use crate::dag::graph::{BuildDag, DagStats};
 use crate::nix::gcroot::GcRootGuard;
@@ -28,20 +29,20 @@ use crate::profiler::aggregator::{
 };
 use crate::profiler::identity::pkg_key;
 use crate::scheduler::classify::classify_to_dag_spec;
+use crate::scheduler::dispatch_common::{EffectiveCores, compute_effective_cores};
 use crate::store::db::Store;
 use crate::store::run_dag_sidecar_path;
 use crate::supervisor::live::{LiveStateGuard, write_json_atomic};
 use crate::types::{
     ActivateAction, ActiveBuild, ActiveBuildSummary, AttributionSource, BuildCancel, BuildOutcome,
-    CgroupSample, CgroupTarget, DaemonConfig, DeferReason, DrvMeta, DrvPath, DrvStateStatus,
-    DryRunPlan, FailureReport, HostCapabilities, NixBackend, NixPassthroughArgs, NodeState,
-    PhaseProgressProfile, PkgKey, PkgProfile, RunOutcome, RunTelemetrySample, ScheduleMode,
-    StorePath, SystemProbe, SystemSnapshot, UiEvent, UiSink, UiSnapshot, WorkerEvent, unix_now_ms,
-    unix_now_secs,
+    BuildSample, CgroupSample, CgroupTarget, DaemonConfig, DeferReason, DrvMeta, DrvPath,
+    DrvStateStatus, DryRunPlan, FailureReport, HostCapabilities, NixBackend, NixPassthroughArgs,
+    NodeState, PhaseProgressProfile, PkgKey, PkgProfile, RunDagSidecarRef, RunOutcome,
+    RunTelemetrySample, ScheduleMode, StorePath, SystemProbe, SystemSnapshot, UiEvent, UiSink,
+    UiSnapshot, WorkerEvent, unix_now_ms, unix_now_secs,
 };
 
 use self::completion::synthetic_error_outcome;
-use self::dispatch::compute_effective_cores;
 use self::tracker::{RunningBuildTracker, virtual_unix, virtual_unix_ms};
 
 pub use self::tracker::{FailureLogMetadata, sanitize_filename_component, write_failure_log};
@@ -106,13 +107,15 @@ impl SchedulerConfig {
     }
 }
 
-#[derive(Serialize)]
-struct RunDagSidecarRef<'a> {
-    run_id: i64,
-    flake_ref: &'a str,
-    top_drv: &'a DrvPath,
-    dry_run: &'a DryRunPlan,
-    metas: &'a BTreeMap<DrvPath, DrvMeta>,
+struct ActiveSnapshotContext {
+    active_builds: Vec<ActiveBuild>,
+    headroom: HeadroomSnapshot,
+    host_threads: u16,
+    cores: EffectiveCores,
+    psi_io_full10: f64,
+    psi_cpu_some10: Option<f64>,
+    user_psi_cpu_some10: Option<f64>,
+    system_psi_cpu_some10: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -427,21 +430,42 @@ impl RunState {
         }
     }
 
+    fn active_snapshot_context(&self) -> ActiveSnapshotContext {
+        let active_builds: Vec<ActiveBuild> =
+            self.dag.active_builds().into_iter().cloned().collect();
+        let headroom = self
+            .admission
+            .compute_headroom(&self.snapshot, &active_builds);
+        let host_threads = self.caps.host_threads.max(1);
+        let cores = compute_effective_cores(&active_builds, &self.admission, host_threads);
+        ActiveSnapshotContext {
+            active_builds,
+            headroom,
+            host_threads,
+            cores,
+            psi_io_full10: self
+                .snapshot
+                .build_io_psi
+                .as_ref()
+                .map_or(self.snapshot.psi_io.full_avg10, |p| p.full_avg10),
+            psi_cpu_some10: self.snapshot.psi_cpu.as_ref().map(|p| p.some_avg10),
+            user_psi_cpu_some10: self.snapshot.user_psi_cpu.as_ref().map(|p| p.some_avg10),
+            system_psi_cpu_some10: self.snapshot.system_psi_cpu.as_ref().map(|p| p.some_avg10),
+        }
+    }
+
     fn capture_telemetry_sample(&mut self, elapsed_sec: f64) {
-        let active_vec: Vec<ActiveBuild> = self.dag.active_builds().into_iter().cloned().collect();
-        let headroom = self.admission.compute_headroom(&self.snapshot, &active_vec);
-        let (cores_used, core_budget) =
-            compute_effective_cores(&active_vec, &self.admission, self.caps.host_threads);
+        let ctx = self.active_snapshot_context();
         let sample = RunTelemetrySample {
             run_id: self.run_id,
             timestamp_ms: self.now_unix_ms(elapsed_sec),
             pressure_band: self.admission.band(),
-            active_jobs: active_vec.len().min(usize::from(u16::MAX)) as u16,
-            cores_used,
-            core_budget,
+            active_jobs: ctx.active_builds.len().min(usize::from(u16::MAX)) as u16,
+            cores_used: ctx.cores.cores_used,
+            core_budget: ctx.cores.core_budget,
             mem_avail_bytes: self.snapshot.mem.mem_available_bytes,
-            effective_ram_bytes: headroom.effective_ram_bytes,
-            admit_budget_bytes: headroom.admit_budget_bytes,
+            effective_ram_bytes: ctx.headroom.effective_ram_bytes,
+            admit_budget_bytes: ctx.headroom.admit_budget_bytes,
             arc_size_bytes: self.snapshot.zfs_arc.as_ref().map(|a| a.size_bytes),
             arc_reclaim_bytes: self
                 .snapshot
@@ -452,15 +476,11 @@ impl RunState {
             zram_used_bytes: self.snapshot.mem.swap.zram_used_bytes,
             psi_mem_some10: self.snapshot.psi_memory.some_avg10,
             psi_mem_full10: self.snapshot.psi_memory.full_avg10,
-            psi_io_full10: self
-                .snapshot
-                .build_io_psi
-                .as_ref()
-                .map_or(self.snapshot.psi_io.full_avg10, |p| p.full_avg10),
+            psi_io_full10: ctx.psi_io_full10,
             cpu_busy_ratio: self.snapshot.host_cpu_busy_ratio,
-            psi_cpu_some10: self.snapshot.psi_cpu.as_ref().map(|p| p.some_avg10),
-            user_psi_cpu_some10: self.snapshot.user_psi_cpu.as_ref().map(|p| p.some_avg10),
-            system_psi_cpu_some10: self.snapshot.system_psi_cpu.as_ref().map(|p| p.some_avg10),
+            psi_cpu_some10: ctx.psi_cpu_some10,
+            user_psi_cpu_some10: ctx.user_psi_cpu_some10,
+            system_psi_cpu_some10: ctx.system_psi_cpu_some10,
             non_build_busy_cores: self.snapshot.non_build_busy_cores,
         };
         self.telemetry_buffer.push(sample);
@@ -469,12 +489,9 @@ impl RunState {
 
     fn build_ui_snapshot(&self, elapsed_sec: f64) -> UiSnapshot {
         let stats = self.dag.stats();
-        let active_vec: Vec<ActiveBuild> = self.dag.active_builds().into_iter().cloned().collect();
-        let headroom = self.admission.compute_headroom(&self.snapshot, &active_vec);
-        let host_threads = self.caps.host_threads.max(1);
-        let (cores_used, core_budget) =
-            compute_effective_cores(&active_vec, &self.admission, host_threads);
-        let active_builds = active_vec
+        let ctx = self.active_snapshot_context();
+        let active_builds = ctx
+            .active_builds
             .into_iter()
             .map(|a| {
                 let active_cores = Some(a.active_core_footprint());
@@ -507,28 +524,24 @@ impl RunState {
             pressure_band: self.admission.band(),
             drain_target: self.drain.target().clone(),
             defer_reason: self.last_defer_reason,
-            effective_ram_bytes: headroom.effective_ram_bytes,
-            admit_budget_bytes: headroom.admit_budget_bytes,
+            effective_ram_bytes: ctx.headroom.effective_ram_bytes,
+            admit_budget_bytes: ctx.headroom.admit_budget_bytes,
             mem_avail_bytes: self.snapshot.mem.mem_available_bytes,
             zfs_present: self.caps.zfs_present || self.snapshot.zfs_arc.is_some(),
-            arc_reclaimable_bytes: headroom.arc_reclaimable_bytes,
+            arc_reclaimable_bytes: ctx.headroom.arc_reclaimable_bytes,
             disk_swap_used_ratio: self.snapshot.mem.swap.disk_swap_used_ratio(),
             zram_used_ratio: self.snapshot.mem.swap.zram_used_ratio(),
             psi_mem_some10: self.snapshot.psi_memory.some_avg10,
             psi_mem_full10: self.snapshot.psi_memory.full_avg10,
-            psi_io_full10: self
-                .snapshot
-                .build_io_psi
-                .as_ref()
-                .map_or(self.snapshot.psi_io.full_avg10, |p| p.full_avg10),
-            cores_used,
-            core_budget,
-            base_core_budget: self.admission.base_core_budget(host_threads),
+            psi_io_full10: ctx.psi_io_full10,
+            cores_used: ctx.cores.cores_used,
+            core_budget: ctx.cores.core_budget,
+            base_core_budget: self.admission.base_core_budget(ctx.host_threads),
             cpu_contention_trim: self.admission.cpu_contention_trim(),
             non_build_busy_cores: self.snapshot.non_build_busy_cores,
-            user_psi_cpu_some10: self.snapshot.user_psi_cpu.as_ref().map(|p| p.some_avg10),
-            system_psi_cpu_some10: self.snapshot.system_psi_cpu.as_ref().map(|p| p.some_avg10),
-            psi_cpu_some10: self.snapshot.psi_cpu.as_ref().map(|p| p.some_avg10),
+            user_psi_cpu_some10: ctx.user_psi_cpu_some10,
+            system_psi_cpu_some10: ctx.system_psi_cpu_some10,
+            psi_cpu_some10: ctx.psi_cpu_some10,
             active_builds,
             elapsed_sec,
             timestamp_unix: self.now_unix(elapsed_sec),
@@ -721,9 +734,8 @@ impl SchedulerEngine {
 
                 _ = ui_tick.tick() => {
                     state.refresh_active_elapsed();
-                    let ui_snap = state.build_ui_snapshot(state.elapsed_sec());
-                    self.ui.on_snapshot(&ui_snap);
-                    state.publish_live_snapshot(&ui_snap, &mut *self.ui);
+                    let elapsed = state.elapsed_sec();
+                    self.emit_ui_and_live_snapshot(&mut state, elapsed);
                 }
             }
         }
@@ -733,6 +745,12 @@ impl SchedulerEngine {
         }
 
         self.finalize_run(state)
+    }
+
+    fn emit_ui_and_live_snapshot(&mut self, state: &mut RunState, elapsed_sec: f64) {
+        let ui_snap = state.build_ui_snapshot(elapsed_sec);
+        state.publish_live_snapshot(&ui_snap, &mut *self.ui);
+        self.ui.on_snapshot(&ui_snap);
     }
 
     fn emit_drain_change(&mut self, state: &RunState, changed: bool) {
@@ -806,6 +824,11 @@ impl SchedulerEngine {
         if !state.shutting_down && !state.dag.is_complete() {
             self.try_dispatch(state, now_sec)?;
         }
+        if state.dag.is_complete() {
+            state.last_defer_reason = None;
+        }
+        let snap_elapsed = state.elapsed_sec();
+        self.emit_ui_and_live_snapshot(state, snap_elapsed);
         Ok(())
     }
 
@@ -1085,22 +1108,26 @@ impl SchedulerEngine {
         ev: WorkerEvent,
         state: &mut RunState,
     ) -> Result<()> {
+        let mut phase_updated = false;
         if let WorkerEvent::PhaseChanged {
             ref drv_path,
             ref phase,
             ..
         } = ev
             && let Some(tracker) = state.running_trackers.get(drv_path)
-            && (is_build_phase(tracker.current_phase.as_deref())
-                || is_build_phase(Some(phase.as_str())))
         {
-            let target = CgroupTarget {
-                drv_path: tracker.drv_path.clone(),
-                drv_hash: tracker.drv_hash.clone(),
-                solo_mode: state.running_trackers.len() == 1,
-            };
-            if let Ok(Some(sample)) = self.probe.sample_cgroup(&target).await {
-                state.apply_cgroup_sample(drv_path, &sample);
+            phase_updated = true;
+            if is_build_phase(tracker.current_phase.as_deref())
+                || is_build_phase(Some(phase.as_str()))
+            {
+                let target = CgroupTarget {
+                    drv_path: tracker.drv_path.clone(),
+                    drv_hash: tracker.drv_hash.clone(),
+                    solo_mode: state.running_trackers.len() == 1,
+                };
+                if let Ok(Some(sample)) = self.probe.sample_cgroup(&target).await {
+                    state.apply_cgroup_sample(drv_path, &sample);
+                }
             }
         }
 
@@ -1109,6 +1136,11 @@ impl SchedulerEngine {
             let now_sec = state.elapsed_sec();
             state.refresh_active_elapsed();
             self.try_dispatch(state, now_sec)?;
+        }
+        if phase_updated {
+            state.refresh_active_elapsed();
+            let snap_elapsed = state.elapsed_sec();
+            self.emit_ui_and_live_snapshot(state, snap_elapsed);
         }
         Ok(())
     }
@@ -1154,48 +1186,66 @@ impl SchedulerEngine {
     }
 }
 
-pub(super) fn build_phase_progress_profiles(
-    rows: Vec<(PkgKey, String, f64, u16)>,
-) -> BTreeMap<PkgKey, PhaseProgressProfile> {
-    let mut accum: BTreeMap<PkgKey, BTreeMap<String, (f64, usize)>> = BTreeMap::new();
-    for (pkg_key, phase_json, _wall_sec, _cores) in rows {
-        let Ok(phases) = serde_json::from_str::<BTreeMap<String, f64>>(&phase_json) else {
+fn aggregate_phase_progress_profile<'a>(
+    phase_jsons: impl IntoIterator<Item = &'a str>,
+) -> Option<PhaseProgressProfile> {
+    let mut phase_sums: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    for phase_json in phase_jsons {
+        let Ok(phases) = serde_json::from_str::<BTreeMap<String, f64>>(phase_json) else {
             continue;
         };
         if !phases.values().any(|d| d.is_finite() && *d > 0.0) {
             continue;
         }
-        let pkg_entry = accum.entry(pkg_key).or_default();
         for (phase, dur) in phases {
             if dur.is_finite() && dur > 0.0 {
-                let entry = pkg_entry.entry(phase).or_insert((0.0, 0));
+                let entry = phase_sums.entry(phase).or_insert((0.0, 0));
                 entry.0 += dur;
                 entry.1 += 1;
             }
         }
     }
 
-    accum
-        .into_iter()
-        .filter_map(|(pkg_key, phase_sums)| {
-            let mut phase_durations_sec = BTreeMap::new();
-            let mut total_profiled_sec = 0.0_f64;
-            for (phase, (sum, count)) in phase_sums {
-                if count > 0 {
-                    let avg = sum / (count as f64);
-                    if avg.is_finite() && avg > 0.0 {
-                        total_profiled_sec += avg;
-                        phase_durations_sec.insert(phase, avg);
-                    }
-                }
+    let mut phase_durations_sec = BTreeMap::new();
+    let mut total_profiled_sec = 0.0_f64;
+    for (phase, (sum, count)) in phase_sums {
+        if count > 0 {
+            let avg = sum / (count as f64);
+            if avg.is_finite() && avg > 0.0 {
+                total_profiled_sec += avg;
+                phase_durations_sec.insert(phase, avg);
             }
-            (!phase_durations_sec.is_empty()).then_some((
-                pkg_key,
-                PhaseProgressProfile {
-                    phase_durations_sec,
-                    total_profiled_sec,
-                },
-            ))
+        }
+    }
+    (!phase_durations_sec.is_empty()).then_some(PhaseProgressProfile {
+        phase_durations_sec,
+        total_profiled_sec,
+    })
+}
+
+pub(super) fn build_pkg_phase_progress_profile(
+    samples: &[BuildSample],
+) -> Option<PhaseProgressProfile> {
+    aggregate_phase_progress_profile(
+        samples
+            .iter()
+            .filter(|s| s.succeeded && s.is_profile_eligible())
+            .map(|s| s.phase_durations_json.as_str()),
+    )
+}
+
+pub(super) fn build_phase_progress_profiles(
+    rows: Vec<(PkgKey, String, f64, u16)>,
+) -> BTreeMap<PkgKey, PhaseProgressProfile> {
+    let mut grouped: BTreeMap<PkgKey, Vec<String>> = BTreeMap::new();
+    for (pkg_key, phase_json, _wall_sec, _cores) in rows {
+        grouped.entry(pkg_key).or_default().push(phase_json);
+    }
+    grouped
+        .into_iter()
+        .filter_map(|(pkg_key, jsons)| {
+            aggregate_phase_progress_profile(jsons.iter().map(String::as_str))
+                .map(|profile| (pkg_key, profile))
         })
         .collect()
 }

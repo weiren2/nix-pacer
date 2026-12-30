@@ -26,7 +26,7 @@ use super::tracker::{
     write_failure_log,
 };
 use super::{
-    AbortReason, CompletedBuildSummary, RunState, SchedulerEngine, build_phase_progress_profiles,
+    AbortReason, CompletedBuildSummary, RunState, SchedulerEngine, build_pkg_phase_progress_profile,
 };
 
 const KERNEL_OOM_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -594,7 +594,7 @@ impl SchedulerEngine {
         Ok(())
     }
 
-    fn commit_completion_and_notify(
+    pub(super) fn commit_completion_and_notify(
         &mut self,
         state: &mut RunState,
         drv_state: Option<&DrvStateRecord>,
@@ -659,11 +659,15 @@ impl SchedulerEngine {
                 .is_some_and(FailureClass::is_environmental_abort)
             && sample.phase_durations_json != "{}"
         {
-            let rows = self
+            let pkg_samples = self
                 .store
-                .list_recent_phase_duration_samples(ROLLING_WINDOW)
-                .context("failed to refresh phase progress profiles")?;
-            state.phase_profiles = build_phase_progress_profiles(rows);
+                .list_non_preempted_samples_for_pkg(pkg_key, ROLLING_WINDOW)
+                .context("failed to refresh phase progress profile")?;
+            if let Some(phase_profile) = build_pkg_phase_progress_profile(&pkg_samples) {
+                state.phase_profiles.insert(pkg_key.clone(), phase_profile);
+            } else {
+                state.phase_profiles.remove(pkg_key);
+            }
         }
 
         if let Some(updated_profile) = updated {

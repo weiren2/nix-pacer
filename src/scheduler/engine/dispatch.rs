@@ -1,54 +1,48 @@
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use crate::config::matcher::profile_disqualifies_lightweight;
-use crate::control::admission::{
-    AdmissionController, DispatchInput, LaunchCandidate, PlannedLaunch,
-};
-use crate::control::drain::TopReadyJob;
-use crate::control::sizer::{
-    SizerCandidate, effective_admit_mem_bytes, min_parallel_cores, pool_min_parallel_cores,
-    resolve_core_bounds,
-};
-use crate::dag::graph::{BuildDag, DagNode};
+use crate::control::admission::PlannedLaunch;
 use crate::nix::gcroot::allocate_link_path;
-use crate::scheduler::classify::resolve_node_timing;
-use crate::types::{
-    ActiveBuild, BuildRequest, DeferReason, DrainTarget, DrvPath, ModeSource, PkgKey, PkgProfile,
-    ScheduleMode, UiEvent,
+use crate::scheduler::dispatch_common::{
+    ActiveBuildInit, DrainBarrierInput, build_active_build_record,
+    collect_ready_dispatch_candidates, resolve_host_mem_total, update_drain_barrier_for,
 };
+use crate::types::{ActiveBuild, BuildRequest, DeferReason, ModeSource, ScheduleMode, UiEvent};
 
 use super::tracker::{RunningBuildTracker, TrackerInit};
 use super::{RunState, SchedulerEngine, scale_phase_profile};
 
-struct DispatchCandidates<'a> {
-    ready_fetch: Vec<LaunchCandidate<'a>>,
-    ready_lightweight: Vec<LaunchCandidate<'a>>,
-    ready_compute: Vec<LaunchCandidate<'a>>,
-    unstarted_compute: Vec<SizerCandidate<'a>>,
-}
-
 impl SchedulerEngine {
     pub(super) fn try_dispatch(&mut self, state: &mut RunState, now_sec: f64) -> Result<()> {
         let host_threads = state.caps.host_threads.max(1);
-        let host_mem_total = if state.snapshot.mem.mem_total_bytes > 0 {
-            state.snapshot.mem.mem_total_bytes
-        } else {
-            state.caps.mem_total_bytes
-        };
+        let host_mem_total = resolve_host_mem_total(&state.snapshot, &state.caps);
         let auto_apply = self.config.policy.auto_apply_profiles;
 
         let active_vec: Vec<ActiveBuild> = state.dag.active_builds().into_iter().cloned().collect();
-        self.update_drain_barrier(state, &active_vec, host_threads, host_mem_total, now_sec);
+        let drain_changed = update_drain_barrier_for(
+            &mut state.drain,
+            &DrainBarrierInput {
+                dag: &state.dag,
+                admission: &state.admission,
+                profiles: &state.profiles,
+                reprobe_keys: Some(&state.reprobe_keys),
+                active_builds: &active_vec,
+                snapshot: &state.snapshot,
+                host_threads,
+                host_mem_total,
+                auto_apply_profiles: auto_apply,
+                now_sec,
+            },
+        );
+        self.emit_drain_change(state, drain_changed);
 
         let pool_cores = state.admission.core_budget(host_threads);
         let plan = {
-            let Some(candidates) = collect_dispatch_candidates(
+            let Some(candidates) = collect_ready_dispatch_candidates(
                 &state.dag,
                 &state.profiles,
-                &state.reprobe_keys,
+                Some(&state.reprobe_keys),
                 auto_apply,
                 pool_cores,
             ) else {
@@ -56,16 +50,7 @@ impl SchedulerEngine {
                 return Ok(());
             };
             state.admission.plan_next_launches(
-                DispatchInput {
-                    ready_fetch: &candidates.ready_fetch,
-                    ready_lightweight: &candidates.ready_lightweight,
-                    ready_compute: &candidates.ready_compute,
-                    unstarted_compute: &candidates.unstarted_compute,
-                    active: &active_vec,
-                    snapshot: &state.snapshot,
-                    auto_apply_profiles: auto_apply,
-                    now_sec,
-                },
+                candidates.as_dispatch_input(&active_vec, &state.snapshot, auto_apply, now_sec),
                 &mut state.drain,
             )
         };
@@ -107,76 +92,6 @@ impl SchedulerEngine {
         Ok(())
     }
 
-    fn update_drain_barrier(
-        &mut self,
-        state: &mut RunState,
-        active_vec: &[ActiveBuild],
-        host_threads: u16,
-        host_mem_total: u64,
-        now_sec: f64,
-    ) {
-        let core_budget = state.admission.core_budget(host_threads);
-        let ready_exclusives: Vec<DrvPath> = state
-            .dag
-            .ready_compute_candidates_for(core_budget)
-            .into_iter()
-            .filter(|n| n.mode.is_exclusive())
-            .map(|n| n.drv_path.clone())
-            .collect();
-
-        if let Some(first_excl) = ready_exclusives.first() {
-            let target_still_ready = matches!(
-                state.drain.target(),
-                DrainTarget::Exclusive(cur) if ready_exclusives.contains(cur)
-            );
-            if !target_still_ready {
-                let changed = state.drain.request_exclusive(first_excl.clone());
-                self.emit_drain_change(state, changed);
-            }
-            return;
-        }
-
-        if matches!(state.drain.target(), DrainTarget::Exclusive(_)) {
-            let changed = state.drain.clear();
-            self.emit_drain_change(state, changed);
-        }
-
-        let auto_apply = self.config.policy.auto_apply_profiles;
-        let headroom = state
-            .admission
-            .compute_headroom(&state.snapshot, active_vec);
-        let top_compute = state
-            .dag
-            .ready_compute_candidates_for(core_budget)
-            .into_iter()
-            .next()
-            .map(|n| {
-                let prof = state.profiles.get(&n.pkg_key);
-                let sc = node_sizer_candidate(n, prof, &state.reprobe_keys, auto_apply);
-                let bounds =
-                    resolve_core_bounds(&sc, core_budget, host_threads, host_mem_total, auto_apply);
-                let min_c =
-                    min_parallel_cores(&sc, bounds, core_budget, headroom.effective_ram_bytes);
-                let min_mem = effective_admit_mem_bytes(&sc, min_c);
-                (n.drv_path.clone(), min_mem, n.force_solo())
-            });
-        let top_job = top_compute
-            .as_ref()
-            .map(|(drv_path, min_mem_bytes, force_solo)| TopReadyJob {
-                drv_path,
-                min_mem_bytes: *min_mem_bytes,
-                force_solo: *force_solo,
-            });
-        let changed = state.drain.update_reservation(
-            top_job,
-            headroom.effective_ram_bytes,
-            headroom.admit_budget_bytes,
-            active_vec.len(),
-            now_sec,
-        );
-        self.emit_drain_change(state, changed);
-    }
-
     fn launch_admitted_build(
         &mut self,
         state: &mut RunState,
@@ -189,18 +104,25 @@ impl SchedulerEngine {
         let now_ms = state.now_unix_ms(now_sec);
         let drv = launch.drv_path.clone();
         let new_concurrency = (active_count_before + 1).min(usize::from(u16::MAX)) as u16;
-        let (active, outputs) = {
+        let (mut active, outputs) = {
             let node = state.dag.node(&drv).expect("ready drv exists");
-            let active = build_active_record(
+            let active = build_active_build_record(ActiveBuildInit {
                 node,
-                &launch,
-                state,
-                new_concurrency,
-                now_unix,
-                self.config.policy.auto_apply_profiles,
-            );
+                launch: &launch,
+                profile: state.profiles.get(&node.pkg_key),
+                caps: &state.caps,
+                pressure_band: state.admission.band(),
+                concurrent_jobs_max: new_concurrency,
+                started_unix: now_unix,
+                auto_apply_profiles: self.config.policy.auto_apply_profiles,
+            });
             (active, node.required_outputs.clone())
         };
+        active.phase_profile = state
+            .phase_profiles
+            .get(&active.pkg_key)
+            .map(|p| scale_phase_profile(p, active.est_wall_sec));
+
         let is_solo = active.force_solo || is_sole_launch;
         let out_link = self.config.gcroot_dir.as_deref().map(allocate_link_path);
 
@@ -278,222 +200,5 @@ impl SchedulerEngine {
         });
         state.task_drvs.insert(handle.id(), drv);
         Ok(())
-    }
-}
-
-fn collect_dispatch_candidates<'a>(
-    dag: &'a BuildDag,
-    profiles: &'a BTreeMap<PkgKey, PkgProfile>,
-    reprobe_keys: &BTreeSet<PkgKey>,
-    auto_apply: bool,
-    pool_cores: u16,
-) -> Option<DispatchCandidates<'a>> {
-    let pool_cores = pool_cores.max(1);
-    let ready_fetch_nodes = dag.ready_fetch_candidates();
-    let ready_lw_nodes = dag.ready_lightweight_candidates();
-    let ready_compute_nodes = dag.ready_compute_candidates_for(pool_cores);
-    if ready_fetch_nodes.is_empty() && ready_lw_nodes.is_empty() && ready_compute_nodes.is_empty() {
-        return None;
-    }
-
-    let ready_fetch: Vec<LaunchCandidate<'a>> = ready_fetch_nodes
-        .iter()
-        .map(|n| {
-            node_launch_candidate(n, profiles.get(&n.pkg_key), reprobe_keys, auto_apply, false)
-        })
-        .collect();
-
-    let mut ready_lightweight: Vec<LaunchCandidate<'a>> = Vec::with_capacity(ready_lw_nodes.len());
-    let mut ready_compute: Vec<LaunchCandidate<'a>> = Vec::with_capacity(ready_compute_nodes.len());
-    let mut demoted_any_lightweight = false;
-
-    for n in ready_lw_nodes {
-        let profile = profiles.get(&n.pkg_key);
-        let still_lightweight = n.is_active_lightweight()
-            && n.mode == ScheduleMode::Parallel
-            && !profile_disqualifies_lightweight(profile);
-        if still_lightweight {
-            ready_lightweight.push(node_launch_candidate(
-                n,
-                profile,
-                reprobe_keys,
-                auto_apply,
-                true,
-            ));
-        } else {
-            ready_compute.push(node_launch_candidate(
-                n,
-                profile,
-                reprobe_keys,
-                auto_apply,
-                false,
-            ));
-            demoted_any_lightweight = true;
-        }
-    }
-
-    for n in ready_compute_nodes {
-        ready_compute.push(node_launch_candidate(
-            n,
-            profiles.get(&n.pkg_key),
-            reprobe_keys,
-            auto_apply,
-            false,
-        ));
-    }
-
-    if demoted_any_lightweight {
-        let nominal_c = pool_min_parallel_cores(pool_cores);
-        ready_compute.sort_by(|a, b| {
-            let pa = a.sizer.effective_priority_sec(
-                pool_cores,
-                if a.sizer.mode.is_single_core() {
-                    1
-                } else {
-                    nominal_c
-                },
-            );
-            let pb = b.sizer.effective_priority_sec(
-                pool_cores,
-                if b.sizer.mode.is_single_core() {
-                    1
-                } else {
-                    nominal_c
-                },
-            );
-            pb.total_cmp(&pa)
-                .then_with(|| a.sizer.drv_path.cmp(b.sizer.drv_path))
-        });
-    }
-
-    let unstarted_compute: Vec<SizerCandidate<'a>> = dag
-        .unstarted_compute_nodes_for(pool_cores)
-        .into_iter()
-        .map(|n| node_sizer_candidate(n, profiles.get(&n.pkg_key), reprobe_keys, auto_apply))
-        .collect();
-
-    Some(DispatchCandidates {
-        ready_fetch,
-        ready_lightweight,
-        ready_compute,
-        unstarted_compute,
-    })
-}
-
-fn build_active_record(
-    node: &DagNode,
-    launch: &PlannedLaunch,
-    state: &RunState,
-    new_concurrency: u16,
-    now_unix: i64,
-    auto_apply_profiles: bool,
-) -> ActiveBuild {
-    let profile = state.profiles.get(&node.pkg_key);
-    let live_timing = resolve_node_timing(node.build_kind, profile, auto_apply_profiles);
-    let est_wall_sec = live_timing.wall_sec_at(launch.cores);
-    let is_mem_heavy = !launch.is_lightweight
-        && node.mode != ScheduleMode::Fetch
-        && state
-            .caps
-            .is_mem_heavy(launch.estimated_commit_bytes, profile);
-
-    let phase_profile = state
-        .phase_profiles
-        .get(&node.pkg_key)
-        .map(|p| scale_phase_profile(p, est_wall_sec));
-
-    ActiveBuild {
-        drv_path: node.drv_path.clone(),
-        pkg_key: node.pkg_key.clone(),
-        mode: node.mode,
-        mode_source: node.mode_source,
-        accelerator: node.accelerator,
-        quiet_host: node.quiet_host,
-        force_solo: node.force_solo(),
-        is_mem_heavy,
-        is_lightweight: launch.is_lightweight,
-        assigned_cores: launch.cores,
-        effective_core_footprint: launch.effective_core_footprint,
-        predicted_peak_bytes: launch.estimated_commit_bytes,
-        live_commit_bytes: 0,
-        ram_commit_bytes: 0,
-        est_wall_sec,
-        slack_sec: 0.0,
-        phase_profile,
-        phase_started_elapsed_sec: 0.0,
-        started_unix: now_unix,
-        elapsed_sec: 0.0,
-        current_phase: None,
-        in_safe_tail: false,
-        attempt: node.next_attempt(),
-        concurrent_jobs_max: new_concurrency,
-        pressure_band_at_start: state.admission.band(),
-        preempting: false,
-    }
-}
-
-pub(super) fn compute_effective_cores(
-    active_builds: &[ActiveBuild],
-    admission: &AdmissionController,
-    host_threads: u16,
-) -> (u16, u16) {
-    let cores_used = active_builds
-        .iter()
-        .map(|a| u32::from(a.active_core_footprint()))
-        .sum::<u32>()
-        .min(u32::from(u16::MAX)) as u16;
-    let active_compute = active_builds.iter().filter(|a| !a.is_fast_lane()).count();
-    let green_budget = admission.core_budget(host_threads);
-    let solo_budget = admission.solo_core_budget(host_threads);
-    let core_budget = if active_compute == 1 && cores_used > green_budget {
-        solo_budget
-    } else {
-        green_budget
-    };
-    (cores_used, core_budget)
-}
-
-pub(super) fn node_sizer_candidate<'a>(
-    node: &'a DagNode,
-    profile: Option<&'a PkgProfile>,
-    reprobe_keys: &BTreeSet<PkgKey>,
-    auto_apply_profiles: bool,
-) -> SizerCandidate<'a> {
-    let should_reprobe = auto_apply_profiles
-        && node.mode_source != ModeSource::Manual
-        && reprobe_keys.contains(&node.pkg_key);
-    let timing = resolve_node_timing(node.build_kind, profile, auto_apply_profiles);
-    SizerCandidate {
-        drv_path: &node.drv_path,
-        mode: node.mode,
-        mode_source: node.mode_source,
-        build_kind: node.build_kind,
-        profile,
-        timing,
-        manual_min_cores: node.manual_min_cores,
-        manual_max_cores: node.manual_max_cores,
-        retry_cores_cap: node.retry_constraint.as_ref().map(|c| c.cores),
-        retry_mem_multiplier: node.retry_mem_multiplier(),
-        critical_path_sec: node.critical_path_sec,
-        downstream_critical_path_sec: node.downstream_critical_path_sec(),
-        downstream_compute_count: node.downstream_compute_count,
-        downstream_compute_work_sec: node.downstream_compute_work_sec,
-        should_reprobe,
-        is_mem_heavy: node.is_mem_heavy,
-    }
-}
-
-pub(super) fn node_launch_candidate<'a>(
-    node: &'a DagNode,
-    profile: Option<&'a PkgProfile>,
-    reprobe_keys: &BTreeSet<PkgKey>,
-    auto_apply_profiles: bool,
-    is_lightweight: bool,
-) -> LaunchCandidate<'a> {
-    LaunchCandidate {
-        sizer: node_sizer_candidate(node, profile, reprobe_keys, auto_apply_profiles),
-        is_lightweight,
-        quiet_host: node.quiet_host,
-        force_solo: node.force_solo(),
     }
 }
