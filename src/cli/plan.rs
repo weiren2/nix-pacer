@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -9,6 +10,11 @@ use crate::dag::graph::DagNode;
 use crate::nix::backend::RealNixBackend;
 use crate::nix::cli::parse_nix_passthrough_args;
 use crate::probe::default_probe;
+use crate::profiler::cache_miss::{
+    CacheMissSummary, attribute_cache_misses, format_cache_miss_summary_human,
+    probe_leaf_cache_status,
+};
+use crate::profiler::replay::{SimulationInput, simulate_dag};
 use crate::scheduler::engine::build_planned_dag;
 use crate::store::Store;
 use crate::supervisor::signal::spawn_signal_listener;
@@ -52,11 +58,16 @@ struct PlanJson {
     max_jobs: u16,
     to_fetch: usize,
     to_build: usize,
+    cp_sec: f64,
+    total_work_sec: f64,
+    closure_eta_sec: f64,
+    cache_miss_summary: CacheMissSummary,
     exclusive_nodes: Vec<String>,
     nodes: Vec<PlanNodeJson>,
 }
 
 pub(crate) async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
+    let check_cache = args.check_cache;
     let target = args.target;
     let extra_args = parse_nix_passthrough_args(&target.nix_args)?;
     let policy = PolicyConfig::load(&target.policy_overrides())?;
@@ -101,6 +112,46 @@ pub(crate) async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
     let solo_cores = policy.budgets.resolved_solo_cores(threads);
     let min_parallel_cores = pool_min_parallel_cores(green_cores);
     let max_jobs = policy.budgets.resolved_max_jobs(&caps);
+
+    let cp_sec = planned
+        .dag
+        .nodes()
+        .map(|n| n.critical_path_sec)
+        .fold(0.0_f64, f64::max);
+    let total_work_sec: f64 = planned
+        .dag
+        .nodes()
+        .filter(|n| {
+            !matches!(
+                n.state,
+                NodeState::FailedPermanent(_) | NodeState::Pruned { .. }
+            )
+        })
+        .map(|n| n.timing.wall_sec_at(1))
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .sum();
+    let empty_overrides = BTreeMap::new();
+    let sim = simulate_dag(SimulationInput {
+        top_drv: &top_drv,
+        dry_run: &dry_run,
+        metas: &planned.metas,
+        policy: &policy,
+        caps: &caps,
+        profiles: &planned.profiles,
+        sample_overrides: &empty_overrides,
+        base_snapshot: None,
+    })?;
+    let closure_eta_sec = sim.makespan_sec;
+
+    let mut cache_miss_summary = attribute_cache_misses(&dry_run, &planned.metas);
+    if check_cache && !dry_run.to_build.is_empty() {
+        probe_leaf_cache_status(
+            backend.nix_bin(),
+            &mut cache_miss_summary,
+            cancel.child_token(),
+        )
+        .await;
+    }
 
     let ordered = planned.dag.critical_path_order();
     let exclusive_nodes: Vec<String> = ordered
@@ -155,6 +206,10 @@ pub(crate) async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
             max_jobs,
             to_fetch: dry_run.to_fetch.len(),
             to_build: dry_run.to_build.len(),
+            cp_sec,
+            total_work_sec,
+            closure_eta_sec,
+            cache_miss_summary,
             exclusive_nodes,
             nodes,
         };
@@ -181,6 +236,15 @@ pub(crate) async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
         stats.failed,
         stats.pruned,
     );
+    if !dry_run.to_build.is_empty() {
+        println!(
+            "Closure ETA : {} (critical path: {}, total 1c work: {})",
+            format_duration(closure_eta_sec),
+            format_duration(cp_sec),
+            format_duration(total_work_sec),
+        );
+        print!("{}", format_cache_miss_summary_human(&cache_miss_summary));
+    }
     if !exclusive_nodes.is_empty() {
         println!("Exclusive   : {}", exclusive_nodes.join(", "));
     }
@@ -431,5 +495,39 @@ mod tests {
         assert_eq!(cap(&flaky, None, true), 8);
         let flaky_raised = make_node(ScheduleMode::Flaky, false, Some(12), None, None);
         assert_eq!(cap(&flaky_raised, None, true), 12);
+    }
+
+    #[test]
+    fn plan_json_serializes_closure_eta_and_cache_miss_summary() {
+        let out = PlanJson {
+            flake_ref: ".#workstation".to_owned(),
+            top_drv: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-top.drv".to_owned(),
+            host_threads: 16,
+            mem_total_bytes: 64 * GIB,
+            green_cores: 15,
+            solo_cores: 16,
+            min_parallel_cores: 3,
+            max_jobs: 4,
+            to_fetch: 10,
+            to_build: 2,
+            cp_sec: 45.0,
+            total_work_sec: 120.0,
+            closure_eta_sec: 32.5,
+            cache_miss_summary: CacheMissSummary {
+                total_to_build: 2,
+                root_miss_count: 1,
+                transitive_rebuild_count: 1,
+                ..Default::default()
+            },
+            exclusive_nodes: Vec::new(),
+            nodes: Vec::new(),
+        };
+        let rendered = serde_json::to_string(&out).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(val["closure_eta_sec"], 32.5);
+        assert_eq!(val["cp_sec"], 45.0);
+        assert_eq!(val["total_work_sec"], 120.0);
+        assert_eq!(val["cache_miss_summary"]["root_miss_count"], 1);
+        assert_eq!(val["cache_miss_summary"]["transitive_rebuild_count"], 1);
     }
 }

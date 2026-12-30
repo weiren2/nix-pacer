@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{Context, Result, bail};
@@ -7,8 +8,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::profiler::aggregator::{ROLLING_WINDOW, aggregate_profile};
-use crate::store::db::Store;
-use crate::types::{BuildSample, EnumParseError, PkgKey, PkgProfile};
+use crate::store::{Store, seeded_state_path};
+use crate::types::{BuildSample, EnumParseError, HostCapabilities, PkgKey, PkgProfile};
 
 pub const PROFILE_BUNDLE_SCHEMA_VERSION: &str = "nix-pacer-profile-bundle/v1";
 
@@ -543,6 +544,395 @@ pub fn format_import_summary(summary: &ImportSummary, strategy: ImportStrategy) 
     )
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebuildSummary {
+    pub rebuilt_packages: usize,
+    pub skipped_fod: usize,
+    pub skipped_no_eligible_samples: usize,
+}
+
+/// Recomputes `pkg_profiles` from existing `build_samples` inside a single SQLite transaction
+/// (for one `<pkg_key>` when provided, or across all distinct `pkg_key`s in `build_samples`).
+pub fn rebuild_pkg_profiles(
+    store: &mut Store,
+    target_pkg: Option<&PkgKey>,
+    host_threads: u16,
+    now_unix: i64,
+) -> Result<RebuildSummary> {
+    let keys = match target_pkg {
+        Some(key) => vec![key.clone()],
+        None => store
+            .list_distinct_sample_pkg_keys()
+            .context("failed to list package keys from build_samples")?,
+    };
+    let threads = host_threads.max(1);
+    let tx = store
+        .begin_tx()
+        .context("failed to begin profile rebuild transaction")?;
+    let mut summary = RebuildSummary::default();
+
+    for key in &keys {
+        if key.as_str().starts_with("fod:") {
+            summary.skipped_fod += 1;
+            continue;
+        }
+        let window = tx
+            .list_non_preempted_samples_for_pkg(key, ROLLING_WINDOW)
+            .with_context(|| format!("failed to load samples for `{key}`"))?;
+        if window.is_empty() {
+            if target_pkg.is_some() && tx.list_all_samples_for_pkg(key)?.is_empty() {
+                bail!("no build samples recorded for package key `{key}`");
+            }
+            summary.skipped_no_eligible_samples += 1;
+            continue;
+        }
+        let profile = aggregate_profile(key, &window, None, threads, now_unix);
+        tx.upsert_pkg_profile(&profile)
+            .with_context(|| format!("failed to persist rebuilt profile for `{key}`"))?;
+        summary.rebuilt_packages += 1;
+    }
+
+    tx.commit()
+        .context("failed to commit profile rebuild transaction")?;
+    Ok(summary)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeededBundleRecord {
+    pub path: PathBuf,
+    pub content_hash: String,
+    pub seeded_at: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeededState {
+    #[serde(default)]
+    pub seeded: Vec<SeededBundleRecord>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeedSummary {
+    pub total_paths: usize,
+    pub newly_seeded_files: usize,
+    pub already_seeded_files: usize,
+    pub skipped_files: usize,
+    pub imported_packages: usize,
+    pub merged_packages: usize,
+    pub skipped_packages: usize,
+    pub inserted_samples: usize,
+    pub deduped_samples: usize,
+    pub dry_run: bool,
+    pub warnings: Vec<String>,
+}
+
+enum SeedTarget<'a> {
+    Apply(&'a mut Store),
+    Preview(Option<&'a Store>),
+}
+
+/// Idempotently imports unseen bundles listed in `seed_profiles` using `ImportStrategy::Merge`,
+/// tracking `{ path, content_hash, seeded_at }` in `<state_dir>/seeded.json`. Missing paths,
+/// invalid JSON, and cross-arch bundles emit warnings without failing the caller.
+pub fn apply_policy_seed_profiles(
+    store: &mut Store,
+    state_dir: &Path,
+    seed_profiles: &[PathBuf],
+    caps: &HostCapabilities,
+    now_unix: i64,
+) -> Result<SeedSummary> {
+    run_policy_seed_profiles(
+        SeedTarget::Apply(store),
+        state_dir,
+        seed_profiles,
+        caps,
+        now_unix,
+    )
+}
+
+/// Previews declarative or explicit seed bundles without modifying SQLite or `seeded.json`.
+pub fn preview_policy_seed_profiles(
+    store: Option<&Store>,
+    state_dir: &Path,
+    seed_profiles: &[PathBuf],
+    caps: &HostCapabilities,
+    now_unix: i64,
+) -> Result<SeedSummary> {
+    run_policy_seed_profiles(
+        SeedTarget::Preview(store),
+        state_dir,
+        seed_profiles,
+        caps,
+        now_unix,
+    )
+}
+
+fn run_policy_seed_profiles(
+    mut target: SeedTarget<'_>,
+    state_dir: &Path,
+    seed_profiles: &[PathBuf],
+    caps: &HostCapabilities,
+    now_unix: i64,
+) -> Result<SeedSummary> {
+    let is_dry_run = matches!(target, SeedTarget::Preview(_));
+    let mut summary = SeedSummary {
+        total_paths: seed_profiles.len(),
+        dry_run: is_dry_run,
+        ..Default::default()
+    };
+    if seed_profiles.is_empty() {
+        return Ok(summary);
+    }
+
+    let state_path = seeded_state_path(state_dir);
+    let mut state = load_seeded_state(&state_path, &mut summary.warnings);
+    let mut seen_hashes: HashSet<String> = state
+        .seeded
+        .iter()
+        .map(|r| r.content_hash.clone())
+        .collect();
+    let mut state_dirty = false;
+    let opts = ImportOptions::for_current_host(
+        ImportStrategy::Merge,
+        false,
+        is_dry_run,
+        caps.host_threads.max(1),
+        now_unix,
+    );
+
+    for path in seed_profiles {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(err) => {
+                summary
+                    .warnings
+                    .push(format!("seed profile {} skipped: {err}", path.display()));
+                summary.skipped_files += 1;
+                continue;
+            }
+        };
+        let content_hash = sha256_hex(&bytes);
+        if state
+            .seeded
+            .iter()
+            .any(|r| r.path == *path && r.content_hash == content_hash)
+        {
+            summary.already_seeded_files += 1;
+            continue;
+        }
+
+        let bundle: ProfileBundle = match serde_json::from_slice(&bytes) {
+            Ok(b) => b,
+            Err(err) => {
+                summary.warnings.push(format!(
+                    "seed profile {} skipped (invalid JSON): {err}",
+                    path.display()
+                ));
+                summary.skipped_files += 1;
+                continue;
+            }
+        };
+        if let Err(err) = validate_bundle(&bundle, &opts) {
+            summary
+                .warnings
+                .push(format!("seed profile {} skipped: {err}", path.display()));
+            summary.skipped_files += 1;
+            continue;
+        }
+
+        if !seen_hashes.contains(&content_hash) {
+            let import_res = match &mut target {
+                SeedTarget::Apply(store) => import_profile_bundle(store, &bundle, &opts)?,
+                SeedTarget::Preview(store) => preview_profile_import(*store, &bundle, &opts)?,
+            };
+            summary.newly_seeded_files += 1;
+            summary.imported_packages += import_res.imported_packages;
+            summary.merged_packages += import_res.merged_packages;
+            summary.skipped_packages += import_res.skipped_packages;
+            summary.inserted_samples += import_res.inserted_samples;
+            summary.deduped_samples += import_res.deduped_samples;
+            seen_hashes.insert(content_hash.clone());
+        } else {
+            summary.already_seeded_files += 1;
+        }
+
+        upsert_seeded_record(
+            &mut state,
+            SeededBundleRecord {
+                path: path.clone(),
+                content_hash,
+                seeded_at: now_unix,
+            },
+        );
+        state_dirty = true;
+    }
+
+    if !is_dry_run && state_dirty {
+        write_seeded_state_atomic(&state_path, &state)?;
+    }
+
+    Ok(summary)
+}
+
+fn load_seeded_state(path: &Path, warnings: &mut Vec<String>) -> SeededState {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => match serde_json::from_str::<SeededState>(&raw) {
+            Ok(state) => state,
+            Err(err) => {
+                warnings.push(format!(
+                    "failed to parse {} ({err}); treating seed cache as empty",
+                    path.display()
+                ));
+                SeededState::default()
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => SeededState::default(),
+        Err(err) => {
+            warnings.push(format!(
+                "failed to read {} ({err}); treating seed cache as empty",
+                path.display()
+            ));
+            SeededState::default()
+        }
+    }
+}
+
+fn upsert_seeded_record(state: &mut SeededState, record: SeededBundleRecord) {
+    if let Some(existing) = state.seeded.iter_mut().find(|r| r.path == record.path) {
+        *existing = record;
+    } else {
+        state.seeded.push(record);
+    }
+}
+
+fn write_seeded_state_atomic(path: &Path, state: &SeededState) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create state directory {}", parent.display()))?;
+    }
+    let tmp_name = format!(
+        "{}.tmp.{}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("seeded.json"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let payload = serde_json::to_string_pretty(state)?;
+    std::fs::write(&tmp_path, format!("{payload}\n")).with_context(|| {
+        format!(
+            "failed to write temporary seed state {}",
+            tmp_path.display()
+        )
+    })?;
+    std::fs::rename(&tmp_path, path)
+        .with_context(|| format!("failed to persist seed state {}", path.display()))?;
+    Ok(())
+}
+
+pub fn format_seed_summary(summary: &SeedSummary) -> String {
+    let prefix = if summary.dry_run {
+        "Dry-run profile seed"
+    } else {
+        "Profile seed complete"
+    };
+    format!(
+        "{prefix}: files total={} new={} already_seeded={} skipped={} | packages imported={} merged={} skipped={} | samples inserted={} deduped={}\n",
+        summary.total_paths,
+        summary.newly_seeded_files,
+        summary.already_seeded_files,
+        summary.skipped_files,
+        summary.imported_packages,
+        summary.merged_packages,
+        summary.skipped_packages,
+        summary.inserted_samples,
+        summary.deduped_samples,
+    )
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, &word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(word);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(7 + 64);
+    out.push_str("sha256:");
+    for word in h {
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,5 +1348,178 @@ mod tests {
             assert_eq!(imported.sample_count, 4);
             assert!((imported.confidence - 0.80).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn rebuild_pkg_profiles_recomputes_from_samples_and_skips_fod() {
+        let mut store = Store::open_in_memory().unwrap();
+        let s1 = sample_for("alpha", 8, 6, 1000, "a1");
+        let s2 = sample_for("alpha", 16, 10, 1100, "a2");
+        let fod = sample_for("fod:source", 1, 1, 1200, "f1");
+        let mut preempted = sample_for("only-preempted", 8, 4, 1300, "p1");
+        preempted.preempted = true;
+
+        store.insert_build_sample(&s1).unwrap();
+        store.insert_build_sample(&s2).unwrap();
+        store.insert_build_sample(&fod).unwrap();
+        store.insert_build_sample(&preempted).unwrap();
+
+        // Single-package rebuild fails cleanly when unknown.
+        assert!(
+            rebuild_pkg_profiles(&mut store, Some(&PkgKey::from("missing")), 16, 2000).is_err()
+        );
+
+        // Single-package rebuild updates `alpha`.
+        let single =
+            rebuild_pkg_profiles(&mut store, Some(&PkgKey::from("alpha")), 16, 2000).unwrap();
+        assert_eq!(single.rebuilt_packages, 1);
+        let alpha = store
+            .get_pkg_profile(&PkgKey::from("alpha"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(alpha.sample_count, 2);
+        assert!(alpha.is_calibrated);
+
+        // All-package rebuild skips `fod:*` and `only-preempted`.
+        let all = rebuild_pkg_profiles(&mut store, None, 16, 2100).unwrap();
+        assert_eq!(all.rebuilt_packages, 1);
+        assert_eq!(all.skipped_fod, 1);
+        assert_eq!(all.skipped_no_eligible_samples, 1);
+        assert!(
+            store
+                .get_pkg_profile(&PkgKey::from("fod:source"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn apply_policy_seed_profiles_is_idempotent_handles_warnings_and_tracks_content_changes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = Store::open_in_memory().unwrap();
+        let s1 = sample_for("seeded-pkg", 8, 6, 1000, "s1");
+        seed_pkg(&src, "seeded-pkg", &[s1], 1100);
+
+        let matching_bundle = export_profile_bundle_for_target(
+            &src,
+            &[],
+            "0.3.0",
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            1200,
+        )
+        .unwrap();
+        let matching_path = dir.path().join("matching.json");
+        std::fs::write(
+            &matching_path,
+            serde_json::to_string(&matching_bundle).unwrap(),
+        )
+        .unwrap();
+
+        let cross_arch_bundle = export_profile_bundle_for_target(
+            &src,
+            &[],
+            "0.3.0",
+            "sparc64-nonexistent",
+            std::env::consts::OS,
+            1200,
+        )
+        .unwrap();
+        let cross_arch_path = dir.path().join("cross-arch.json");
+        std::fs::write(
+            &cross_arch_path,
+            serde_json::to_string(&cross_arch_bundle).unwrap(),
+        )
+        .unwrap();
+
+        let bad_json_path = dir.path().join("broken.json");
+        std::fs::write(&bad_json_path, "{not valid json").unwrap();
+        let missing_path = dir.path().join("missing.json");
+
+        let mut dst = Store::open(&dir.path().join("state.db")).unwrap();
+        let caps = HostCapabilities {
+            host_threads: 16,
+            ..Default::default()
+        };
+        let paths = vec![
+            missing_path,
+            bad_json_path,
+            cross_arch_path,
+            matching_path.clone(),
+        ];
+
+        // First seed applies matching bundle and records warnings for missing/invalid/cross-arch.
+        let sum1 = apply_policy_seed_profiles(&mut dst, dir.path(), &paths, &caps, 2000).unwrap();
+        assert_eq!(sum1.total_paths, 4);
+        assert_eq!(sum1.newly_seeded_files, 1);
+        assert_eq!(sum1.skipped_files, 3);
+        assert_eq!(sum1.warnings.len(), 3);
+        assert_eq!(sum1.imported_packages, 1);
+        assert!(
+            dst.get_pkg_profile(&PkgKey::from("seeded-pkg"))
+                .unwrap()
+                .is_some()
+        );
+
+        let state_raw = std::fs::read_to_string(seeded_state_path(dir.path())).unwrap();
+        let state: SeededState = serde_json::from_str(&state_raw).unwrap();
+        assert_eq!(state.seeded.len(), 1);
+        assert_eq!(state.seeded[0].path, matching_path);
+        assert!(state.seeded[0].content_hash.starts_with("sha256:"));
+        assert_eq!(state.seeded[0].seeded_at, 2000);
+
+        // Second seed with unchanged matching bundle skips it as already seeded.
+        let sum2 = apply_policy_seed_profiles(
+            &mut dst,
+            dir.path(),
+            std::slice::from_ref(&matching_path),
+            &caps,
+            2100,
+        )
+        .unwrap();
+        assert_eq!(sum2.already_seeded_files, 1);
+        assert_eq!(sum2.newly_seeded_files, 0);
+
+        // Updating content at the same path triggers re-import via Merge and updates seeded.json.
+        let s2 = sample_for("seeded-pkg-2", 16, 12, 1300, "s2");
+        seed_pkg(&src, "seeded-pkg-2", &[s2], 1400);
+        let updated_bundle = export_profile_bundle_for_target(
+            &src,
+            &[],
+            "0.3.0",
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            1500,
+        )
+        .unwrap();
+        std::fs::write(
+            &matching_path,
+            serde_json::to_string(&updated_bundle).unwrap(),
+        )
+        .unwrap();
+
+        let sum3 = apply_policy_seed_profiles(
+            &mut dst,
+            dir.path(),
+            std::slice::from_ref(&matching_path),
+            &caps,
+            2200,
+        )
+        .unwrap();
+        assert_eq!(sum3.newly_seeded_files, 1);
+        assert_eq!(sum3.imported_packages, 1);
+        assert!(
+            dst.get_pkg_profile(&PkgKey::from("seeded-pkg-2"))
+                .unwrap()
+                .is_some()
+        );
     }
 }
