@@ -11,8 +11,8 @@ use crate::profiler::aggregator::{
     ROLLING_WINDOW, aggregate_profile_with_fallback, should_reprobe_parallelism,
 };
 use crate::scheduler::classify::{
-    FailureInput, active_phase_tail, classify_failure_report, detect_parallel_make_race,
-    resolve_node_timing,
+    FailureInput, active_phase_tail, classify_failure_report, classify_to_dag_spec,
+    detect_parallel_make_race, resolve_node_timing,
 };
 use crate::scheduler::retry::{RetryDecision, RetryDecisionInput, decide_retry};
 use crate::types::{
@@ -25,7 +25,9 @@ use super::tracker::{
     FailureLogMetadata, RunningBuildTracker, SampleMeta, build_sample_record, merge_telemetry,
     write_failure_log,
 };
-use super::{AbortReason, CompletedBuildSummary, RunState, SchedulerEngine};
+use super::{
+    AbortReason, CompletedBuildSummary, RunState, SchedulerEngine, build_phase_progress_profiles,
+};
 
 const KERNEL_OOM_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -650,6 +652,20 @@ impl SchedulerEngine {
                 .context("failed to commit build completion and profile in SQLite")?
         };
 
+        if sample.succeeded
+            && !sample.preempted
+            && !sample
+                .failure_class
+                .is_some_and(FailureClass::is_environmental_abort)
+            && sample.phase_durations_json != "{}"
+        {
+            let rows = self
+                .store
+                .list_recent_phase_duration_samples(ROLLING_WINDOW)
+                .context("failed to refresh phase progress profiles")?;
+            state.phase_profiles = build_phase_progress_profiles(rows);
+        }
+
         if let Some(updated_profile) = updated {
             if let Some(observed) = updated_profile.observed_mode
                 && observed != current_mode
@@ -675,21 +691,43 @@ impl SchedulerEngine {
                 state.reprobe_keys.remove(pkg_key);
             }
             state.profiles.insert(pkg_key.clone(), updated_profile);
-            let build_kind = state
-                .dag
-                .node(&active.drv_path)
-                .map_or(BuildKind::Standard, |n| n.build_kind);
-            let refreshed_timing = resolve_node_timing(
-                build_kind,
-                state.profiles.get(pkg_key),
-                self.config.policy.auto_apply_profiles,
-            );
-            // Refresh mid-run so still-unstarted nodes of this `pkg_key` pick up the new timing in
-            // critical-path priority and core sizing within the same run.
+            // Refresh policy, empirical mode, memory heaviness, lightweight flag, and timing
+            // mid-run so still-unstarted nodes of this `pkg_key` adapt within the same run.
             let solo_budget = self.config.policy.budgets.resolved_solo_cores(host_threads);
-            state
-                .dag
-                .refresh_pkg_timing(pkg_key, refreshed_timing, solo_budget, host_threads);
+            let refreshed = {
+                let matcher = &state.matcher;
+                let metas = &state.metas;
+                let profile = state.profiles.get(pkg_key);
+                let caps = &state.caps;
+                state
+                    .dag
+                    .refresh_pkg_policy(pkg_key, solo_budget, host_threads, |node| {
+                        let meta = metas.get(&node.drv_path)?;
+                        classify_to_dag_spec(
+                            matcher,
+                            node.pkg_key.clone(),
+                            meta,
+                            profile,
+                            caps,
+                            node.required_outputs.clone(),
+                        )
+                        .ok()
+                    })
+            };
+            if refreshed == 0 {
+                let build_kind = state
+                    .dag
+                    .node(&active.drv_path)
+                    .map_or(BuildKind::Standard, |n| n.build_kind);
+                let refreshed_timing = resolve_node_timing(
+                    build_kind,
+                    state.profiles.get(pkg_key),
+                    self.config.policy.auto_apply_profiles,
+                );
+                state
+                    .dag
+                    .refresh_pkg_timing(pkg_key, refreshed_timing, solo_budget, host_threads);
+            }
         }
         Ok(())
     }

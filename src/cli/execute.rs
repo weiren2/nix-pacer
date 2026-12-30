@@ -62,6 +62,7 @@ pub(crate) async fn cmd_execute(
     // Sweep only once `RunLock` is held: no other nix-pacer run on this state dir can then be creating
     // or relying on `gcroot-*` links, so every dead-PID link found is truly orphaned.
     let _run_lock = RunLock::acquire(&state_dir, &target.flake_ref)?;
+    let _ = std::fs::remove_file(crate::store::live_state_path(&state_dir));
     let gcroot_dir = default_gcroot_dir(&state_dir);
     let mut swept_gcroots = sweep_stale_gcroots(&gcroot_dir);
     if let Some(legacy_dir) = legacy_runtime_gcroot_dir()
@@ -145,6 +146,7 @@ pub(crate) async fn cmd_execute(
     sched_cfg.target_host = target_host.clone();
     sched_cfg.gcroot_dir = Some(gcroot_dir.clone());
     sched_cfg.logs_dir = Some(state_dir.join("logs"));
+    sched_cfg.state_dir = Some(state_dir.clone());
     sched_cfg.preprobed_capabilities = Some(startup_caps);
     sched_cfg.extra_args = extra_args.clone();
 

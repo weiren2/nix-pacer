@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use tempfile::TempDir;
@@ -8,6 +9,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::Instant as TokioInstant;
 
+use crate::config::matcher::PolicyMatcher;
 use crate::config::policy::{BudgetsConfig, PolicyConfig};
 use crate::control::admission::AdmissionController;
 use crate::control::drain::DrainController;
@@ -16,11 +18,11 @@ use crate::probe::stub::StubProbe;
 use crate::store::db::Store;
 use crate::types::{
     Accelerator, ActivateAction, ActiveBuild, AttributionSource, BuildCancel, BuildKind,
-    BuildOutcome, BuildRequest, CgroupSample, CgroupStats, DaemonConfig, DrvMeta, DrvPath,
-    DryRunPlan, FailureClass, GIB, HostCapabilities, MIB, MemInfo, ModeSource, NixBackend,
-    NixPassthroughArgs, NodeState, OomAttributionSource, PhaseSpan, PkgKey, PkgProfile,
-    PressureBand, PsiMetric, ScheduleMode, StorePath, SystemSnapshot, UiEvent, UiSink, UiSnapshot,
-    WorkerEvent,
+    BuildOutcome, BuildRequest, CgroupSample, CgroupStats, DaemonConfig, DeferReason, DrvMeta,
+    DrvPath, DryRunPlan, FailureClass, GIB, HostCapabilities, MIB, MemInfo, ModeSource, NixBackend,
+    NixPassthroughArgs, NodeState, OomAttributionSource, PhaseProgressProfile, PhaseSpan, PkgKey,
+    PkgProfile, PressureBand, PsiMetric, ScheduleMode, StorePath, SystemSnapshot, UiEvent, UiSink,
+    UiSnapshot, WorkerEvent,
 };
 
 use super::dispatch::{compute_effective_cores, node_launch_candidate, node_sizer_candidate};
@@ -28,7 +30,9 @@ use super::tracker::{
     FailureLogMetadata, MAX_FILENAME_COMPONENT_LEN, RunningBuildTracker, TrackerInit,
     sanitize_filename_component, write_failure_log,
 };
-use super::{RunState, SchedulerConfig, SchedulerEngine};
+use super::{
+    RunState, SchedulerConfig, SchedulerEngine, build_phase_progress_profiles, scale_phase_profile,
+};
 
 #[test]
 fn sanitize_filename_component_blocks_path_traversal_and_special_chars() {
@@ -556,6 +560,8 @@ fn phase_transitions_persist_safe_tail_across_post_fixup_hooks_and_restore_on_in
         dag,
         metas,
         profiles: BTreeMap::new(),
+        matcher: PolicyMatcher::new(&PolicyConfig::default()).unwrap(),
+        phase_profiles: BTreeMap::new(),
         reprobe_keys: BTreeSet::new(),
         caps: caps.clone(),
         snapshot,
@@ -574,6 +580,9 @@ fn phase_transitions_persist_safe_tail_across_post_fixup_hooks_and_restore_on_in
         telemetry_buffer: Vec::new(),
         last_telemetry_sec: None,
         last_exhaustion_warn_sec: None,
+        last_defer_reason: None,
+        live_guard: None,
+        live_warned: false,
         retry_attempts: 0,
         preemptions: 0,
         completed_builds: Vec::new(),
@@ -771,4 +780,340 @@ fn compute_effective_cores_keeps_budget_anchored_across_solo_overlap_and_yellow_
     );
     assert_eq!(compute_effective_cores(&[], &green_admission, 32), (0, 30));
     assert_eq!(compute_effective_cores(&[], &yellow_admission, 32), (0, 16));
+}
+
+#[test]
+fn phase_progress_profile_aggregation_and_serial_aware_scaling() {
+    let rows = vec![
+        (
+            PkgKey::from("gcc"),
+            r#"{"unpackPhase":2.0,"configurePhase":8.0,"buildPhase":100.0,"fixupPhase":5.0}"#
+                .to_owned(),
+            115.0,
+            8,
+        ),
+        (
+            PkgKey::from("gcc"),
+            r#"{"unpackPhase":2.0,"configurePhase":8.0,"buildPhase":60.0,"fixupPhase":5.0}"#
+                .to_owned(),
+            75.0,
+            16,
+        ),
+        // Empty / invalid rows must be skipped without diluting averages.
+        (PkgKey::from("gcc"), "{}".to_owned(), 0.5, 1),
+        (PkgKey::from("gcc"), "not-json".to_owned(), 1.0, 1),
+    ];
+
+    let profiles = build_phase_progress_profiles(rows);
+    let gcc = profiles.get(&PkgKey::from("gcc")).expect("gcc profile");
+    assert!((gcc.phase_durations_sec["unpackPhase"] - 2.0).abs() < 1e-9);
+    assert!((gcc.phase_durations_sec["configurePhase"] - 8.0).abs() < 1e-9);
+    assert!((gcc.phase_durations_sec["buildPhase"] - 80.0).abs() < 1e-9);
+    assert!((gcc.phase_durations_sec["fixupPhase"] - 5.0).abs() < 1e-9);
+    assert!((gcc.total_profiled_sec - 95.0).abs() < 1e-9);
+
+    // Serial phases (`unpackPhase=2`, `configurePhase=8`, `fixupPhase=5`, sum=15s) stay invariant
+    // while parallel `buildPhase` absorbs the scaled target wall time (`55 - 15 = 40s`).
+    let scaled = scale_phase_profile(gcc, 55.0);
+    assert!((scaled.phase_durations_sec["unpackPhase"] - 2.0).abs() < 1e-9);
+    assert!((scaled.phase_durations_sec["configurePhase"] - 8.0).abs() < 1e-9);
+    assert!((scaled.phase_durations_sec["fixupPhase"] - 5.0).abs() < 1e-9);
+    assert!((scaled.phase_durations_sec["buildPhase"] - 40.0).abs() < 1e-9);
+    assert!((scaled.total_profiled_sec - 55.0).abs() < 1e-9);
+
+    // If target wall time <= serial sum, falls back cleanly to uniform proportional scaling.
+    let tiny = scale_phase_profile(gcc, 9.5);
+    assert!((tiny.total_profiled_sec - 9.5).abs() < 1e-9);
+    assert!((tiny.phase_durations_sec["buildPhase"] - 8.0).abs() < 1e-9);
+}
+
+#[tokio::test(start_paused = true)]
+async fn system_tick_updates_active_slacks_and_ui_snapshot_retains_defer_and_eta() {
+    struct NullBackend;
+    #[async_trait::async_trait]
+    impl NixBackend for NullBackend {
+        async fn check_trusted_user(&self) -> Result<crate::types::TrustStatus> {
+            Ok(crate::types::TrustStatus::Trusted)
+        }
+        async fn probe_daemon_config(&self, _cancel: BuildCancel) -> Result<DaemonConfig> {
+            Ok(DaemonConfig::default())
+        }
+        async fn eval_toplevel(
+            &self,
+            _flake_ref: &str,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<DrvPath> {
+            unreachable!()
+        }
+        async fn dry_run_plan(
+            &self,
+            _top_drv: &DrvPath,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<DryRunPlan> {
+            unreachable!()
+        }
+        async fn prefetch_substitutes(
+            &self,
+            _paths: &[StorePath],
+            _gcroot_dir: Option<&Path>,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<Vec<PathBuf>> {
+            Ok(Vec::new())
+        }
+        async fn load_derivations(&self, _drvs: &[DrvPath]) -> Result<BTreeMap<DrvPath, DrvMeta>> {
+            unreachable!()
+        }
+        async fn run_build(
+            &self,
+            _req: BuildRequest,
+            _tx: mpsc::Sender<WorkerEvent>,
+            _cancel: BuildCancel,
+        ) -> Result<BuildOutcome> {
+            unreachable!()
+        }
+        async fn resolve_out_path(
+            &self,
+            _top_drv: &DrvPath,
+            _out_link: &Path,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<StorePath> {
+            unreachable!()
+        }
+    }
+
+    struct NullUi;
+    impl UiSink for NullUi {
+        fn on_event(&mut self, _event: &UiEvent) {}
+        fn on_snapshot(&mut self, _snapshot: &UiSnapshot) {}
+        fn finish(&mut self) {}
+    }
+
+    let crit = DrvPath::from("/nix/store/11111111111111111111111111111111-crit-1.0.drv");
+    let down = DrvPath::from("/nix/store/22222222222222222222222222222222-down-1.0.drv");
+    let side = DrvPath::from("/nix/store/33333333333333333333333333333333-side-1.0.drv");
+
+    let mk_meta = |drv: &DrvPath, name: &str, deps: &[&DrvPath]| DrvMeta {
+        drv_path: drv.clone(),
+        name: format!("{name}-1.0"),
+        pname: name.to_owned(),
+        version: "1.0".to_owned(),
+        system: "x86_64-linux".to_owned(),
+        builder: "/bin/sh".into(),
+        builder_args: Vec::new(),
+        outputs: BTreeMap::new(),
+        input_drvs: deps
+            .iter()
+            .map(|d| ((*d).clone(), vec!["out".into()]))
+            .collect(),
+        input_srcs: Vec::new(),
+        env: BTreeMap::new(),
+        is_fod: false,
+        required_system_features: Vec::new(),
+        accelerator: Accelerator::None,
+        has_pgo_markers: false,
+    };
+    let mk_spec = |drv: &DrvPath, name: &str, wall: f64| DagNodeSpec {
+        drv_path: drv.clone(),
+        pkg_key: PkgKey::from(name),
+        mode: ScheduleMode::Parallel,
+        mode_source: ModeSource::Default,
+        accelerator: Accelerator::None,
+        quiet_host: false,
+        build_kind: BuildKind::Standard,
+        is_lightweight: false,
+        manual_min_cores: None,
+        manual_max_cores: None,
+        timing: BuildKind::Standard.initial_timing(),
+        max_retries: 1,
+        is_mem_heavy: false,
+        matched_rule: None,
+        est_wall_sec: Some(wall),
+        explicit_outputs: vec!["out".into()],
+    };
+
+    let metas = BTreeMap::from([
+        (crit.clone(), mk_meta(&crit, "crit", &[])),
+        (side.clone(), mk_meta(&side, "side", &[])),
+        (down.clone(), mk_meta(&down, "down", &[&crit, &side])),
+    ]);
+    let specs = BTreeMap::from([
+        (crit.clone(), mk_spec(&crit, "crit", 120.0)),
+        (side.clone(), mk_spec(&side, "side", 30.0)),
+        (down.clone(), mk_spec(&down, "down", 40.0)),
+    ]);
+    let mut dag = BuildDag::new(
+        &[crit.clone(), side.clone(), down.clone()],
+        &metas,
+        specs,
+        Some(&down),
+        30,
+    )
+    .unwrap();
+
+    let phase_profile = PhaseProgressProfile {
+        phase_durations_sec: BTreeMap::from([
+            ("configurePhase".to_owned(), 20.0),
+            ("buildPhase".to_owned(), 100.0),
+        ]),
+        total_profiled_sec: 120.0,
+    };
+    let mk_active =
+        |drv: &DrvPath, name: &str, wall: f64, prof: Option<PhaseProgressProfile>| ActiveBuild {
+            drv_path: drv.clone(),
+            pkg_key: PkgKey::from(name),
+            mode: ScheduleMode::Parallel,
+            mode_source: ModeSource::Default,
+            accelerator: Accelerator::None,
+            quiet_host: false,
+            force_solo: false,
+            is_mem_heavy: false,
+            is_lightweight: false,
+            assigned_cores: 8,
+            effective_core_footprint: 8,
+            predicted_peak_bytes: 2 * GIB,
+            live_commit_bytes: 2 * GIB,
+            ram_commit_bytes: 2 * GIB,
+            est_wall_sec: wall,
+            slack_sec: 0.0,
+            phase_profile: prof,
+            phase_started_elapsed_sec: 0.0,
+            started_unix: 1_700_000_000,
+            elapsed_sec: 0.0,
+            current_phase: Some("configurePhase".into()),
+            in_safe_tail: false,
+            attempt: 1,
+            concurrent_jobs_max: 2,
+            pressure_band_at_start: PressureBand::Green,
+            preempting: false,
+        };
+    dag.mark_started(&crit, mk_active(&crit, "crit", 120.0, Some(phase_profile)))
+        .unwrap();
+    dag.mark_started(&side, mk_active(&side, "side", 30.0, None))
+        .unwrap();
+
+    let (worker_tx, _worker_rx) = mpsc::channel(8);
+    let caps = HostCapabilities {
+        host_threads: 32,
+        online_threads: 32,
+        mem_total_bytes: 128 * GIB,
+        ..Default::default()
+    };
+    let snapshot = SystemSnapshot {
+        timestamp_unix: 1_700_000_000,
+        mem: MemInfo {
+            mem_total_bytes: 128 * GIB,
+            mem_available_bytes: 80 * GIB,
+            ..Default::default()
+        },
+        user_psi_cpu: Some(PsiMetric {
+            some_avg10: 1.75,
+            ..Default::default()
+        }),
+        non_build_busy_cores: Some(3.5),
+        host_threads: 32,
+        ..Default::default()
+    };
+    let mut trackers = BTreeMap::new();
+    for (drv, name) in [(&crit, "crit"), (&side, "side")] {
+        trackers.insert(
+            drv.clone(),
+            RunningBuildTracker::new(TrackerInit {
+                drv_path: drv.clone(),
+                pkg_key: PkgKey::from(name),
+                child_cancel: BuildCancel::new(),
+                out_link: None,
+                started_unix: 1_700_000_000,
+                started_ms: 1_700_000_000_000,
+                host_threads: 32,
+                slice_oom_kills_at_start: None,
+            }),
+        );
+    }
+
+    let mut state = RunState {
+        run_id: 7,
+        top_drv: down.clone(),
+        start_instant: TokioInstant::now(),
+        start_unix: 1_700_000_000,
+        start_unix_ms: 1_700_000_000_000,
+        dag,
+        metas,
+        profiles: BTreeMap::new(),
+        matcher: PolicyMatcher::new(&PolicyConfig::default()).unwrap(),
+        phase_profiles: BTreeMap::new(),
+        reprobe_keys: BTreeSet::new(),
+        caps: caps.clone(),
+        snapshot: snapshot.clone(),
+        admission: AdmissionController::new(BudgetsConfig::default(), caps.clone()),
+        drain: DrainController::new(Default::default()),
+        running_trackers: trackers,
+        task_drvs: BTreeMap::new(),
+        join_set: JoinSet::new(),
+        worker_tx,
+        engine_cancel: BuildCancel::new(),
+        intermediate_gcroots: Vec::new(),
+        top_gcroot: None,
+        top_realized_out_path: None,
+        noticed_profiles: BTreeSet::new(),
+        profile_notices: Vec::new(),
+        telemetry_buffer: Vec::new(),
+        last_telemetry_sec: None,
+        last_exhaustion_warn_sec: None,
+        last_defer_reason: Some(DeferReason::YellowPacing),
+        live_guard: None,
+        live_warned: false,
+        retry_attempts: 0,
+        preemptions: 0,
+        completed_builds: Vec::new(),
+        shutting_down: false,
+        abort_reason: None,
+        probe_warned: false,
+    };
+
+    let mut engine = SchedulerEngine::new(
+        SchedulerConfig::new(PolicyConfig::default(), ".#test", ActivateAction::Build),
+        Arc::new(NullBackend),
+        Arc::new(StubProbe::with_capabilities(snapshot, caps)),
+        Store::open_in_memory().expect("in-memory store"),
+        Box::new(NullUi),
+    );
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    engine.handle_system_tick(&mut state).await.unwrap();
+
+    // No Ready nodes exist (all remaining are Pending behind active builds), so try_dispatch
+    // clears any stale defer_reason. Set one explicitly to verify build_ui_snapshot retains it.
+    assert_eq!(state.last_defer_reason, None);
+    state.last_defer_reason = Some(DeferReason::YellowPacing);
+
+    let NodeState::Running(crit_active) = &state.dag.node(&crit).unwrap().state else {
+        panic!("expected crit Running");
+    };
+    let NodeState::Running(side_active) = &state.dag.node(&side).unwrap().state else {
+        panic!("expected side Running");
+    };
+    assert_eq!(crit_active.slack_sec, 0.0);
+    assert!(
+        (side_active.slack_sec - 90.0).abs() < 1e-6,
+        "expected side slack ~90s, got {}",
+        side_active.slack_sec
+    );
+
+    let ui_snap = state.build_ui_snapshot(10.0);
+    assert_eq!(ui_snap.defer_reason, Some(DeferReason::YellowPacing));
+    assert_eq!(ui_snap.base_core_budget, ui_snap.core_budget);
+    assert_eq!(ui_snap.cpu_contention_trim, 0);
+    assert_eq!(ui_snap.non_build_busy_cores, Some(3.5));
+    assert_eq!(ui_snap.user_psi_cpu_some10, Some(1.75));
+    assert!(ui_snap.timestamp_unix >= 1_700_000_010);
+    let crit_summary = ui_snap
+        .active_builds
+        .iter()
+        .find(|b| b.drv_path == crit)
+        .unwrap();
+    assert!((crit_summary.remaining_sec.unwrap() - 110.0).abs() < 1e-6);
 }

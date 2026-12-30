@@ -355,22 +355,62 @@ impl ActiveBuild {
         }
     }
 
-    /// Conservative remaining wall-time estimate (seconds) based on `self.elapsed_sec` and
-    /// `self.est_wall_sec`, used for batch makespan scoring and short-job backfill checks.
+    /// Conservative remaining wall-time estimate (seconds) based on `self.elapsed_sec`,
+    /// `self.est_wall_sec`, and optional `self.phase_profile` progress, used for batch
+    /// makespan scoring, slack calculation, UI ETAs, and short-job backfill checks.
     pub fn estimate_remaining_sec(&self) -> f64 {
         if self.is_in_safe_tail() {
             return 5.0;
         }
-        let elapsed = if self.elapsed_sec.is_finite() && self.elapsed_sec > 0.0 {
-            self.elapsed_sec
-        } else {
-            0.0
-        };
-        let est = if self.est_wall_sec.is_finite() && self.est_wall_sec > 0.0 {
-            self.est_wall_sec
-        } else {
-            0.0
-        };
+        let elapsed = clean_nonneg_sec(self.elapsed_sec);
+        let est = clean_nonneg_sec(self.est_wall_sec);
+
+        if let Some(ref prof) = self.phase_profile
+            && let Some(ref cur_phase) = self.current_phase
+            && let Some(&expected_phase_sec) = prof.phase_durations_sec.get(cur_phase)
+            && expected_phase_sec.is_finite()
+            && expected_phase_sec >= 0.0
+        {
+            let phase_started = clean_nonneg_sec(self.phase_started_elapsed_sec);
+            let in_phase_elapsed = (elapsed - phase_started).max(0.0);
+            let cur_phase_rem = (expected_phase_sec - in_phase_elapsed).max(0.0);
+
+            let sum_phases: f64 = prof
+                .phase_durations_sec
+                .values()
+                .copied()
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .sum();
+            let total_profiled_sec = clean_nonneg_sec(prof.total_profiled_sec).max(sum_phases);
+
+            let completed_prior_phases_sec = match phase_stage(cur_phase) {
+                Some(cur_stage) => prof
+                    .phase_durations_sec
+                    .iter()
+                    .filter(|(name, dur)| {
+                        name.as_str() != cur_phase.as_str()
+                            && dur.is_finite()
+                            && **dur > 0.0
+                            && phase_stage(name).is_some_and(|s| s < cur_stage)
+                    })
+                    .map(|(_, &dur)| dur)
+                    .sum::<f64>(),
+                None => phase_started.min((total_profiled_sec - expected_phase_sec).max(0.0)),
+            };
+
+            let remaining_after_cur =
+                (total_profiled_sec - completed_prior_phases_sec - expected_phase_sec).max(0.0);
+            let phase_raw = cur_phase_rem + remaining_after_cur;
+
+            let eff_est = if est > 0.0 { est } else { total_profiled_sec };
+            let anti_optimism_floor = if eff_est > 0.0 && elapsed <= eff_est {
+                0.25 * eff_est
+            } else {
+                0.5 * elapsed
+            };
+            return phase_raw.max(anti_optimism_floor).max(1.0);
+        }
+
         // Anti-optimism floor: clamping to 0.25 * est near completion and 0.5 * elapsed on overrun
         // prevents stale cold-start estimates from flapping core-concentration wait decisions.
         let raw = if est > 0.0 && elapsed <= est {
@@ -379,6 +419,70 @@ impl ActiveBuild {
             0.5 * elapsed
         };
         raw.max(1.0)
+    }
+}
+
+fn clean_nonneg_sec(val: f64) -> f64 {
+    if val.is_finite() && val > 0.0 {
+        val
+    } else {
+        0.0
+    }
+}
+
+fn phase_stage(phase: &str) -> Option<u8> {
+    let lower = phase.to_ascii_lowercase();
+    let is_hook_prefix = |prefix: &str| {
+        phase
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|c| c.is_ascii_uppercase())
+    };
+    if is_hook_prefix("pre") || is_hook_prefix("post") {
+        return None;
+    }
+    if lower == "unpack" || lower.ends_with("unpackphase") {
+        Some(0)
+    } else if lower == "patchphase" || lower == "updateautotoolsgnuconfigscriptsphase" {
+        Some(1)
+    } else if lower == "configure"
+        || lower.ends_with("configurephase")
+        || lower.ends_with("configurehook")
+        || lower == "cargosetuphook"
+    {
+        Some(2)
+    } else if lower == "build"
+        || lower == "compile"
+        || lower.ends_with("buildphase")
+        || lower.ends_with("buildhook")
+        || lower.ends_with("compilephase")
+    {
+        Some(3)
+    } else if lower == "profilingphase" {
+        Some(4)
+    } else if lower.ends_with("installcheckphase") || lower == "installcheck" {
+        Some(8)
+    } else if lower == "check"
+        || lower == "test"
+        || lower == "tests"
+        || lower.ends_with("checkphase")
+        || lower.ends_with("checkhook")
+        || lower.ends_with("testphase")
+        || lower.ends_with("testsphase")
+        || lower.ends_with("testhook")
+    {
+        Some(5)
+    } else if lower == "install"
+        || lower.ends_with("installphase")
+        || lower.ends_with("installhook")
+    {
+        Some(6)
+    } else if lower == "fixupphase" || lower == "stripphase" {
+        Some(7)
+    } else if lower == "distphase" || lower == "pythonoutputdistphase" {
+        Some(9)
+    } else {
+        None
     }
 }
 
@@ -792,5 +896,102 @@ mod tests {
         let json = serde_json::to_string(&build).unwrap();
         let roundtrip: ActiveBuild = serde_json::from_str(&json).unwrap();
         assert_eq!(roundtrip, build);
+    }
+
+    #[test]
+    fn estimate_remaining_sec_uses_phase_profile_and_preserves_safe_tail_and_floors() {
+        let mut build = ActiveBuild {
+            drv_path: DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-pkg-1.0.drv"),
+            pkg_key: PkgKey::from("pkg"),
+            mode: ScheduleMode::Parallel,
+            mode_source: ModeSource::Default,
+            accelerator: Accelerator::None,
+            quiet_host: false,
+            force_solo: false,
+            is_mem_heavy: false,
+            is_lightweight: false,
+            assigned_cores: 8,
+            effective_core_footprint: 8,
+            predicted_peak_bytes: 2 * GIB,
+            live_commit_bytes: GIB,
+            ram_commit_bytes: GIB,
+            est_wall_sec: 100.0,
+            slack_sec: 0.0,
+            phase_profile: Some(PhaseProgressProfile {
+                phase_durations_sec: BTreeMap::from([
+                    ("configurePhase".to_owned(), 10.0),
+                    ("buildPhase".to_owned(), 70.0),
+                    ("checkPhase".to_owned(), 10.0),
+                    ("installPhase".to_owned(), 10.0),
+                ]),
+                total_profiled_sec: 100.0,
+            }),
+            phase_started_elapsed_sec: 0.0,
+            started_unix: 1_700_000_000,
+            elapsed_sec: 4.0,
+            current_phase: Some("configurePhase".into()),
+            in_safe_tail: false,
+            attempt: 1,
+            concurrent_jobs_max: 1,
+            pressure_band_at_start: PressureBand::Green,
+            preempting: false,
+        };
+
+        // 4s into 10s configurePhase -> 6s left in configure + 90s remaining phases = 96s.
+        assert!((build.estimate_remaining_sec() - 96.0).abs() < 1e-9);
+
+        // If configurePhase finished fast at 2s, entering buildPhase yields 70 + 20 = 90s
+        // (and 15s into buildPhase at elapsed=17s yields 55 + 20 = 75s).
+        build.elapsed_sec = 2.0;
+        build.update_phase(Some("buildPhase".into()));
+        assert!((build.estimate_remaining_sec() - 90.0).abs() < 1e-9);
+        build.elapsed_sec = 17.0;
+        assert!((build.estimate_remaining_sec() - 75.0).abs() < 1e-9);
+
+        // If configurePhase ran slow (took 30s), entering buildPhase still accounts for full
+        // remaining build+check+install (90s), rather than under-predicting 100 - 30 = 70s.
+        build.current_phase = Some("configurePhase".into());
+        build.elapsed_sec = 30.0;
+        build.update_phase(Some("buildPhase".into()));
+        assert!((build.estimate_remaining_sec() - 90.0).abs() < 1e-9);
+
+        // Near completion in installPhase, anti-optimism floor (0.25 * est = 25s) applies.
+        build.elapsed_sec = 92.0;
+        build.update_phase(Some("installPhase".into()));
+        build.elapsed_sec = 98.0;
+        assert!((build.estimate_remaining_sec() - 25.0).abs() < 1e-9);
+
+        // Overrunning est_wall_sec applies 0.5 * elapsed overrun floor.
+        build.elapsed_sec = 120.0;
+        assert!((build.estimate_remaining_sec() - 60.0).abs() < 1e-9);
+
+        // Safe tail phase always returns 5.0 regardless of phase_profile.
+        build.update_phase(Some("fixupPhase".into()));
+        assert_eq!(build.estimate_remaining_sec(), 5.0);
+
+        // Unrecognized phase absent from phase_profile falls back to est_wall_sec formula.
+        build.update_phase(Some("installCheckPhase".into()));
+        build.elapsed_sec = 40.0;
+        assert!((build.estimate_remaining_sec() - 60.0).abs() < 1e-9);
+
+        // Custom phase present in phase_profile with no canonical stage uses phase_started_elapsed_sec.
+        let mut custom = ActiveBuild {
+            phase_profile: Some(PhaseProgressProfile {
+                phase_durations_sec: BTreeMap::from([
+                    ("configurePhase".to_owned(), 10.0),
+                    ("customCompile".to_owned(), 50.0),
+                    ("installPhase".to_owned(), 20.0),
+                ]),
+                total_profiled_sec: 80.0,
+            }),
+            est_wall_sec: 80.0,
+            elapsed_sec: 12.0,
+            current_phase: Some("configurePhase".into()),
+            ..build
+        };
+        custom.update_phase(Some("customCompile".into()));
+        custom.elapsed_sec = 22.0;
+        // 40s left in customCompile + (80 - 50 - 12) = 18s -> 58s.
+        assert!((custom.estimate_remaining_sec() - 58.0).abs() < 1e-9);
     }
 }

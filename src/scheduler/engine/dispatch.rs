@@ -21,7 +21,7 @@ use crate::types::{
 };
 
 use super::tracker::{RunningBuildTracker, TrackerInit};
-use super::{RunState, SchedulerEngine};
+use super::{RunState, SchedulerEngine, scale_phase_profile};
 
 struct DispatchCandidates<'a> {
     ready_fetch: Vec<LaunchCandidate<'a>>,
@@ -43,13 +43,16 @@ impl SchedulerEngine {
         let active_vec: Vec<ActiveBuild> = state.dag.active_builds().into_iter().cloned().collect();
         self.update_drain_barrier(state, &active_vec, host_threads, host_mem_total, now_sec);
 
+        let pool_cores = state.admission.core_budget(host_threads);
         let plan = {
             let Some(candidates) = collect_dispatch_candidates(
                 &state.dag,
                 &state.profiles,
                 &state.reprobe_keys,
                 auto_apply,
+                pool_cores,
             ) else {
+                state.last_defer_reason = None;
                 return Ok(());
             };
             state.admission.plan_next_launches(
@@ -65,6 +68,16 @@ impl SchedulerEngine {
                 },
                 &mut state.drain,
             )
+        };
+
+        let has_compute_launch = plan
+            .launches
+            .iter()
+            .any(|l| l.mode != ScheduleMode::Fetch && !l.is_lightweight);
+        state.last_defer_reason = if has_compute_launch {
+            None
+        } else {
+            plan.defer_reason
         };
 
         if plan.defer_reason == Some(DeferReason::MemoryExhaustedHalt) {
@@ -102,9 +115,10 @@ impl SchedulerEngine {
         host_mem_total: u64,
         now_sec: f64,
     ) {
+        let core_budget = state.admission.core_budget(host_threads);
         let ready_exclusives: Vec<DrvPath> = state
             .dag
-            .ready_compute_candidates()
+            .ready_compute_candidates_for(core_budget)
             .into_iter()
             .filter(|n| n.mode.is_exclusive())
             .map(|n| n.drv_path.clone())
@@ -131,10 +145,9 @@ impl SchedulerEngine {
         let headroom = state
             .admission
             .compute_headroom(&state.snapshot, active_vec);
-        let core_budget = state.admission.core_budget(host_threads);
         let top_compute = state
             .dag
-            .ready_compute_candidates()
+            .ready_compute_candidates_for(core_budget)
             .into_iter()
             .next()
             .map(|n| {
@@ -273,10 +286,12 @@ fn collect_dispatch_candidates<'a>(
     profiles: &'a BTreeMap<PkgKey, PkgProfile>,
     reprobe_keys: &BTreeSet<PkgKey>,
     auto_apply: bool,
+    pool_cores: u16,
 ) -> Option<DispatchCandidates<'a>> {
+    let pool_cores = pool_cores.max(1);
     let ready_fetch_nodes = dag.ready_fetch_candidates();
     let ready_lw_nodes = dag.ready_lightweight_candidates();
-    let ready_compute_nodes = dag.ready_compute_candidates();
+    let ready_compute_nodes = dag.ready_compute_candidates_for(pool_cores);
     if ready_fetch_nodes.is_empty() && ready_lw_nodes.is_empty() && ready_compute_nodes.is_empty() {
         return None;
     }
@@ -328,11 +343,10 @@ fn collect_dispatch_candidates<'a>(
     }
 
     if demoted_any_lightweight {
-        let green_pool = dag.green_budget();
-        let nominal_c = pool_min_parallel_cores(green_pool);
+        let nominal_c = pool_min_parallel_cores(pool_cores);
         ready_compute.sort_by(|a, b| {
             let pa = a.sizer.effective_priority_sec(
-                green_pool,
+                pool_cores,
                 if a.sizer.mode.is_single_core() {
                     1
                 } else {
@@ -340,7 +354,7 @@ fn collect_dispatch_candidates<'a>(
                 },
             );
             let pb = b.sizer.effective_priority_sec(
-                green_pool,
+                pool_cores,
                 if b.sizer.mode.is_single_core() {
                     1
                 } else {
@@ -353,7 +367,7 @@ fn collect_dispatch_candidates<'a>(
     }
 
     let unstarted_compute: Vec<SizerCandidate<'a>> = dag
-        .unstarted_compute_nodes()
+        .unstarted_compute_nodes_for(pool_cores)
         .into_iter()
         .map(|n| node_sizer_candidate(n, profiles.get(&n.pkg_key), reprobe_keys, auto_apply))
         .collect();
@@ -383,6 +397,11 @@ fn build_active_record(
             .caps
             .is_mem_heavy(launch.estimated_commit_bytes, profile);
 
+    let phase_profile = state
+        .phase_profiles
+        .get(&node.pkg_key)
+        .map(|p| scale_phase_profile(p, est_wall_sec));
+
     ActiveBuild {
         drv_path: node.drv_path.clone(),
         pkg_key: node.pkg_key.clone(),
@@ -400,7 +419,7 @@ fn build_active_record(
         ram_commit_bytes: 0,
         est_wall_sec,
         slack_sec: 0.0,
-        phase_profile: None,
+        phase_profile,
         phase_started_elapsed_sec: 0.0,
         started_unix: now_unix,
         elapsed_sec: 0.0,

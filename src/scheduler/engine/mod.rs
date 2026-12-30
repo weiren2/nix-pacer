@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
@@ -22,16 +23,21 @@ use crate::control::drain::{DEFAULT_GIANT_WAIT_SEC, DrainController};
 use crate::dag::graph::{BuildDag, DagStats};
 use crate::nix::gcroot::GcRootGuard;
 use crate::probe::host_thread_count;
-use crate::profiler::aggregator::{ROLLING_WINDOW, is_build_phase, should_reprobe_parallelism};
+use crate::profiler::aggregator::{
+    ROLLING_WINDOW, is_build_phase, is_strictly_serial_phase, should_reprobe_parallelism,
+};
 use crate::profiler::identity::pkg_key;
 use crate::scheduler::classify::classify_to_dag_spec;
 use crate::store::db::Store;
+use crate::store::run_dag_sidecar_path;
+use crate::supervisor::live::{LiveStateGuard, write_json_atomic};
 use crate::types::{
     ActivateAction, ActiveBuild, ActiveBuildSummary, AttributionSource, BuildCancel, BuildOutcome,
-    CgroupSample, CgroupTarget, DaemonConfig, DrvMeta, DrvPath, DrvStateStatus, DryRunPlan,
-    FailureReport, HostCapabilities, NixBackend, NixPassthroughArgs, NodeState, PkgKey, PkgProfile,
-    RunOutcome, RunTelemetrySample, ScheduleMode, StorePath, SystemProbe, SystemSnapshot, UiEvent,
-    UiSink, UiSnapshot, WorkerEvent, unix_now_ms, unix_now_secs,
+    CgroupSample, CgroupTarget, DaemonConfig, DeferReason, DrvMeta, DrvPath, DrvStateStatus,
+    DryRunPlan, FailureReport, HostCapabilities, NixBackend, NixPassthroughArgs, NodeState,
+    PhaseProgressProfile, PkgKey, PkgProfile, RunOutcome, RunTelemetrySample, ScheduleMode,
+    StorePath, SystemProbe, SystemSnapshot, UiEvent, UiSink, UiSnapshot, WorkerEvent, unix_now_ms,
+    unix_now_secs,
 };
 
 use self::completion::synthetic_error_outcome;
@@ -67,6 +73,9 @@ pub struct SchedulerConfig {
     /// Directory where per-build failure log tails are saved (defaults to `None` in tests and
     /// `<state_dir>/logs` in CLI execution).
     pub logs_dir: Option<PathBuf>,
+    /// Directory where live run state (`live.json`) and DAG sidecars (`runs/run-<id>-dag.json`)
+    /// are published (defaults to `None` in unit tests and `<state_dir>` in CLI execution).
+    pub state_dir: Option<PathBuf>,
     /// Optional pre-probed capabilities from CLI startup to avoid redundant `nix config show`
     /// and `systemctl show` subprocesses.
     pub preprobed_capabilities: Option<HostCapabilities>,
@@ -89,10 +98,29 @@ impl SchedulerConfig {
             action,
             gcroot_dir: None,
             logs_dir: None,
+            state_dir: None,
             preprobed_capabilities: None,
             extra_args: NixPassthroughArgs::default(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunDagSidecar {
+    pub run_id: i64,
+    pub flake_ref: String,
+    pub top_drv: DrvPath,
+    pub dry_run: DryRunPlan,
+    pub metas: BTreeMap<DrvPath, DrvMeta>,
+}
+
+#[derive(Serialize)]
+struct RunDagSidecarRef<'a> {
+    run_id: i64,
+    flake_ref: &'a str,
+    top_drv: &'a DrvPath,
+    dry_run: &'a DryRunPlan,
+    metas: &'a BTreeMap<DrvPath, DrvMeta>,
 }
 
 #[derive(Clone, Debug)]
@@ -207,11 +235,14 @@ struct RunStateInit {
     start_unix: i64,
     start_unix_ms: i64,
     planned: PlannedDag,
+    matcher: PolicyMatcher,
+    phase_profiles: BTreeMap<PkgKey, PhaseProgressProfile>,
     reprobe_keys: BTreeSet<PkgKey>,
     caps: HostCapabilities,
     snapshot: SystemSnapshot,
     worker_tx: mpsc::Sender<WorkerEvent>,
     engine_cancel: BuildCancel,
+    live_guard: Option<LiveStateGuard>,
 }
 
 struct RunState {
@@ -223,6 +254,8 @@ struct RunState {
     dag: BuildDag,
     metas: BTreeMap<DrvPath, DrvMeta>,
     profiles: BTreeMap<PkgKey, PkgProfile>,
+    matcher: PolicyMatcher,
+    phase_profiles: BTreeMap<PkgKey, PhaseProgressProfile>,
     reprobe_keys: BTreeSet<PkgKey>,
     caps: HostCapabilities,
     snapshot: SystemSnapshot,
@@ -241,6 +274,9 @@ struct RunState {
     telemetry_buffer: Vec<RunTelemetrySample>,
     last_telemetry_sec: Option<f64>,
     last_exhaustion_warn_sec: Option<f64>,
+    last_defer_reason: Option<DeferReason>,
+    live_guard: Option<LiveStateGuard>,
+    live_warned: bool,
     retry_attempts: usize,
     preemptions: usize,
     completed_builds: Vec<CompletedBuildSummary>,
@@ -270,6 +306,8 @@ impl RunState {
             dag: init.planned.dag,
             metas: init.planned.metas,
             profiles: init.planned.profiles,
+            matcher: init.matcher,
+            phase_profiles: init.phase_profiles,
             reprobe_keys: init.reprobe_keys,
             caps: init.caps,
             snapshot: init.snapshot,
@@ -288,12 +326,34 @@ impl RunState {
             telemetry_buffer: Vec::with_capacity(TELEMETRY_FLUSH_BATCH_SIZE),
             last_telemetry_sec: None,
             last_exhaustion_warn_sec: None,
+            last_defer_reason: None,
+            live_guard: init.live_guard,
+            live_warned: false,
             retry_attempts: 0,
             preemptions: 0,
             completed_builds: Vec::new(),
             shutting_down,
             abort_reason: None,
             probe_warned: false,
+        }
+    }
+
+    fn publish_live_snapshot(&mut self, ui_snap: &UiSnapshot, ui: &mut dyn UiSink) {
+        let Some(guard) = self.live_guard.as_ref() else {
+            return;
+        };
+        if let Err(err) = guard.write_snapshot(ui_snap) {
+            if !self.live_warned {
+                self.live_warned = true;
+                ui.on_event(&UiEvent::Warning {
+                    message: format!(
+                        "failed to write live state {}: {err}",
+                        guard.path().display()
+                    ),
+                });
+            }
+        } else {
+            self.live_warned = false;
         }
     }
 
@@ -414,7 +474,7 @@ impl RunState {
             pending: stats.pending,
             pressure_band: self.admission.band(),
             drain_target: self.drain.target().clone(),
-            defer_reason: None,
+            defer_reason: self.last_defer_reason,
             effective_ram_bytes: headroom.effective_ram_bytes,
             admit_budget_bytes: headroom.admit_budget_bytes,
             mem_avail_bytes: self.snapshot.mem.mem_available_bytes,
@@ -491,6 +551,8 @@ impl SchedulerEngine {
         }
 
         let (caps, snapshot) = self.initialize_host_state(start_unix, &cancel).await;
+        let matcher =
+            PolicyMatcher::new(&self.config.policy).context("failed to compile policy matcher")?;
         let planned = build_planned_dag(
             plan,
             metas,
@@ -500,6 +562,11 @@ impl SchedulerEngine {
             Some(&self.store),
             self.config.retry_failed,
         )?;
+        let phase_rows = self
+            .store
+            .list_recent_phase_duration_samples(ROLLING_WINDOW)
+            .context("failed to load phase duration samples")?;
+        let phase_profiles = build_phase_progress_profiles(phase_rows);
         let run_id = self
             .store
             .create_run(
@@ -510,6 +577,30 @@ impl SchedulerEngine {
                 start_unix,
             )
             .context("failed to record run start in SQLite")?;
+
+        if let Some(state_dir) = self.config.state_dir.as_deref() {
+            let sidecar_path = run_dag_sidecar_path(state_dir, run_id);
+            let sidecar = RunDagSidecarRef {
+                run_id,
+                flake_ref: &self.config.flake_ref,
+                top_drv,
+                dry_run: plan,
+                metas: &planned.metas,
+            };
+            if let Err(err) = write_json_atomic(&sidecar_path, &sidecar) {
+                self.ui.on_event(&UiEvent::Warning {
+                    message: format!(
+                        "failed to write DAG sidecar {}: {err}",
+                        sidecar_path.display()
+                    ),
+                });
+            }
+        }
+
+        let live_guard =
+            self.config.state_dir.as_deref().map(|dir| {
+                LiveStateGuard::new(dir, Some(run_id), &self.config.flake_ref, start_unix)
+            });
 
         self.ui.on_event(&UiEvent::PlanReady {
             to_build: plan.to_build.len(),
@@ -532,11 +623,14 @@ impl SchedulerEngine {
                 start_unix,
                 start_unix_ms,
                 planned,
+                matcher,
+                phase_profiles,
                 reprobe_keys,
                 caps,
                 snapshot,
                 worker_tx,
                 engine_cancel,
+                live_guard,
             },
         );
 
@@ -563,6 +657,8 @@ impl SchedulerEngine {
         if !state.shutting_down && !state.dag.is_complete() {
             self.try_dispatch(&mut state, initial_sec)?;
         }
+        let initial_ui_snap = state.build_ui_snapshot(state.elapsed_sec());
+        state.publish_live_snapshot(&initial_ui_snap, &mut *self.ui);
 
         while (!state.dag.is_complete() && !state.shutting_down) || !state.join_set.is_empty() {
             tokio::select! {
@@ -593,6 +689,7 @@ impl SchedulerEngine {
                     state.refresh_active_elapsed();
                     let ui_snap = state.build_ui_snapshot(state.elapsed_sec());
                     self.ui.on_snapshot(&ui_snap);
+                    state.publish_live_snapshot(&ui_snap, &mut *self.ui);
                 }
             }
         }
@@ -763,6 +860,7 @@ impl SchedulerEngine {
 
         self.record_telemetry_if_due(state, now_sec)?;
 
+        state.dag.update_active_slacks();
         let active_vec: Vec<ActiveBuild> = state.dag.active_builds().into_iter().cloned().collect();
         if let Some(victim_drv) = state.admission.check_preemption(&active_vec, now_sec)
             && let Some(tracker) = state.running_trackers.get_mut(&victim_drv)
@@ -855,6 +953,10 @@ impl SchedulerEngine {
             .finish_run(state.run_id, outcome, finished_unix)
             .context("failed to record run outcome in SQLite")?;
 
+        drop(state.live_guard.take());
+        if stats.is_complete() {
+            state.last_defer_reason = None;
+        }
         let final_ui_snap = state.build_ui_snapshot(elapsed_sec);
         self.ui.on_snapshot(&final_ui_snap);
         self.ui.on_event(&UiEvent::RunFinished {
@@ -1015,5 +1117,108 @@ impl SchedulerEngine {
             }
             WorkerEvent::Started { .. } => false,
         }
+    }
+}
+
+pub(super) fn build_phase_progress_profiles(
+    rows: Vec<(PkgKey, String, f64, u16)>,
+) -> BTreeMap<PkgKey, PhaseProgressProfile> {
+    let mut accum: BTreeMap<PkgKey, BTreeMap<String, (f64, usize)>> = BTreeMap::new();
+    for (pkg_key, phase_json, _wall_sec, _cores) in rows {
+        let Ok(phases) = serde_json::from_str::<BTreeMap<String, f64>>(&phase_json) else {
+            continue;
+        };
+        if !phases.values().any(|d| d.is_finite() && *d > 0.0) {
+            continue;
+        }
+        let pkg_entry = accum.entry(pkg_key).or_default();
+        for (phase, dur) in phases {
+            if dur.is_finite() && dur > 0.0 {
+                let entry = pkg_entry.entry(phase).or_insert((0.0, 0));
+                entry.0 += dur;
+                entry.1 += 1;
+            }
+        }
+    }
+
+    accum
+        .into_iter()
+        .filter_map(|(pkg_key, phase_sums)| {
+            let mut phase_durations_sec = BTreeMap::new();
+            let mut total_profiled_sec = 0.0_f64;
+            for (phase, (sum, count)) in phase_sums {
+                if count > 0 {
+                    let avg = sum / (count as f64);
+                    if avg.is_finite() && avg > 0.0 {
+                        total_profiled_sec += avg;
+                        phase_durations_sec.insert(phase, avg);
+                    }
+                }
+            }
+            (!phase_durations_sec.is_empty()).then_some((
+                pkg_key,
+                PhaseProgressProfile {
+                    phase_durations_sec,
+                    total_profiled_sec,
+                },
+            ))
+        })
+        .collect()
+}
+
+pub(super) fn scale_phase_profile(
+    profile: &PhaseProgressProfile,
+    target_wall_sec: f64,
+) -> PhaseProgressProfile {
+    if !target_wall_sec.is_finite()
+        || target_wall_sec <= 0.0
+        || !profile.total_profiled_sec.is_finite()
+        || profile.total_profiled_sec <= 0.0
+        || (profile.total_profiled_sec - target_wall_sec).abs() < 1e-6
+    {
+        return profile.clone();
+    }
+
+    let mut serial_sum = 0.0_f64;
+    let mut par_sum = 0.0_f64;
+    for (phase, &dur) in &profile.phase_durations_sec {
+        if dur.is_finite() && dur > 0.0 {
+            if is_strictly_serial_phase(phase) {
+                serial_sum += dur;
+            } else {
+                par_sum += dur;
+            }
+        }
+    }
+
+    let mut scaled = BTreeMap::new();
+    let mut total = 0.0_f64;
+    if par_sum > 0.0 && serial_sum < target_wall_sec {
+        let par_scale = (target_wall_sec - serial_sum) / par_sum;
+        for (phase, &dur) in &profile.phase_durations_sec {
+            if dur.is_finite() && dur > 0.0 {
+                let adjusted = if is_strictly_serial_phase(phase) {
+                    dur
+                } else {
+                    dur * par_scale
+                };
+                total += adjusted;
+                scaled.insert(phase.clone(), adjusted);
+            }
+        }
+    } else {
+        let uniform_scale = target_wall_sec / profile.total_profiled_sec;
+        for (phase, &dur) in &profile.phase_durations_sec {
+            if dur.is_finite() && dur > 0.0 {
+                let adjusted = dur * uniform_scale;
+                total += adjusted;
+                scaled.insert(phase.clone(), adjusted);
+            }
+        }
+    }
+
+    PhaseProgressProfile {
+        phase_durations_sec: scaled,
+        total_profiled_sec: total,
     }
 }

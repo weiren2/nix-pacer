@@ -350,39 +350,99 @@ impl BuildDag {
         host_threads: u16,
     ) -> usize {
         let mut updated = 0usize;
+        let green_budget = self.green_budget;
         for node in self.nodes.values_mut() {
-            if node.pkg_key != *pkg_key
-                || !matches!(
-                    node.state,
-                    NodeState::Pending { .. } | NodeState::Ready | NodeState::RetryWait { .. }
-                )
-            {
+            if node.pkg_key != *pkg_key || !is_unstarted_state(&node.state) {
                 continue;
             }
-            let sanitized = sanitize_timing(timing, node.build_kind);
-            let nominal_cores = nominal_cores_for_node(NominalCoresInput {
-                mode: node.mode,
-                is_lightweight: node.is_lightweight,
-                manual_min_cores: node.manual_min_cores,
-                manual_max_cores: node.manual_max_cores,
-                timing: &sanitized,
-                green_budget: self.green_budget,
-                solo_budget,
-                host_threads,
-            });
-            let est_wall = sanitized.wall_sec_at(nominal_cores);
-            node.timing = sanitized;
-            node.est_wall_sec = resolve_duration(
-                (est_wall.is_finite() && est_wall > 0.0).then_some(est_wall),
-                &sanitized,
-                node.build_kind,
-            );
+            apply_node_timing(node, timing, green_budget, solo_budget, host_threads);
             updated += 1;
         }
         if updated > 0 {
             self.compute_critical_paths();
         }
         updated
+    }
+
+    /// Refreshes policy classification (`is_mem_heavy` allowing both promotion and demotion,
+    /// `is_lightweight`, `mode`, `mode_source`, `quiet_host`, `build_kind`, `accelerator`, and
+    /// `timing`) on unstarted (`Pending`, `Ready`, or `RetryWait`) nodes matching `pkg_key`,
+    /// strictly preserving `ModeSource::Manual` modes and existing `RetryConstraint`s, then
+    /// recomputes critical paths if at least one node updated.
+    pub fn refresh_pkg_policy(
+        &mut self,
+        pkg_key: &PkgKey,
+        solo_budget: u16,
+        host_threads: u16,
+        mut resolve_spec: impl FnMut(&DagNode) -> Option<DagNodeSpec>,
+    ) -> usize {
+        let mut updated = 0usize;
+        let green_budget = self.green_budget;
+        for node in self.nodes.values_mut() {
+            if node.pkg_key != *pkg_key || !is_unstarted_state(&node.state) {
+                continue;
+            }
+            let Some(spec) = resolve_spec(node) else {
+                continue;
+            };
+            if node.mode_source != ModeSource::Manual {
+                node.mode = spec.mode;
+                node.mode_source = spec.mode_source;
+                node.quiet_host = spec.mode.is_exclusive() && spec.quiet_host;
+                node.manual_min_cores = spec.manual_min_cores.map(|c| c.max(1));
+                node.manual_max_cores = spec.manual_max_cores.map(|c| c.max(1));
+                node.max_retries = spec.max_retries;
+                node.matched_rule = spec.matched_rule;
+            }
+            if node.mode_source != ModeSource::Manual || node.mode == spec.mode {
+                node.build_kind = spec.build_kind;
+                if spec.accelerator != Accelerator::None || node.mode_source != ModeSource::Manual {
+                    node.accelerator = spec.accelerator;
+                }
+            }
+            node.is_lightweight = node.retry_constraint.is_none()
+                && node.mode == ScheduleMode::Parallel
+                && spec.is_lightweight;
+            node.is_mem_heavy = spec.is_mem_heavy;
+            apply_node_timing(node, spec.timing, green_budget, solo_budget, host_threads);
+            updated += 1;
+        }
+        if updated > 0 {
+            self.compute_critical_paths();
+        }
+        updated
+    }
+
+    /// Recomputes `ActiveBuild::slack_sec` across all currently `Running` nodes relative to the
+    /// live makespan horizon over active (`estimate_remaining_sec + downstream_critical_path_sec`)
+    /// and unstarted (`critical_path_sec`) DAG nodes. Critical-path bottlenecks get `0.0`; side
+    /// branches receive positive slack.
+    pub fn update_active_slacks(&mut self) {
+        let mut horizon = 0.0_f64;
+        for node in self.nodes.values() {
+            let proj = match &node.state {
+                NodeState::Running(active) => {
+                    let rem = clean_nonneg_sec(active.estimate_remaining_sec());
+                    let down_cp = clean_nonneg_sec(node.downstream_critical_path_sec());
+                    rem + down_cp
+                }
+                NodeState::Pending { .. } | NodeState::Ready | NodeState::RetryWait { .. } => {
+                    clean_nonneg_sec(node.critical_path_sec)
+                }
+                NodeState::Realized(_)
+                | NodeState::FailedPermanent(_)
+                | NodeState::Pruned { .. } => continue,
+            };
+            horizon = horizon.max(proj);
+        }
+
+        for node in self.nodes.values_mut() {
+            let down_cp = clean_nonneg_sec(node.downstream_critical_path_sec());
+            if let NodeState::Running(active) = &mut node.state {
+                let rem = clean_nonneg_sec(active.estimate_remaining_sec());
+                active.slack_sec = (horizon - (rem + down_cp)).max(0.0);
+            }
+        }
     }
 
     pub fn top_drv(&self) -> Option<&DrvPath> {
@@ -424,8 +484,17 @@ impl BuildDag {
     }
 
     fn filtered_sorted(&self, pred: impl Fn(&DagNode) -> bool) -> Vec<&DagNode> {
+        self.filtered_sorted_for(self.green_budget, pred)
+    }
+
+    fn filtered_sorted_for(
+        &self,
+        pool_cores: u16,
+        pred: impl Fn(&DagNode) -> bool,
+    ) -> Vec<&DagNode> {
+        let pool_cores = pool_cores.max(1);
         let mut matched: Vec<&DagNode> = self.nodes.values().filter(|n| pred(n)).collect();
-        matched.sort_by(|a, b| compare_by_priority(a, b, self.green_budget));
+        matched.sort_by(|a, b| compare_by_priority(a, b, pool_cores));
         matched
     }
 
@@ -471,11 +540,21 @@ impl BuildDag {
     }
 
     pub fn ready_compute_candidates(&self) -> Vec<&DagNode> {
-        self.filtered_sorted(|n| matches!(n.state, NodeState::Ready) && n.is_compute())
+        self.ready_compute_candidates_for(self.green_budget)
+    }
+
+    pub fn ready_compute_candidates_for(&self, pool_cores: u16) -> Vec<&DagNode> {
+        self.filtered_sorted_for(pool_cores, |n| {
+            matches!(n.state, NodeState::Ready) && n.is_compute()
+        })
     }
 
     pub fn unstarted_compute_nodes(&self) -> Vec<&DagNode> {
-        self.filtered_sorted(|n| {
+        self.unstarted_compute_nodes_for(self.green_budget)
+    }
+
+    pub fn unstarted_compute_nodes_for(&self, pool_cores: u16) -> Vec<&DagNode> {
+        self.filtered_sorted_for(pool_cores, |n| {
             matches!(n.state, NodeState::Pending { .. } | NodeState::Ready) && n.is_compute()
         })
     }
@@ -958,6 +1037,48 @@ fn build_dag_node(
         retry_constraint: None,
         state: initial_state(unmet_deps),
     }
+}
+
+fn is_unstarted_state(state: &NodeState) -> bool {
+    matches!(
+        state,
+        NodeState::Pending { .. } | NodeState::Ready | NodeState::RetryWait { .. }
+    )
+}
+
+fn clean_nonneg_sec(val: f64) -> f64 {
+    if val.is_finite() && val > 0.0 {
+        val
+    } else {
+        0.0
+    }
+}
+
+fn apply_node_timing(
+    node: &mut DagNode,
+    timing: BuildTiming,
+    green_budget: u16,
+    solo_budget: u16,
+    host_threads: u16,
+) {
+    let sanitized = sanitize_timing(timing, node.build_kind);
+    let nominal_cores = nominal_cores_for_node(NominalCoresInput {
+        mode: node.mode,
+        is_lightweight: node.is_lightweight,
+        manual_min_cores: node.manual_min_cores,
+        manual_max_cores: node.manual_max_cores,
+        timing: &sanitized,
+        green_budget,
+        solo_budget,
+        host_threads,
+    });
+    let est_wall = sanitized.wall_sec_at(nominal_cores);
+    node.timing = sanitized;
+    node.est_wall_sec = resolve_duration(
+        (est_wall.is_finite() && est_wall > 0.0).then_some(est_wall),
+        &sanitized,
+        node.build_kind,
+    );
 }
 
 fn sanitize_timing(timing: BuildTiming, build_kind: BuildKind) -> BuildTiming {
@@ -2569,5 +2690,404 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[test]
+    fn dynamic_pool_priority_reorders_ready_and_unstarted_nodes_for_throttled_pool() {
+        // `wide_prereq`: est=10s, blocks 10 Standard children (each est=35s, 1c work=112.5s):
+        //   down_cp = 35s, down_work = 1125s
+        //   - At 32c: down_bound = max(35, 1125/32 = 35.16) = 35.16 -> prio = 45.16s
+        //   - At  8c: down_bound = max(35, 1125/8 = 140.625) = 140.625 -> prio = 150.625s
+        // `serial_chain`: est=10s -> child est=80s:
+        //   - At 32c: down_bound = max(80, 80/32) = 80 -> prio = 90s (ranks FIRST at 32c)
+        //   - At  8c: down_bound = max(80, 80/8) = 80 -> prio = 90s (ranks SECOND at 8c!)
+        let wide_prereq = drv("a-wide-prereq");
+        let chain_prereq = drv("b-chain-prereq");
+        let chain_child = drv("c-chain-child");
+        let top = drv("z-top");
+
+        let mut all = vec![
+            wide_prereq.clone(),
+            chain_prereq.clone(),
+            chain_child.clone(),
+            top.clone(),
+        ];
+        let mut metas = BTreeMap::from([
+            (wide_prereq.clone(), make_meta("a-wide-prereq", vec![])),
+            (chain_prereq.clone(), make_meta("b-chain-prereq", vec![])),
+            (
+                chain_child.clone(),
+                make_meta("c-chain-child", vec![(chain_prereq.clone(), vec!["out"])]),
+            ),
+        ]);
+        let mut specs = BTreeMap::from([
+            make_spec(
+                "a-wide-prereq",
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+                Some(10.0),
+            ),
+            make_spec(
+                "b-chain-prereq",
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+                Some(10.0),
+            ),
+            (
+                chain_child.clone(),
+                DagNodeSpec {
+                    drv_path: chain_child.clone(),
+                    pkg_key: PkgKey::from("c-chain-child"),
+                    mode: ScheduleMode::Serial,
+                    mode_source: ModeSource::Default,
+                    accelerator: Accelerator::None,
+                    quiet_host: false,
+                    build_kind: BuildKind::SingleCore,
+                    is_lightweight: false,
+                    manual_min_cores: None,
+                    manual_max_cores: None,
+                    timing: BuildTiming {
+                        serial_sec: 80.0,
+                        parallel_work_sec: 0.0,
+                        max_useful_cores: Some(1),
+                    },
+                    max_retries: 1,
+                    is_mem_heavy: false,
+                    matched_rule: None,
+                    est_wall_sec: Some(80.0),
+                    explicit_outputs: Vec::new(),
+                },
+            ),
+        ]);
+
+        let mut top_deps = vec![(chain_child.clone(), vec!["out"])];
+        for i in 0..10 {
+            let name = format!("fan-{i:02}");
+            let d = drv(&name);
+            all.push(d.clone());
+            metas.insert(
+                d.clone(),
+                make_meta(&name, vec![(wide_prereq.clone(), vec!["out"])]),
+            );
+            let (k, s) = make_spec(
+                &name,
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+                Some(35.0),
+            );
+            specs.insert(k, s);
+            top_deps.push((d, vec!["out"]));
+        }
+        metas.insert(top.clone(), make_meta("z-top", top_deps));
+        let (tk, ts) = make_spec(
+            "z-top",
+            ScheduleMode::Serial,
+            BuildKind::SingleCore,
+            Some(5.0),
+        );
+        specs.insert(tk, ts);
+
+        let dag = BuildDag::new(&all, &metas, specs, Some(&top), 32).unwrap();
+
+        let green_ready: Vec<DrvPath> = dag
+            .ready_compute_candidates()
+            .into_iter()
+            .map(|n| n.drv_path.clone())
+            .collect();
+        assert_eq!(green_ready, vec![chain_prereq.clone(), wide_prereq.clone()]);
+        assert_eq!(
+            dag.ready_compute_candidates_for(32)
+                .into_iter()
+                .map(|n| n.drv_path.clone())
+                .collect::<Vec<_>>(),
+            green_ready
+        );
+
+        let yellow_ready: Vec<DrvPath> = dag
+            .ready_compute_candidates_for(8)
+            .into_iter()
+            .map(|n| n.drv_path.clone())
+            .collect();
+        assert_eq!(
+            yellow_ready,
+            vec![wide_prereq.clone(), chain_prereq.clone()]
+        );
+
+        let green_unstarted: Vec<DrvPath> = dag
+            .unstarted_compute_nodes()
+            .into_iter()
+            .map(|n| n.drv_path.clone())
+            .collect();
+        let yellow_unstarted: Vec<DrvPath> = dag
+            .unstarted_compute_nodes_for(8)
+            .into_iter()
+            .map(|n| n.drv_path.clone())
+            .collect();
+        assert_eq!(green_unstarted[0], chain_prereq);
+        assert_eq!(yellow_unstarted[0], wide_prereq);
+    }
+
+    #[test]
+    fn refresh_pkg_policy_promotes_demotes_and_preserves_manual_and_retry_constraints() {
+        let heavy_demote = drv("heavy-demote");
+        let manual_pin = drv("manual-pin");
+        let retried = drv("retried");
+        let lw_demote = drv("lw-demote");
+
+        let metas = BTreeMap::from([
+            (heavy_demote.clone(), make_meta("heavy-demote", vec![])),
+            (manual_pin.clone(), make_meta("manual-pin", vec![])),
+            (retried.clone(), make_meta("retried", vec![])),
+            (lw_demote.clone(), make_meta("lw-demote", vec![])),
+        ]);
+        let mut specs = BTreeMap::from([
+            (
+                heavy_demote.clone(),
+                DagNodeSpec {
+                    is_mem_heavy: true,
+                    ..make_spec(
+                        "heavy-demote",
+                        ScheduleMode::Parallel,
+                        BuildKind::BigParallel,
+                        Some(40.0),
+                    )
+                    .1
+                },
+            ),
+            (
+                manual_pin.clone(),
+                DagNodeSpec {
+                    mode_source: ModeSource::Manual,
+                    manual_max_cores: Some(6),
+                    ..make_spec(
+                        "manual-pin",
+                        ScheduleMode::Parallel,
+                        BuildKind::Standard,
+                        Some(30.0),
+                    )
+                    .1
+                },
+            ),
+            make_spec(
+                "retried",
+                ScheduleMode::Parallel,
+                BuildKind::Lightweight,
+                Some(1.0),
+            ),
+            make_spec(
+                "lw-demote",
+                ScheduleMode::Parallel,
+                BuildKind::Lightweight,
+                Some(1.0),
+            ),
+        ]);
+        let mut dag = BuildDag::new(
+            &[
+                heavy_demote.clone(),
+                manual_pin.clone(),
+                retried.clone(),
+                lw_demote.clone(),
+            ],
+            &metas,
+            std::mem::take(&mut specs),
+            None,
+            30,
+        )
+        .unwrap();
+
+        // Simulate retry constraint on `retried` (which also demoted `is_lightweight`).
+        dag.mark_started(&retried, active_for(dag.node(&retried).unwrap()))
+            .unwrap();
+        dag.mark_retry_wait(
+            &retried,
+            4,
+            true,
+            1.5,
+            FailureClass::OomOrResource,
+            Some("deadbeef".into()),
+        )
+        .unwrap();
+
+        // 1. Demote `heavy-demote` from is_mem_heavy = true -> false.
+        let updated = dag.refresh_pkg_policy(&PkgKey::from("heavy-demote"), 32, 32, |n| {
+            Some(DagNodeSpec {
+                is_mem_heavy: false,
+                build_kind: BuildKind::Standard,
+                timing: BuildTiming {
+                    serial_sec: 5.0,
+                    parallel_work_sec: 20.0,
+                    max_useful_cores: None,
+                },
+                ..make_spec(
+                    n.pkg_key.as_str(),
+                    ScheduleMode::Parallel,
+                    BuildKind::Standard,
+                    Some(8.0),
+                )
+                .1
+            })
+        });
+        assert_eq!(updated, 1);
+        assert!(!dag.node(&heavy_demote).unwrap().is_mem_heavy);
+        assert_eq!(
+            dag.node(&heavy_demote).unwrap().build_kind,
+            BuildKind::Standard
+        );
+
+        // 2. Manual pin strictly preserves ModeSource::Manual, mode, and manual_max_cores even if
+        //    spec proposes Empirical Exclusive + quiet_host, while refreshing timing and is_mem_heavy.
+        let updated_manual = dag.refresh_pkg_policy(&PkgKey::from("manual-pin"), 32, 32, |n| {
+            Some(DagNodeSpec {
+                mode: ScheduleMode::Exclusive,
+                mode_source: ModeSource::Empirical,
+                quiet_host: true,
+                is_mem_heavy: true,
+                manual_max_cores: None,
+                timing: BuildTiming {
+                    serial_sec: 12.0,
+                    parallel_work_sec: 120.0,
+                    max_useful_cores: None,
+                },
+                ..make_spec(
+                    n.pkg_key.as_str(),
+                    ScheduleMode::Exclusive,
+                    BuildKind::ExclusivePgo,
+                    Some(20.0),
+                )
+                .1
+            })
+        });
+        assert_eq!(updated_manual, 1);
+        let mnode = dag.node(&manual_pin).unwrap();
+        assert_eq!(mnode.mode, ScheduleMode::Parallel);
+        assert_eq!(mnode.mode_source, ModeSource::Manual);
+        assert!(!mnode.quiet_host);
+        assert_eq!(mnode.manual_max_cores, Some(6));
+        assert!(mnode.is_mem_heavy);
+        assert_eq!(mnode.timing.serial_sec, 12.0);
+
+        // 3. RetryWait node keeps RetryConstraint and stays non-lightweight even if spec says Lightweight.
+        let updated_retry = dag.refresh_pkg_policy(&PkgKey::from("retried"), 32, 32, |n| {
+            Some(DagNodeSpec {
+                is_mem_heavy: true,
+                ..make_spec(
+                    n.pkg_key.as_str(),
+                    ScheduleMode::Parallel,
+                    BuildKind::Lightweight,
+                    Some(1.0),
+                )
+                .1
+            })
+        });
+        assert_eq!(updated_retry, 1);
+        let rnode = dag.node(&retried).unwrap();
+        assert!(matches!(rnode.state, NodeState::RetryWait { .. }));
+        assert_eq!(
+            rnode
+                .retry_constraint
+                .as_ref()
+                .map(|c| (c.cores, c.force_solo, c.mem_multiplier)),
+            Some((4, true, 1.5))
+        );
+        assert!(!rnode.is_lightweight);
+        assert!(rnode.is_mem_heavy);
+
+        // 4. Lightweight node demoted to compute updates critical_path / compute membership.
+        let updated_lw = dag.refresh_pkg_policy(&PkgKey::from("lw-demote"), 32, 32, |n| {
+            Some(DagNodeSpec {
+                is_lightweight: false,
+                is_mem_heavy: true,
+                ..make_spec(
+                    n.pkg_key.as_str(),
+                    ScheduleMode::Parallel,
+                    BuildKind::Standard,
+                    Some(40.0),
+                )
+                .1
+            })
+        });
+        assert_eq!(updated_lw, 1);
+        let lnode = dag.node(&lw_demote).unwrap();
+        assert!(!lnode.is_lightweight);
+        assert!(lnode.is_compute());
+        assert!(lnode.is_mem_heavy);
+    }
+
+    #[test]
+    fn update_active_slacks_assigns_zero_to_critical_bottleneck_and_positive_to_side_branch() {
+        let crit_a = drv("crit-a");
+        let crit_b = drv("crit-b");
+        let side = drv("side");
+        let top = drv("top");
+
+        let metas = BTreeMap::from([
+            (crit_a.clone(), make_meta("crit-a", vec![])),
+            (side.clone(), make_meta("side", vec![])),
+            (
+                crit_b.clone(),
+                make_meta("crit-b", vec![(crit_a.clone(), vec!["out"])]),
+            ),
+            (
+                top.clone(),
+                make_meta(
+                    "top",
+                    vec![(crit_b.clone(), vec!["out"]), (side.clone(), vec!["out"])],
+                ),
+            ),
+        ]);
+        let specs = BTreeMap::from([
+            make_spec(
+                "crit-a",
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+                Some(30.0),
+            ),
+            make_spec(
+                "crit-b",
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+                Some(100.0),
+            ),
+            make_spec(
+                "side",
+                ScheduleMode::Parallel,
+                BuildKind::Standard,
+                Some(50.0),
+            ),
+            make_spec(
+                "top",
+                ScheduleMode::Serial,
+                BuildKind::SingleCore,
+                Some(10.0),
+            ),
+        ]);
+
+        let mut dag = BuildDag::new(
+            &[crit_a.clone(), crit_b.clone(), side.clone(), top.clone()],
+            &metas,
+            specs,
+            Some(&top),
+            30,
+        )
+        .unwrap();
+
+        let mut act_crit = active_for(dag.node(&crit_a).unwrap());
+        act_crit.elapsed_sec = 10.0; // rem = 20s, down_cp = 110s -> proj = 130s
+        let mut act_side = active_for(dag.node(&side).unwrap());
+        act_side.elapsed_sec = 10.0; // rem = 40s, down_cp = 10s -> proj = 50s
+
+        dag.mark_started(&crit_a, act_crit).unwrap();
+        dag.mark_started(&side, act_side).unwrap();
+
+        dag.update_active_slacks();
+
+        let NodeState::Running(crit_running) = &dag.node(&crit_a).unwrap().state else {
+            panic!("expected crit_a Running");
+        };
+        let NodeState::Running(side_running) = &dag.node(&side).unwrap().state else {
+            panic!("expected side Running");
+        };
+        assert_eq!(crit_running.slack_sec, 0.0);
+        assert!((side_running.slack_sec - 80.0).abs() < 1e-9);
     }
 }
