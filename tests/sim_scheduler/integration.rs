@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nix_pacer::config::policy::{BudgetsConfig, PolicyConfig, PolicyRule, RuleMatch};
 use nix_pacer::scheduler::engine::{SchedulerConfig, SchedulerEngine};
 use nix_pacer::types::{
-    ActivateAction, BuildCancel, CoreSpec, DryRunPlan, GIB, PsiMetric, RunOutcome, UiEvent,
-    UiSnapshot,
+    ActivateAction, BuildCancel, CoreSpec, DeferReason, DryRunPlan, GIB, PsiMetric, RunOutcome,
+    UiEvent, UiSnapshot,
 };
+use nix_pacer::ui::ansi::render_footer_lines;
 
 use crate::harness::{
     FakeNixBackend, FakeSystemProbe, RecordingUi, SimAttemptBehavior, make_drv, make_host_snapshot,
@@ -354,4 +356,221 @@ async fn sim_slack_aware_preemption_sheds_high_slack_side_branch_before_critical
         })
         .collect();
     assert_eq!(preempted_drvs, vec![&side]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sim_oversubscriber_safe_tail_fast_lane_and_system_psi_in_ui_snapshot() {
+    // End-to-end simulation of a 32-thread workstation UI transparency scenario:
+    // - 32T host (`base_core_budget = 30`), `system.slice` PSI (`1.04%`) + `non_build_busy_cores`
+    //   (`4.9c`) with calm `user_psi_cpu` (`0.0%`) trims budget to `26/30 (-4 cpu)`.
+    // - `oversub` (`max_cores = 6`, empirical `is_oversubscriber = true`, `peak_active_cores = 24.05`)
+    //   claims `25c` effective footprint during `checkPhase`, then drops to `1c` in `fixupPhase`.
+    // - `peer` runs at `2c` and `fast_light` (`lightweight`) runs at `1c` (`0c` pool footprint).
+    // - `UiSnapshot` and `render_footer_lines` surface `Cores 27/26`, `sys PSI 1.0%`,
+    //   `6c (25c eff)` -> `6c (1c tail)`, `2c`, and `1c (0c fast)`.
+    let mut init_snap = make_host_snapshot(32, 128, 96);
+    init_snap.non_build_busy_cores = Some(4.9);
+    init_snap.user_psi_cpu = Some(PsiMetric {
+        some_avg10: 0.0,
+        ..Default::default()
+    });
+    init_snap.system_psi_cpu = Some(PsiMetric {
+        some_avg10: 1.04,
+        ..Default::default()
+    });
+    init_snap.psi_cpu = Some(PsiMetric {
+        some_avg10: 1.41,
+        ..Default::default()
+    });
+
+    let probe = Arc::new(FakeSystemProbe::new(init_snap));
+    probe.schedule_snapshot_change(0.5, |snap| {
+        snap.non_build_busy_cores = Some(6.0);
+        snap.system_psi_cpu = Some(PsiMetric {
+            some_avg10: 2.5,
+            ..Default::default()
+        });
+    });
+    probe.schedule_snapshot_change(4.5, |snap| {
+        snap.non_build_busy_cores = Some(4.9);
+        snap.system_psi_cpu = Some(PsiMetric {
+            some_avg10: 1.04,
+            ..Default::default()
+        });
+        snap.psi_cpu = Some(PsiMetric {
+            some_avg10: 1.41,
+            ..Default::default()
+        });
+    });
+
+    let backend = Arc::new(FakeNixBackend::new(Arc::clone(&probe)));
+    let oversub = make_drv('e', "ffmpeg-headless");
+    let peer = make_drv('f', "python3-versioningit");
+    let fast_light = make_drv('g', "wrap-light");
+    let blocked = make_drv('h', "blocked-parallel");
+    let top = make_drv('i', "top");
+
+    let mut metas = BTreeMap::new();
+    metas.insert(
+        oversub.clone(),
+        make_parallel_tooling_meta(&oversub, "ffmpeg-headless", &[]),
+    );
+    metas.insert(
+        peer.clone(),
+        make_parallel_tooling_meta(&peer, "python3-versioningit", &[]),
+    );
+    metas.insert(
+        fast_light.clone(),
+        make_lightweight_meta(&fast_light, "wrap-light", &[]),
+    );
+    metas.insert(
+        blocked.clone(),
+        make_parallel_tooling_meta(&blocked, "blocked-parallel", &[]),
+    );
+    metas.insert(
+        top.clone(),
+        make_lightweight_meta(&top, "top", &[&oversub, &peer, &fast_light, &blocked]),
+    );
+
+    let mut oversub_beh = SimAttemptBehavior::ok(10).with_mem(1);
+    oversub_beh.phase_steps = vec![
+        (Duration::from_secs(7), "checkPhase".to_owned(), 20.0),
+        (Duration::from_secs(3), "fixupPhase".to_owned(), 21.0),
+    ];
+    backend.set_attempts(&oversub, vec![oversub_beh]);
+    backend.set_attempts(&peer, vec![SimAttemptBehavior::ok(10).with_mem_mib(128)]);
+    backend.set_attempts(
+        &fast_light,
+        vec![SimAttemptBehavior::ok(10).with_mem_mib(64)],
+    );
+    backend.set_attempts(&blocked, vec![SimAttemptBehavior::ok(2).with_mem(1)]);
+    backend.set_attempts(&top, vec![SimAttemptBehavior::ok(1).with_mem_mib(64)]);
+
+    let policy = PolicyConfig {
+        budgets: BudgetsConfig {
+            cores: Some(CoreSpec::Absolute(30)),
+            max_concurrent_jobs: Some(4),
+            ..Default::default()
+        },
+        rules: vec![
+            PolicyRule {
+                match_spec: RuleMatch {
+                    pname: Some("ffmpeg-headless".into()),
+                    ..Default::default()
+                },
+                min_cores: Some(CoreSpec::Absolute(6)),
+                max_cores: Some(CoreSpec::Absolute(6)),
+                ..Default::default()
+            },
+            PolicyRule {
+                match_spec: RuleMatch {
+                    pname: Some("python3-versioningit".into()),
+                    ..Default::default()
+                },
+                min_cores: Some(CoreSpec::Absolute(2)),
+                max_cores: Some(CoreSpec::Absolute(2)),
+                ..Default::default()
+            },
+            PolicyRule {
+                match_spec: RuleMatch {
+                    pname: Some("blocked-parallel".into()),
+                    ..Default::default()
+                },
+                min_cores: Some(CoreSpec::Absolute(4)),
+                max_cores: Some(CoreSpec::Absolute(4)),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let (_tmp, store) = temp_store();
+    let mut oversub_prof =
+        make_timing_profile("ffmpeg-headless", 2.0, 200.0, Some(24.05), None, 1024);
+    oversub_prof.is_oversubscriber = true;
+    store.upsert_pkg_profile(&oversub_prof).unwrap();
+    store
+        .upsert_pkg_profile(&make_timing_profile(
+            "python3-versioningit",
+            2.0,
+            60.0,
+            Some(2.0),
+            None,
+            128,
+        ))
+        .unwrap();
+    store
+        .upsert_pkg_profile(&make_timing_profile(
+            "blocked-parallel",
+            1.0,
+            8.0,
+            Some(4.0),
+            None,
+            256,
+        ))
+        .unwrap();
+
+    let (ui, _events, snapshots) = RecordingUi::with_snapshots();
+    let cfg = SchedulerConfig::new(policy, ".#workstation", ActivateAction::Build);
+    let mut engine = SchedulerEngine::new(cfg, backend, probe, store, Box::new(ui));
+
+    let plan = DryRunPlan {
+        to_build: vec![
+            oversub.clone(),
+            peer.clone(),
+            fast_light.clone(),
+            blocked,
+            top.clone(),
+        ],
+        to_fetch: Vec::new(),
+        required_outputs: BTreeMap::new(),
+    };
+    let res = engine
+        .run(&top, &plan, metas, BuildCancel::new())
+        .await
+        .unwrap();
+    assert_eq!(res.outcome, RunOutcome::Succeeded);
+
+    let snaps = snapshots.lock().unwrap();
+    let contended_oversub = snaps
+        .iter()
+        .find(|s| {
+            s.cores_used == 27
+                && s.core_budget == 26
+                && s.cpu_contention_trim == 4
+                && s.system_psi_cpu_some10 == Some(1.04)
+                && s.psi_cpu_some10 == Some(1.41)
+                && s.defer_reason == Some(DeferReason::CoreBudgetFull)
+                && s.active_builds
+                    .iter()
+                    .any(|b| b.drv_path == oversub && b.cores == 6 && b.active_cores == Some(25))
+                && s.active_builds
+                    .iter()
+                    .any(|b| b.drv_path == peer && b.cores == 2 && b.active_cores == Some(2))
+                && s.active_builds
+                    .iter()
+                    .any(|b| b.drv_path == fast_light && b.cores == 1 && b.active_cores == Some(0))
+        })
+        .expect("expected snapshot showing 27/26 cores, sys PSI 1.04%, oversub 6c(25c eff), and fast-lane 1c(0c fast)");
+
+    let rendered = render_footer_lines(contended_oversub, 160).join("\n");
+    assert!(rendered.contains("Cores 27/26"));
+    assert!(rendered.contains("26/30 (-4 cpu), non-build 4.9c, user PSI 0.0%, sys PSI 1.0%"));
+    assert!(rendered.contains("ffmpeg-headless [parallel] 6c (25c eff) | checkPhase"));
+    assert!(rendered.contains("python3-versioningit [parallel] 2c |"));
+    assert!(rendered.contains("wrap-light [parallel] 1c (0c fast) |"));
+
+    let tail_snap = snaps
+        .iter()
+        .find(|s| {
+            s.active_builds.iter().any(|b| {
+                b.drv_path == oversub
+                    && b.phase.as_deref() == Some("fixupPhase")
+                    && b.cores == 6
+                    && b.active_cores == Some(1)
+            })
+        })
+        .expect("expected snapshot showing oversubscriber dropping to 1c tail on fixupPhase");
+    let tail_rendered = render_footer_lines(tail_snap, 160).join("\n");
+    assert!(tail_rendered.contains("ffmpeg-headless [parallel] 6c (1c tail) | fixupPhase"));
 }

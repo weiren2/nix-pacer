@@ -361,6 +361,8 @@ mod tests {
                 cpu_contention_trim: 4,
                 non_build_busy_cores: Some(5.5),
                 user_psi_cpu_some10: Some(12.5),
+                system_psi_cpu_some10: Some(1.25),
+                psi_cpu_some10: Some(2.5),
                 active_builds: vec![ActiveBuildSummary {
                     drv_path: DrvPath::from(
                         "/nix/store/0123456789abcdef0123456789abcdef-llvm-19.drv",
@@ -370,6 +372,7 @@ mod tests {
                     accelerator: Accelerator::None,
                     is_mem_heavy: true,
                     cores: 16,
+                    active_cores: Some(16),
                     phase: Some("buildPhase".into()),
                     elapsed_sec: 90.0,
                     remaining_sec: Some(252.0),

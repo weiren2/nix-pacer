@@ -9,8 +9,8 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{
-    Accelerator, DeferReason, DrainTarget, EnumParseError, GIB, MIB, PressureBand, UiSink,
-    UiSnapshot,
+    Accelerator, ActiveBuildSummary, DeferReason, DrainTarget, EnumParseError, GIB, MIB,
+    PressureBand, UiSink, UiSnapshot,
 };
 
 pub use ansi::AnsiUi;
@@ -192,7 +192,35 @@ pub fn format_cpu_contention_status(snapshot: &UiSnapshot) -> Option<String> {
     if let Some(psi) = snapshot.user_psi_cpu_some10.filter(|v| v.is_finite()) {
         parts.push(format!("user PSI {psi:.1}%"));
     }
+    match snapshot
+        .system_psi_cpu_some10
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        Some(sys) if sys > 0.0 => parts.push(format!("sys PSI {sys:.1}%")),
+        Some(_) => {}
+        None => {
+            if let Some(host) = snapshot
+                .psi_cpu_some10
+                .filter(|v| v.is_finite() && *v > 0.0)
+            {
+                parts.push(format!("cpu PSI {host:.1}%"));
+            }
+        }
+    }
     Some(parts.join(", "))
+}
+
+/// Formats an active build's assigned cores alongside its live pool footprint when they differ
+/// (`(Xc eff)` for oversubscribers, `(Xc tail)` in safe-tail, or `(0c fast)` for fast-lane).
+pub fn format_active_build_cores(build: &ActiveBuildSummary) -> String {
+    let cores = build.cores;
+    match build.active_cores {
+        None => format!("{cores}c"),
+        Some(0) => format!("{cores}c (0c fast)"),
+        Some(active) if active > cores => format!("{cores}c ({active}c eff)"),
+        Some(active) if active < cores => format!("{cores}c ({active}c tail)"),
+        Some(_) => format!("{cores}c"),
+    }
 }
 
 pub fn format_remaining_eta(remaining_sec: Option<f64>) -> Option<String> {
@@ -283,7 +311,7 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::DrvPath;
+    use crate::types::{DrvPath, PkgKey};
 
     #[test]
     fn ui_mode_roundtrips_and_factory_constructs() {
@@ -468,6 +496,96 @@ mod tests {
             })
             .as_deref(),
             Some("12/16 (-4 cpu)")
+        );
+        // Isolated system.slice PSI appends `sys PSI` and suppresses host `cpu PSI`.
+        assert_eq!(
+            format_cpu_contention_status(&UiSnapshot {
+                core_budget: 26,
+                base_core_budget: 30,
+                cpu_contention_trim: 4,
+                non_build_busy_cores: Some(4.9),
+                user_psi_cpu_some10: Some(0.0),
+                system_psi_cpu_some10: Some(1.04),
+                psi_cpu_some10: Some(1.41),
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("26/30 (-4 cpu), non-build 4.9c, user PSI 0.0%, sys PSI 1.0%")
+        );
+        // Calm isolated system.slice PSI (`0.0`) suppresses both `sys PSI` and host `cpu PSI`.
+        assert_eq!(
+            format_cpu_contention_status(&UiSnapshot {
+                core_budget: 26,
+                base_core_budget: 30,
+                cpu_contention_trim: 4,
+                non_build_busy_cores: Some(4.9),
+                user_psi_cpu_some10: Some(0.0),
+                system_psi_cpu_some10: Some(0.0),
+                psi_cpu_some10: Some(6.0),
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("26/30 (-4 cpu), non-build 4.9c, user PSI 0.0%")
+        );
+        // Without isolated system.slice PSI, positive host `psi_cpu_some10` surfaces as `cpu PSI`.
+        assert_eq!(
+            format_cpu_contention_status(&UiSnapshot {
+                core_budget: 26,
+                base_core_budget: 30,
+                cpu_contention_trim: 4,
+                non_build_busy_cores: Some(4.9),
+                user_psi_cpu_some10: Some(0.0),
+                system_psi_cpu_some10: None,
+                psi_cpu_some10: Some(2.5),
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("26/30 (-4 cpu), non-build 4.9c, user PSI 0.0%, cpu PSI 2.5%")
+        );
+        assert_eq!(
+            format_cpu_contention_status(&UiSnapshot {
+                core_budget: 26,
+                base_core_budget: 30,
+                cpu_contention_trim: 4,
+                non_build_busy_cores: Some(4.9),
+                user_psi_cpu_some10: Some(0.0),
+                system_psi_cpu_some10: None,
+                psi_cpu_some10: Some(0.0),
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("26/30 (-4 cpu), non-build 4.9c, user PSI 0.0%")
+        );
+
+        let mk_build = |cores: u16, active_cores: Option<u16>| ActiveBuildSummary {
+            drv_path: DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-pkg-1.0.drv"),
+            pkg_key: PkgKey::from("pkg"),
+            mode: crate::types::ScheduleMode::Parallel,
+            accelerator: Accelerator::None,
+            is_mem_heavy: false,
+            cores,
+            active_cores,
+            phase: Some("buildPhase".into()),
+            elapsed_sec: 10.0,
+            remaining_sec: None,
+            live_commit_bytes: 128 * MIB,
+            predicted_peak_bytes: 256 * MIB,
+            attempt: 1,
+        };
+        assert_eq!(format_active_build_cores(&mk_build(16, None)), "16c");
+        assert_eq!(format_active_build_cores(&mk_build(16, Some(16))), "16c");
+        assert_eq!(
+            format_active_build_cores(&mk_build(6, Some(25))),
+            "6c (25c eff)"
+        );
+        assert_eq!(
+            format_active_build_cores(&mk_build(24, Some(1))),
+            "24c (1c tail)"
+        );
+        assert_eq!(format_active_build_cores(&mk_build(1, Some(1))), "1c");
+        assert_eq!(
+            format_active_build_cores(&mk_build(1, Some(0))),
+            "1c (0c fast)"
         );
 
         // Remaining ETA formatting.

@@ -477,6 +477,7 @@ impl RunState {
         let active_builds = active_vec
             .into_iter()
             .map(|a| {
+                let active_cores = Some(a.active_core_footprint());
                 let remaining_sec = Some(a.estimate_remaining_sec());
                 ActiveBuildSummary {
                     drv_path: a.drv_path,
@@ -485,6 +486,7 @@ impl RunState {
                     accelerator: a.accelerator,
                     is_mem_heavy: a.is_mem_heavy,
                     cores: a.assigned_cores,
+                    active_cores,
                     phase: a.current_phase,
                     elapsed_sec: a.elapsed_sec,
                     remaining_sec,
@@ -525,6 +527,8 @@ impl RunState {
             cpu_contention_trim: self.admission.cpu_contention_trim(),
             non_build_busy_cores: self.snapshot.non_build_busy_cores,
             user_psi_cpu_some10: self.snapshot.user_psi_cpu.as_ref().map(|p| p.some_avg10),
+            system_psi_cpu_some10: self.snapshot.system_psi_cpu.as_ref().map(|p| p.some_avg10),
+            psi_cpu_some10: self.snapshot.psi_cpu.as_ref().map(|p| p.some_avg10),
             active_builds,
             elapsed_sec,
             timestamp_unix: self.now_unix(elapsed_sec),

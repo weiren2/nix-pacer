@@ -1009,8 +1009,16 @@ async fn system_tick_updates_active_slacks_and_ui_snapshot_retains_defer_and_eta
             mem_available_bytes: 80 * GIB,
             ..Default::default()
         },
+        psi_cpu: Some(PsiMetric {
+            some_avg10: 3.25,
+            ..Default::default()
+        }),
         user_psi_cpu: Some(PsiMetric {
             some_avg10: 1.75,
+            ..Default::default()
+        }),
+        system_psi_cpu: Some(PsiMetric {
+            some_avg10: 0.95,
             ..Default::default()
         }),
         non_build_busy_cores: Some(3.5),
@@ -1109,11 +1117,359 @@ async fn system_tick_updates_active_slacks_and_ui_snapshot_retains_defer_and_eta
     assert_eq!(ui_snap.cpu_contention_trim, 0);
     assert_eq!(ui_snap.non_build_busy_cores, Some(3.5));
     assert_eq!(ui_snap.user_psi_cpu_some10, Some(1.75));
+    assert_eq!(ui_snap.system_psi_cpu_some10, Some(0.95));
+    assert_eq!(ui_snap.psi_cpu_some10, Some(3.25));
     assert!(ui_snap.timestamp_unix >= 1_700_000_010);
     let crit_summary = ui_snap
         .active_builds
         .iter()
         .find(|b| b.drv_path == crit)
         .unwrap();
+    assert_eq!(crit_summary.active_cores, Some(8));
     assert!((crit_summary.remaining_sec.unwrap() - 110.0).abs() < 1e-6);
+}
+
+#[test]
+fn build_ui_snapshot_populates_active_cores_across_oversub_tail_and_fast_lane() {
+    struct DummyBackend;
+    #[async_trait::async_trait]
+    impl NixBackend for DummyBackend {
+        async fn check_trusted_user(&self) -> Result<crate::types::TrustStatus> {
+            Ok(crate::types::TrustStatus::Trusted)
+        }
+        async fn probe_daemon_config(&self, _cancel: BuildCancel) -> Result<DaemonConfig> {
+            Ok(DaemonConfig::default())
+        }
+        async fn eval_toplevel(
+            &self,
+            _flake_ref: &str,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<DrvPath> {
+            unreachable!()
+        }
+        async fn dry_run_plan(
+            &self,
+            _top_drv: &DrvPath,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<DryRunPlan> {
+            unreachable!()
+        }
+        async fn prefetch_substitutes(
+            &self,
+            _paths: &[StorePath],
+            _gcroot_dir: Option<&Path>,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<Vec<PathBuf>> {
+            Ok(Vec::new())
+        }
+        async fn load_derivations(&self, _drvs: &[DrvPath]) -> Result<BTreeMap<DrvPath, DrvMeta>> {
+            unreachable!()
+        }
+        async fn run_build(
+            &self,
+            _req: BuildRequest,
+            _tx: mpsc::Sender<WorkerEvent>,
+            _cancel: BuildCancel,
+        ) -> Result<BuildOutcome> {
+            unreachable!()
+        }
+        async fn resolve_out_path(
+            &self,
+            _top_drv: &DrvPath,
+            _out_link: &Path,
+            _extra: &NixPassthroughArgs,
+            _cancel: BuildCancel,
+        ) -> Result<StorePath> {
+            unreachable!()
+        }
+    }
+
+    let oversub = DrvPath::from("/nix/store/11111111111111111111111111111111-ffmpeg-7.1.drv");
+    let tailed = DrvPath::from("/nix/store/22222222222222222222222222222222-qtbase-6.8.drv");
+    let light = DrvPath::from("/nix/store/33333333333333333333333333333333-wrap-1.0.drv");
+    let fetched = DrvPath::from("/nix/store/44444444444444444444444444444444-src.tar.gz.drv");
+    let top = DrvPath::from("/nix/store/55555555555555555555555555555555-top-1.0.drv");
+
+    let mk_meta = |drv: &DrvPath, name: &str, deps: &[&DrvPath]| DrvMeta {
+        drv_path: drv.clone(),
+        name: format!("{name}-1.0"),
+        pname: name.to_owned(),
+        version: "1.0".to_owned(),
+        system: "x86_64-linux".to_owned(),
+        builder: "/bin/sh".into(),
+        builder_args: Vec::new(),
+        outputs: BTreeMap::new(),
+        input_drvs: deps
+            .iter()
+            .map(|d| ((*d).clone(), vec!["out".into()]))
+            .collect(),
+        input_srcs: Vec::new(),
+        env: BTreeMap::new(),
+        is_fod: false,
+        required_system_features: Vec::new(),
+        accelerator: Accelerator::None,
+        has_pgo_markers: false,
+    };
+    let mk_spec =
+        |drv: &DrvPath, name: &str, mode: ScheduleMode, is_lightweight: bool| DagNodeSpec {
+            drv_path: drv.clone(),
+            pkg_key: PkgKey::from(name),
+            mode,
+            mode_source: ModeSource::Default,
+            accelerator: Accelerator::None,
+            quiet_host: false,
+            build_kind: if is_lightweight {
+                BuildKind::Lightweight
+            } else if mode == ScheduleMode::Fetch {
+                BuildKind::Fetch
+            } else {
+                BuildKind::Standard
+            },
+            is_lightweight,
+            manual_min_cores: None,
+            manual_max_cores: None,
+            timing: BuildKind::Standard.initial_timing(),
+            max_retries: 1,
+            is_mem_heavy: false,
+            matched_rule: None,
+            est_wall_sec: Some(60.0),
+            explicit_outputs: vec!["out".into()],
+        };
+
+    let metas = BTreeMap::from([
+        (oversub.clone(), mk_meta(&oversub, "ffmpeg", &[])),
+        (tailed.clone(), mk_meta(&tailed, "qtbase", &[])),
+        (light.clone(), mk_meta(&light, "wrap", &[])),
+        (fetched.clone(), mk_meta(&fetched, "src", &[])),
+        (
+            top.clone(),
+            mk_meta(&top, "top", &[&oversub, &tailed, &light, &fetched]),
+        ),
+    ]);
+    let specs = BTreeMap::from([
+        (
+            oversub.clone(),
+            mk_spec(&oversub, "ffmpeg", ScheduleMode::Parallel, false),
+        ),
+        (
+            tailed.clone(),
+            mk_spec(&tailed, "qtbase", ScheduleMode::Parallel, false),
+        ),
+        (
+            light.clone(),
+            mk_spec(&light, "wrap", ScheduleMode::Parallel, true),
+        ),
+        (
+            fetched.clone(),
+            mk_spec(&fetched, "src", ScheduleMode::Fetch, false),
+        ),
+        (
+            top.clone(),
+            mk_spec(&top, "top", ScheduleMode::Parallel, true),
+        ),
+    ]);
+    let mut dag = BuildDag::new(
+        &[
+            oversub.clone(),
+            tailed.clone(),
+            light.clone(),
+            fetched.clone(),
+            top.clone(),
+        ],
+        &metas,
+        specs,
+        Some(&top),
+        30,
+    )
+    .unwrap();
+
+    let mk_active = |drv: &DrvPath,
+                     name: &str,
+                     mode: ScheduleMode,
+                     is_lightweight: bool,
+                     assigned_cores: u16,
+                     effective_core_footprint: u16,
+                     phase: &str,
+                     in_safe_tail: bool| ActiveBuild {
+        drv_path: drv.clone(),
+        pkg_key: PkgKey::from(name),
+        mode,
+        mode_source: ModeSource::Default,
+        accelerator: Accelerator::None,
+        quiet_host: false,
+        force_solo: false,
+        is_mem_heavy: false,
+        is_lightweight,
+        assigned_cores,
+        effective_core_footprint,
+        predicted_peak_bytes: GIB,
+        live_commit_bytes: 512 * MIB,
+        ram_commit_bytes: 512 * MIB,
+        est_wall_sec: 60.0,
+        slack_sec: 0.0,
+        phase_profile: None,
+        phase_started_elapsed_sec: 0.0,
+        started_unix: 1_700_000_000,
+        elapsed_sec: 15.0,
+        current_phase: Some(phase.into()),
+        in_safe_tail,
+        attempt: 1,
+        concurrent_jobs_max: 4,
+        pressure_band_at_start: PressureBand::Green,
+        preempting: false,
+    };
+
+    dag.mark_started(
+        &oversub,
+        mk_active(
+            &oversub,
+            "ffmpeg",
+            ScheduleMode::Parallel,
+            false,
+            6,
+            25,
+            "checkPhase",
+            false,
+        ),
+    )
+    .unwrap();
+    dag.mark_started(
+        &tailed,
+        mk_active(
+            &tailed,
+            "qtbase",
+            ScheduleMode::Parallel,
+            false,
+            16,
+            16,
+            "fixupPhase",
+            true,
+        ),
+    )
+    .unwrap();
+    dag.mark_started(
+        &light,
+        mk_active(
+            &light,
+            "wrap",
+            ScheduleMode::Parallel,
+            true,
+            1,
+            0,
+            "fixupPhase",
+            true,
+        ),
+    )
+    .unwrap();
+    dag.mark_started(
+        &fetched,
+        mk_active(
+            &fetched,
+            "src",
+            ScheduleMode::Fetch,
+            false,
+            1,
+            0,
+            "buildPhase",
+            false,
+        ),
+    )
+    .unwrap();
+
+    let (worker_tx, _worker_rx) = mpsc::channel(8);
+    let caps = HostCapabilities {
+        host_threads: 32,
+        online_threads: 32,
+        mem_total_bytes: 128 * GIB,
+        ..Default::default()
+    };
+    let snapshot = SystemSnapshot {
+        timestamp_unix: 1_700_000_015,
+        mem: MemInfo {
+            mem_total_bytes: 128 * GIB,
+            mem_available_bytes: 96 * GIB,
+            ..Default::default()
+        },
+        psi_cpu: Some(PsiMetric {
+            some_avg10: 1.41,
+            ..Default::default()
+        }),
+        user_psi_cpu: Some(PsiMetric {
+            some_avg10: 0.0,
+            ..Default::default()
+        }),
+        system_psi_cpu: Some(PsiMetric {
+            some_avg10: 1.04,
+            ..Default::default()
+        }),
+        non_build_busy_cores: Some(4.9),
+        host_threads: 32,
+        ..Default::default()
+    };
+
+    let state = RunState {
+        run_id: 9,
+        top_drv: top,
+        start_instant: TokioInstant::now(),
+        start_unix: 1_700_000_000,
+        start_unix_ms: 1_700_000_000_000,
+        dag,
+        metas,
+        profiles: BTreeMap::new(),
+        matcher: PolicyMatcher::new(&PolicyConfig::default()).unwrap(),
+        phase_profiles: BTreeMap::new(),
+        reprobe_keys: BTreeSet::new(),
+        caps: caps.clone(),
+        snapshot,
+        admission: AdmissionController::new(BudgetsConfig::default(), caps),
+        drain: DrainController::new(Default::default()),
+        running_trackers: BTreeMap::new(),
+        task_drvs: BTreeMap::new(),
+        join_set: JoinSet::new(),
+        worker_tx,
+        engine_cancel: BuildCancel::new(),
+        intermediate_gcroots: Vec::new(),
+        top_gcroot: None,
+        top_realized_out_path: None,
+        noticed_profiles: BTreeSet::new(),
+        profile_notices: Vec::new(),
+        telemetry_buffer: Vec::new(),
+        last_telemetry_sec: None,
+        last_exhaustion_warn_sec: None,
+        last_defer_reason: None,
+        live_guard: None,
+        live_warned: false,
+        retry_attempts: 0,
+        preemptions: 0,
+        completed_builds: Vec::new(),
+        shutting_down: false,
+        abort_reason: None,
+        probe_warned: false,
+    };
+
+    let ui_snap = state.build_ui_snapshot(15.0);
+    assert_eq!(ui_snap.cores_used, 26); // 25 + 1 + 0 + 0
+    assert_eq!(ui_snap.user_psi_cpu_some10, Some(0.0));
+    assert_eq!(ui_snap.system_psi_cpu_some10, Some(1.04));
+    assert_eq!(ui_snap.psi_cpu_some10, Some(1.41));
+
+    let find = |drv: &DrvPath| {
+        ui_snap
+            .active_builds
+            .iter()
+            .find(|b| &b.drv_path == drv)
+            .unwrap()
+    };
+    let ffmpeg = find(&oversub);
+    assert_eq!((ffmpeg.cores, ffmpeg.active_cores), (6, Some(25)));
+    let qtbase = find(&tailed);
+    assert_eq!((qtbase.cores, qtbase.active_cores), (16, Some(1)));
+    let wrap = find(&light);
+    assert_eq!((wrap.cores, wrap.active_cores), (1, Some(0)));
+    let src = find(&fetched);
+    assert_eq!((src.cores, src.active_cores), (1, Some(0)));
+    let _ = DummyBackend;
 }

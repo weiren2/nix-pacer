@@ -393,5 +393,47 @@ mod tests {
         );
         assert!(enriched_lines[0].contains("defer=waiting for cores"));
         assert!(enriched_lines[1].contains("defer=waiting for quiet host CPU"));
+
+        // System PSI and host fallback PSI in PlainUi status lines, preserving marker throttling.
+        let mut psi_ui = PlainUi::with_fixed_timestamp(Vec::new(), "12:35:00");
+        let mut psi_snap = UiSnapshot {
+            total_nodes: 10,
+            realized: 3,
+            pressure_band: PressureBand::Green,
+            mem_avail_bytes: 90 * GIB,
+            cores_used: 27,
+            core_budget: 26,
+            base_core_budget: 30,
+            cpu_contention_trim: 4,
+            non_build_busy_cores: Some(4.9),
+            user_psi_cpu_some10: Some(0.0),
+            system_psi_cpu_some10: Some(1.04),
+            psi_cpu_some10: Some(1.41),
+            elapsed_sec: 10.0,
+            ..Default::default()
+        };
+        psi_ui.on_snapshot(&psi_snap);
+        // Continuous PSI drift within 30s heartbeat must stay throttled.
+        psi_snap.elapsed_sec = 15.0;
+        psi_snap.system_psi_cpu_some10 = Some(1.25);
+        psi_ui.on_snapshot(&psi_snap);
+        // At 30s heartbeat with isolated system PSI absent, host cpu PSI appears.
+        psi_snap.elapsed_sec = 41.0;
+        psi_snap.system_psi_cpu_some10 = None;
+        psi_snap.psi_cpu_some10 = Some(2.5);
+        psi_ui.on_snapshot(&psi_snap);
+
+        let psi_text = String::from_utf8(psi_ui.into_inner()).unwrap();
+        let psi_lines: Vec<&str> = psi_text.lines().collect();
+        assert_eq!(psi_lines.len(), 2);
+        assert!(
+            psi_lines[0]
+                .contains("contention=26/30 (-4 cpu), non-build 4.9c, user PSI 0.0%, sys PSI 1.0%")
+        );
+        assert!(!psi_lines[0].contains("cpu PSI"));
+        assert!(
+            psi_lines[1]
+                .contains("contention=26/30 (-4 cpu), non-build 4.9c, user PSI 0.0%, cpu PSI 2.5%")
+        );
     }
 }

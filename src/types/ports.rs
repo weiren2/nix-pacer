@@ -28,6 +28,8 @@ pub struct ActiveBuildSummary {
     pub accelerator: Accelerator,
     pub is_mem_heavy: bool,
     pub cores: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_cores: Option<u16>,
     pub phase: Option<String>,
     pub elapsed_sec: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,6 +71,10 @@ pub struct UiSnapshot {
     pub non_build_busy_cores: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_psi_cpu_some10: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_psi_cpu_some10: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psi_cpu_some10: Option<f64>,
     pub active_builds: Vec<ActiveBuildSummary>,
     pub elapsed_sec: f64,
     #[serde(default)]

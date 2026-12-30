@@ -2,9 +2,9 @@ use std::io::{self, Write};
 
 use crate::types::{DrainTarget, PressureBand, UiEvent, UiSink, UiSnapshot};
 use crate::ui::{
-    collect_build_badges, first_non_empty_line, format_bytes, format_cpu_contention_status,
-    format_defer_reason, format_drain_target, format_duration, format_ram_status,
-    format_remaining_eta, format_swap_status, pressure_badge, truncate_chars,
+    collect_build_badges, first_non_empty_line, format_active_build_cores, format_bytes,
+    format_cpu_contention_status, format_defer_reason, format_drain_target, format_duration,
+    format_ram_status, format_remaining_eta, format_swap_status, pressure_badge, truncate_chars,
 };
 
 const MAX_DISPLAYED_ACTIVE: usize = 8;
@@ -221,10 +221,10 @@ pub fn render_footer_lines(snapshot: &UiSnapshot, width: usize) -> Vec<String> {
             .map(|eta| format!(" ({eta})"))
             .unwrap_or_default();
         let plain = format!(
-            "  * {} [{}] {}c{} | {} | {} | {}{eta_part}",
+            "  * {} [{}] {}{} | {} | {} | {}{eta_part}",
             build.pkg_key,
             label,
-            build.cores,
+            format_active_build_cores(build),
             retry_tag,
             phase,
             format_bytes(build.live_commit_bytes),
@@ -444,6 +444,8 @@ mod tests {
             cpu_contention_trim: 0,
             non_build_busy_cores: None,
             user_psi_cpu_some10: None,
+            system_psi_cpu_some10: None,
+            psi_cpu_some10: None,
             active_builds: vec![ActiveBuildSummary {
                 drv_path: DrvPath::from(
                     "/nix/store/0123456789abcdef0123456789abcdef-python3-torch-2.6.drv",
@@ -453,6 +455,7 @@ mod tests {
                 accelerator: Accelerator::Cuda,
                 is_mem_heavy: true,
                 cores: 16,
+                active_cores: Some(16),
                 phase: Some("buildPhase".into()),
                 elapsed_sec: 142.0,
                 remaining_sec: None,
@@ -612,6 +615,7 @@ mod tests {
                 accelerator: Accelerator::Rocm,
                 is_mem_heavy: true,
                 cores: 8,
+                active_cores: Some(8),
                 phase: Some("buildPhase".into()),
                 elapsed_sec: 65.0,
                 remaining_sec: None,
@@ -717,5 +721,110 @@ mod tests {
         let narrow = render_footer_lines(&snap, 55);
         assert_eq!(narrow.len(), 5);
         assert!(narrow[4].chars().count() <= 55);
+    }
+
+    #[test]
+    fn ansi_footer_renders_effective_footprints_and_system_or_host_psi() {
+        let mut snap = sample_snapshot();
+        snap.drain_target = DrainTarget::None;
+        snap.pressure_band = PressureBand::Green;
+        snap.cores_used = 27;
+        snap.core_budget = 26;
+        snap.base_core_budget = 30;
+        snap.cpu_contention_trim = 4;
+        snap.non_build_busy_cores = Some(4.9);
+        snap.user_psi_cpu_some10 = Some(0.0);
+        snap.system_psi_cpu_some10 = Some(1.04);
+        snap.psi_cpu_some10 = Some(1.41);
+        snap.defer_reason = Some(crate::types::DeferReason::CoreBudgetFull);
+        snap.active_builds = vec![
+            ActiveBuildSummary {
+                drv_path: DrvPath::from(
+                    "/nix/store/11111111111111111111111111111111-ffmpeg-headless-7.1.drv",
+                ),
+                pkg_key: PkgKey::from("ffmpeg-headless"),
+                mode: ScheduleMode::Parallel,
+                accelerator: Accelerator::None,
+                is_mem_heavy: false,
+                cores: 6,
+                active_cores: Some(25),
+                phase: Some("checkPhase".into()),
+                elapsed_sec: 260.0,
+                remaining_sec: Some(89.0),
+                live_commit_bytes: 142 * crate::types::MIB,
+                predicted_peak_bytes: GIB,
+                attempt: 1,
+            },
+            ActiveBuildSummary {
+                drv_path: DrvPath::from(
+                    "/nix/store/22222222222222222222222222222222-qtbase-6.8.drv",
+                ),
+                pkg_key: PkgKey::from("qtbase"),
+                mode: ScheduleMode::Parallel,
+                accelerator: Accelerator::None,
+                is_mem_heavy: false,
+                cores: 24,
+                active_cores: Some(1),
+                phase: Some("fixupPhase".into()),
+                elapsed_sec: 120.0,
+                remaining_sec: Some(5.0),
+                live_commit_bytes: 2 * GIB,
+                predicted_peak_bytes: 6 * GIB,
+                attempt: 1,
+            },
+            ActiveBuildSummary {
+                drv_path: DrvPath::from(
+                    "/nix/store/33333333333333333333333333333333-wrap-bin-1.0.drv",
+                ),
+                pkg_key: PkgKey::from("wrap-bin"),
+                mode: ScheduleMode::Parallel,
+                accelerator: Accelerator::None,
+                is_mem_heavy: false,
+                cores: 1,
+                active_cores: Some(0),
+                phase: Some("buildPhase".into()),
+                elapsed_sec: 1.2,
+                remaining_sec: None,
+                live_commit_bytes: 32 * crate::types::MIB,
+                predicted_peak_bytes: 128 * crate::types::MIB,
+                attempt: 1,
+            },
+            ActiveBuildSummary {
+                drv_path: DrvPath::from(
+                    "/nix/store/44444444444444444444444444444444-legacy-pkg-1.0.drv",
+                ),
+                pkg_key: PkgKey::from("legacy-pkg"),
+                mode: ScheduleMode::Parallel,
+                accelerator: Accelerator::None,
+                is_mem_heavy: false,
+                cores: 4,
+                active_cores: None,
+                phase: Some("buildPhase".into()),
+                elapsed_sec: 10.0,
+                remaining_sec: None,
+                live_commit_bytes: 64 * crate::types::MIB,
+                predicted_peak_bytes: 256 * crate::types::MIB,
+                attempt: 1,
+            },
+        ];
+
+        let lines = render_footer_lines(&snap, 160);
+        assert!(lines[0].contains("Cores 27/26"));
+        assert!(lines[1].contains(
+            "CPU contention: 26/30 (-4 cpu), non-build 4.9c, user PSI 0.0%, sys PSI 1.0%"
+        ));
+        assert!(!lines[1].contains("cpu PSI"));
+        assert!(lines[2].contains("Defer: core budget full"));
+        assert!(lines[3].contains("ffmpeg-headless [parallel] 6c (25c eff) | checkPhase"));
+        assert!(lines[4].contains("qtbase [parallel] 24c (1c tail) | fixupPhase"));
+        assert!(lines[5].contains("wrap-bin [parallel] 1c (0c fast) | buildPhase"));
+        assert!(lines[6].contains("legacy-pkg [parallel] 4c | buildPhase"));
+
+        // When system.slice PSI is unavailable, fallback shows host `cpu PSI`.
+        snap.system_psi_cpu_some10 = None;
+        let fallback_lines = render_footer_lines(&snap, 160);
+        assert!(fallback_lines[1].contains(
+            "CPU contention: 26/30 (-4 cpu), non-build 4.9c, user PSI 0.0%, cpu PSI 1.4%"
+        ));
     }
 }

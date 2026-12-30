@@ -126,6 +126,8 @@ mod tests {
         assert_eq!(parsed[2]["snapshot"]["zfs_present"], false);
         assert_eq!(parsed[2]["snapshot"]["zram_used_ratio"], 0.25);
         assert!(parsed[2]["snapshot"].get("defer_reason").is_none());
+        assert!(parsed[2]["snapshot"].get("system_psi_cpu_some10").is_none());
+        assert!(parsed[2]["snapshot"].get("psi_cpu_some10").is_none());
         assert_eq!(parsed[3]["kind"], "event");
         assert_eq!(parsed[3]["event"]["RunFinished"]["outcome"], "succeeded");
     }
@@ -144,6 +146,8 @@ mod tests {
             cpu_contention_trim: 4,
             non_build_busy_cores: Some(6.25),
             user_psi_cpu_some10: Some(14.5),
+            system_psi_cpu_some10: Some(1.75),
+            psi_cpu_some10: Some(3.25),
             timestamp_unix: 1_700_000_123,
             active_builds: vec![ActiveBuildSummary {
                 drv_path: DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-llvm-19.drv"),
@@ -152,6 +156,7 @@ mod tests {
                 accelerator: Accelerator::None,
                 is_mem_heavy: true,
                 cores: 16,
+                active_cores: Some(24),
                 phase: Some("buildPhase".into()),
                 elapsed_sec: 90.0,
                 remaining_sec: Some(252.0),
@@ -176,7 +181,10 @@ mod tests {
         assert_eq!(parsed["snapshot"]["cpu_contention_trim"], 4);
         assert_eq!(parsed["snapshot"]["non_build_busy_cores"], 6.25);
         assert_eq!(parsed["snapshot"]["user_psi_cpu_some10"], 14.5);
+        assert_eq!(parsed["snapshot"]["system_psi_cpu_some10"], 1.75);
+        assert_eq!(parsed["snapshot"]["psi_cpu_some10"], 3.25);
         assert_eq!(parsed["snapshot"]["timestamp_unix"], 1_700_000_123);
+        assert_eq!(parsed["snapshot"]["active_builds"][0]["active_cores"], 24);
         assert_eq!(
             parsed["snapshot"]["active_builds"][0]["remaining_sec"],
             252.0
