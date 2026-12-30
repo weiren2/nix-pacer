@@ -1,18 +1,105 @@
+#[path = "src/cli/def.rs"]
+mod cli_def;
+
 use std::env;
-use std::path::Path;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use clap::CommandFactory as _;
+use clap_complete::{Shell, generate_to};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/cli/def.rs");
     println!("cargo:rerun-if-env-changed=NIX_PACER_GIT_REV");
     println!("cargo:rerun-if-env-changed=NIX_PACER_GIT_BRANCH");
     println!("cargo:rerun-if-env-changed=NIX_PACER_BUILD_SOURCE");
+    println!("cargo:rerun-if-env-changed=NIX_PACER_GEN_DIR");
 
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
     let (resolved_rev, formatted_version) = resolve_version(&pkg_version);
 
     println!("cargo:rustc-env=NIX_PACER_GIT_REV={resolved_rev}");
     println!("cargo:rustc-env=NIX_PACER_VERSION={formatted_version}");
+
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
+    generate_packaging_assets(&out_dir)
+        .expect("failed to generate shell completions and man pages");
+
+    if let Some(gen_dir) = non_empty_path_env("NIX_PACER_GEN_DIR") {
+        copy_packaging_assets(&out_dir, &gen_dir)
+            .expect("failed to copy generated assets to NIX_PACER_GEN_DIR");
+    }
+}
+
+fn generate_packaging_assets(out_dir: &Path) -> io::Result<()> {
+    let completions_dir = out_dir.join("completions");
+    let man_dir = out_dir.join("man");
+    recreate_dir(&completions_dir)?;
+    recreate_dir(&man_dir)?;
+
+    let mut cmd = cli_def::Cli::command();
+    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+        generate_to(shell, &mut cmd, "nix-pacer", &completions_dir)?;
+    }
+
+    let source = format!("nix-pacer {}", cli_def::NIX_PACER_VERSION);
+    generate_man_pages(cli_def::Cli::command(), &man_dir, &source)?;
+    Ok(())
+}
+
+fn generate_man_pages(cmd: clap::Command, man_dir: &Path, source: &str) -> io::Result<()> {
+    let mut cmd = cmd.disable_help_subcommand(true);
+    cmd.build();
+    write_man_pages_recursive(&cmd, man_dir, source)
+}
+
+fn write_man_pages_recursive(cmd: &clap::Command, man_dir: &Path, source: &str) -> io::Result<()> {
+    for sub in cmd
+        .get_subcommands()
+        .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+    {
+        write_man_pages_recursive(sub, man_dir, source)?;
+    }
+    clap_mangen::Man::new(cmd.clone())
+        .source(source)
+        .generate_to(man_dir)?;
+    Ok(())
+}
+
+fn copy_packaging_assets(out_dir: &Path, gen_dir: &Path) -> io::Result<()> {
+    for subdir in ["completions", "man"] {
+        let src_dir = out_dir.join(subdir);
+        let dst_dir = gen_dir.join(subdir);
+        recreate_dir(&dst_dir)?;
+        for entry in fs::read_dir(&src_dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                let dst_file = dst_dir.join(entry.file_name());
+                fs::copy(entry.path(), dst_file)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn recreate_dir(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    fs::create_dir_all(dir)
+}
+
+fn non_empty_path_env(key: &str) -> Option<PathBuf> {
+    let raw = env::var_os(key)?;
+    if raw.is_empty() || raw.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return None;
+    }
+    Some(PathBuf::from(raw))
 }
 
 fn resolve_version(pkg_version: &str) -> (String, String) {

@@ -113,12 +113,14 @@ jobs:
         run: |
           set -euo pipefail
           short_rev="$(git rev-parse --short=7 HEAD)"
+          export NIX_PACER_GEN_DIR="${{ github.workspace }}/dist-gen"
           NIX_PACER_GIT_REV="${short_rev}" NIX_PACER_BUILD_SOURCE="release" cargo build --release --locked
           ./target/release/nix-pacer --version
 
       - name: Package release archive
         env:
           TARGET: ${{ matrix.target }}
+          NIX_PACER_GEN_DIR: ${{ github.workspace }}/dist-gen
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
@@ -126,6 +128,7 @@ jobs:
           stage_dir="dist/${base}"
           mkdir -p "${stage_dir}"
           cp target/release/nix-pacer LICENSE README.md "${stage_dir}/"
+          cp -r "${NIX_PACER_GEN_DIR}/completions" "${NIX_PACER_GEN_DIR}/man" "${stage_dir}/"
           tar -C dist -czf "dist/${base}.tar.gz" "${base}"
 
       - name: Upload release archive
