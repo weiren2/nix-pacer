@@ -8,12 +8,12 @@ use crate::profiler::bundle::ImportStrategy;
 use crate::types::CoreSpec;
 use crate::ui::UiMode;
 
-use super::PACER_VERSION;
+use super::NIX_PACER_VERSION;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "pacer",
-    version = PACER_VERSION,
+    name = "nix-pacer",
+    version = NIX_PACER_VERSION,
     about = "Adaptive, profiling local NixOS build orchestrator"
 )]
 pub struct Cli {
@@ -48,11 +48,11 @@ pub enum Commands {
 
 #[derive(Debug, Args)]
 pub struct CommonPaths {
-    /// Path to policy JSON (defaults to /etc/pacer/policy.json if present).
+    /// Path to policy JSON (defaults to /etc/nix-pacer/policy.json if present).
     #[arg(long)]
     pub policy: Option<PathBuf>,
 
-    /// Path to SQLite state database (defaults to $XDG_STATE_HOME/pacer/state.db).
+    /// Path to SQLite state database (defaults to $XDG_STATE_HOME/nix-pacer/state.db).
     #[arg(long)]
     pub state_db: Option<PathBuf>,
 }
@@ -89,7 +89,7 @@ pub struct TargetArgs {
     #[arg(long, default_value = "auto")]
     pub ui: UiMode,
 
-    /// Additional Nix arguments passed after `--` (pacer-managed flags are rejected).
+    /// Additional Nix arguments passed after `--` (nix-pacer-managed flags are rejected).
     #[arg(last = true, value_name = "NIX_ARGS")]
     pub nix_args: Vec<String>,
 }
@@ -197,7 +197,7 @@ pub enum ProfileCommands {
         #[arg(long)]
         state_db: Option<PathBuf>,
     },
-    /// Import a shared `pacer-profile-bundle/v2` JSON file (or `-` for stdin).
+    /// Import a shared `nix-pacer-profile-bundle/v1` JSON file (or `-` for stdin).
     Import {
         /// Path to profile bundle JSON file (or `-` for stdin).
         path: PathBuf,
@@ -271,7 +271,7 @@ mod tests {
         Cli::command().debug_assert();
 
         let cli = Cli::try_parse_from([
-            "pacer",
+            "nix-pacer",
             "plan",
             ".#my-host",
             "--ui",
@@ -290,7 +290,7 @@ mod tests {
         }
 
         let cli = Cli::try_parse_from([
-            "pacer",
+            "nix-pacer",
             "switch",
             ".#remote-host",
             "--target-host",
@@ -319,7 +319,7 @@ mod tests {
         }
 
         let cli = Cli::try_parse_from([
-            "pacer",
+            "nix-pacer",
             "profile",
             "suggest",
             "--format",
@@ -330,7 +330,7 @@ mod tests {
         .unwrap();
         assert!(matches!(cli.command, Commands::Profile { .. }));
 
-        let cli = Cli::try_parse_from(["pacer", "doctor", "--strict", "--json"]).unwrap();
+        let cli = Cli::try_parse_from(["nix-pacer", "doctor", "--strict", "--json"]).unwrap();
         match cli.command {
             Commands::Doctor(d) => {
                 assert!(d.strict);
@@ -339,11 +339,11 @@ mod tests {
             _ => panic!("expected doctor"),
         }
 
-        let cli = Cli::try_parse_from(["pacer", "status"]).unwrap();
+        let cli = Cli::try_parse_from(["nix-pacer", "status"]).unwrap();
         assert!(matches!(cli.command, Commands::Status(_)));
 
         let cli = Cli::try_parse_from([
-            "pacer",
+            "nix-pacer",
             "plan",
             ".#my-host",
             "--cores",
@@ -365,7 +365,7 @@ mod tests {
             _ => panic!("expected plan"),
         }
 
-        let cli = Cli::try_parse_from(["pacer", "trace"]).unwrap();
+        let cli = Cli::try_parse_from(["nix-pacer", "trace"]).unwrap();
         match cli.command {
             Commands::Trace(t) => {
                 assert_eq!(t.run_id, None);
@@ -375,7 +375,7 @@ mod tests {
             _ => panic!("expected trace"),
         }
 
-        let cli = Cli::try_parse_from(["pacer", "trace", "42", "-o", "run42.json"]).unwrap();
+        let cli = Cli::try_parse_from(["nix-pacer", "trace", "42", "-o", "run42.json"]).unwrap();
         match cli.command {
             Commands::Trace(t) => {
                 assert_eq!(t.run_id, Some(42));
@@ -383,10 +383,10 @@ mod tests {
             }
             _ => panic!("expected trace"),
         }
-        assert!(Cli::try_parse_from(["pacer", "trace", "42", "--latest"]).is_err());
+        assert!(Cli::try_parse_from(["nix-pacer", "trace", "42", "--latest"]).is_err());
 
         let cli = Cli::try_parse_from([
-            "pacer",
+            "nix-pacer",
             "profile",
             "export",
             "-o",
@@ -408,7 +408,7 @@ mod tests {
         }
 
         let cli = Cli::try_parse_from([
-            "pacer",
+            "nix-pacer",
             "profile",
             "import",
             "fleet.json",
@@ -437,6 +437,6 @@ mod tests {
             _ => panic!("expected profile import"),
         }
 
-        assert_eq!(Cli::command().get_version(), Some(PACER_VERSION));
+        assert_eq!(Cli::command().get_version(), Some(NIX_PACER_VERSION));
     }
 }

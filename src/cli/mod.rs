@@ -53,7 +53,7 @@ pub use args::{
 pub use doctor::parse_nix_major_minor;
 pub use execute::format_run_summary;
 
-pub const PACER_VERSION: &str = match option_env!("PACER_VERSION") {
+pub const NIX_PACER_VERSION: &str = match option_env!("NIX_PACER_VERSION") {
     Some(v) => v,
     None => env!("CARGO_PKG_VERSION"),
 };
@@ -250,10 +250,10 @@ fn cmd_profile(command: ProfileCommands) -> Result<ExitCode> {
             let (db_path, _) = resolve_db_and_state_dir(state_db.as_deref());
             let now = unix_now_secs();
             let bundle = match Store::open_read_only(&db_path)? {
-                Some(store) => export_profile_bundle(&store, &pkg, PACER_VERSION, now)?,
+                Some(store) => export_profile_bundle(&store, &pkg, NIX_PACER_VERSION, now)?,
                 None => {
                     let empty = Store::open_in_memory()?;
-                    export_profile_bundle(&empty, &pkg, PACER_VERSION, now)?
+                    export_profile_bundle(&empty, &pkg, NIX_PACER_VERSION, now)?
                 }
             };
             let rendered = serde_json::to_string_pretty(&bundle)?;
@@ -379,7 +379,7 @@ fn cmd_status(args: StatusArgs) -> Result<ExitCode> {
             LockProbe::Active(info) => (true, info),
         };
         let payload = StatusJson {
-            version: PACER_VERSION,
+            version: NIX_PACER_VERSION,
             db_path: db_path.display().to_string(),
             active,
             active_lock,

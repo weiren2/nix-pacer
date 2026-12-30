@@ -1,6 +1,6 @@
--- Canonical SQLite schema for pacer (PRAGMA user_version = 1).
+-- Canonical SQLite schema for nix-pacer (PRAGMA user_version = 1).
 
--- One row per mutating pacer invocation (build, switch, test, or boot); `pacer plan` is read-only.
+-- One row per mutating nix-pacer invocation (build, switch, test, or boot); `nix-pacer plan` is read-only.
 CREATE TABLE runs (
   run_id      INTEGER PRIMARY KEY AUTOINCREMENT,
   flake_ref   TEXT NOT NULL,

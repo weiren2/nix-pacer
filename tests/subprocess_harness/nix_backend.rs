@@ -4,10 +4,10 @@
 use std::path::Path;
 use std::time::Duration;
 
-use pacer::nix::{
+use nix_pacer::nix::{
     GcRootGuard, LOG_RING_MAX_BYTES, RealNixBackend, allocate_link_path, parse_nix_passthrough_args,
 };
-use pacer::types::{
+use nix_pacer::types::{
     BuildCancel, BuildRequest, DrvPath, NixBackend, NixPassthroughArgs, ScheduleMode, StorePath,
     TrustStatus, WorkerEvent,
 };
@@ -208,7 +208,7 @@ async fn end_to_end_streaming_phase_timing_out_link_and_sibling_filtering() {
         "shared flags must not be duplicated"
     );
 
-    // run_build passes passthrough build_args BEFORE pacer's authoritative flags (with
+    // run_build passes passthrough build_args BEFORE nix-pacer's authoritative flags (with
     // unconditional `-L` following `--log-format internal-json -v`).
     let build_args = invocations
         .iter()

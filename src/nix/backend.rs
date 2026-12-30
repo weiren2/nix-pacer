@@ -618,7 +618,7 @@ impl NixBackend for RealNixBackend {
 
         let mut cmd = Command::new(&self.nix_bin);
         self.apply_nix_config(&mut cmd);
-        // Forward passthrough args before pacer's authoritative flags so Nix's last-flag-wins
+        // Forward passthrough args before nix-pacer's authoritative flags so Nix's last-flag-wins
         // precedence always preserves worker isolation and log formatting.
         cmd.arg("build").args(&req.extra_args.build_args).args([
             "--log-format",
@@ -1109,8 +1109,8 @@ mod tests {
             ".#packages.x86_64-linux.hello.drvPath"
         );
         assert_eq!(
-            resolve_toplevel_eval_ref(".#checks.x86_64-linux.pacer"),
-            ".#checks.x86_64-linux.pacer.drvPath"
+            resolve_toplevel_eval_ref(".#checks.x86_64-linux.nix-pacer"),
+            ".#checks.x86_64-linux.nix-pacer.drvPath"
         );
     }
 

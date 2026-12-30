@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::process::{Command as StdCommand, Stdio};
 use std::time::Duration;
 
-use pacer::nix::RealNixBackend;
-use pacer::supervisor::{LockError, LockProbe, RunLock};
-use pacer::types::{
+use nix_pacer::nix::RealNixBackend;
+use nix_pacer::supervisor::{LockError, LockProbe, RunLock};
+use nix_pacer::types::{
     BuildCancel, BuildRequest, DrvPath, NixBackend, NixPassthroughArgs, ScheduleMode, WorkerEvent,
 };
 use tempfile::TempDir;
@@ -145,10 +145,10 @@ async fn graceful_sigterm_honors_clean_shutdown_before_sigkill() {
 /// cross-process `flock` contention without depending on external utilities like `flock(1)`.
 #[test]
 fn run_lock_child_helper() {
-    let Ok(state_dir) = std::env::var("PACER_LOCK_HELPER_DIR") else {
+    let Ok(state_dir) = std::env::var("NIX_PACER_LOCK_HELPER_DIR") else {
         return;
     };
-    let mode = std::env::var("PACER_LOCK_HELPER_MODE").unwrap_or_default();
+    let mode = std::env::var("NIX_PACER_LOCK_HELPER_MODE").unwrap_or_default();
     let state_dir = PathBuf::from(state_dir);
 
     match mode.as_str() {
@@ -164,7 +164,7 @@ fn run_lock_child_helper() {
             let err = RunLock::acquire(&state_dir, ".#child-contender").unwrap_err();
             assert!(matches!(err, LockError::AlreadyLocked { .. }));
         }
-        other => panic!("unexpected PACER_LOCK_HELPER_MODE: {other:?}"),
+        other => panic!("unexpected NIX_PACER_LOCK_HELPER_MODE: {other:?}"),
     }
 }
 
@@ -180,8 +180,8 @@ fn run_lock_enforces_cross_process_contention_and_cloexec() {
             "supervisor::run_lock_child_helper",
             "--nocapture",
         ])
-        .env("PACER_LOCK_HELPER_DIR", tmp.path())
-        .env("PACER_LOCK_HELPER_MODE", "hold")
+        .env("NIX_PACER_LOCK_HELPER_DIR", tmp.path())
+        .env("NIX_PACER_LOCK_HELPER_MODE", "hold")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -232,8 +232,8 @@ fn run_lock_enforces_cross_process_contention_and_cloexec() {
             "supervisor::run_lock_child_helper",
             "--nocapture",
         ])
-        .env("PACER_LOCK_HELPER_DIR", tmp.path())
-        .env("PACER_LOCK_HELPER_MODE", "contend")
+        .env("NIX_PACER_LOCK_HELPER_DIR", tmp.path())
+        .env("NIX_PACER_LOCK_HELPER_MODE", "contend")
         .status()
         .unwrap();
     assert!(contender_status.success());

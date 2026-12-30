@@ -2,7 +2,7 @@ use tokio::process::Command;
 
 use crate::types::NixPassthroughArgs;
 
-/// `NIX_CONFIG` setting keys (including legacy Nix aliases) owned by `pacer` and stripped
+/// `NIX_CONFIG` setting keys (including legacy Nix aliases) owned by `nix-pacer` and stripped
 /// from managed child environments while preserving all user settings.
 pub const MANAGED_NIX_CONFIG_KEYS: &[&str] = &[
     "max-jobs",
@@ -23,9 +23,9 @@ pub const MANAGED_NIX_CONFIG_KEYS: &[&str] = &[
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NixError {
-    #[error("nix passthrough flag `{flag}` is managed by pacer: {hint}")]
+    #[error("nix passthrough flag `{flag}` is managed by nix-pacer: {hint}")]
     ManagedFlagRejected { flag: String, hint: &'static str },
-    #[error("nix passthrough `--option {key}` is managed by pacer: {hint}")]
+    #[error("nix passthrough `--option {key}` is managed by nix-pacer: {hint}")]
     ManagedOptionRejected { key: String, hint: &'static str },
     #[error("nix passthrough flag `{flag}` requires {expected} argument(s), got {actual}")]
     MissingFlagValue {
@@ -55,7 +55,7 @@ fn ends_with_line_continuation(line: &str) -> bool {
     line.trim_end().ends_with('\\')
 }
 
-/// Surgically removes pacer-managed keys from a `NIX_CONFIG` value while keeping user settings
+/// Surgically removes nix-pacer-managed keys from a `NIX_CONFIG` value while keeping user settings
 /// such as `experimental-features`, `extra-substituters`, `access-tokens`, and public keys.
 /// Multiline `\` continuations are stripped or preserved atomically so continuation boundaries
 /// are never broken. Returns `None` when no settings remain so callers can `env_remove("NIX_CONFIG")`.
@@ -129,7 +129,7 @@ enum ArgRoute {
 }
 
 /// Parses and validates raw trailing Nix arguments passed after `--`, rejecting flags/options
-/// managed by `pacer` (or suppressing build logs) and routing eval-only, shared, and build-only
+/// managed by `nix-pacer` (or suppressing build logs) and routing eval-only, shared, and build-only
 /// flags cleanly.
 pub fn parse_nix_passthrough_args(raw: &[String]) -> Result<NixPassthroughArgs, NixError> {
     let mut out = NixPassthroughArgs::default();
@@ -394,27 +394,29 @@ fn push_routed(out: &mut NixPassthroughArgs, route: ArgRoute, tokens: &[String])
 fn rejected_long_flag_hint(flag: &str) -> Option<&'static str> {
     match flag {
         "--max-jobs" | "--build-max-jobs" => {
-            Some("use pacer's `--max-jobs` or `budgets.maxConcurrentJobs` instead")
+            Some("use nix-pacer's `--max-jobs` or `budgets.maxConcurrentJobs` instead")
         }
         "--cores" | "--build-cores" => {
-            Some("use pacer's `--cores`, `--solo-cores`, or `budgets.cores` instead")
+            Some("use nix-pacer's `--cores`, `--solo-cores`, or `budgets.cores` instead")
         }
         "--builders" | "--extra-builders" => {
-            Some("pacer isolates local worker builds and clears remote builders")
+            Some("nix-pacer isolates local worker builds and clears remote builders")
         }
         "--keep-going" | "--no-keep-going" | "--build-keep-going" | "--no-build-keep-going" => {
-            Some("pacer manages DAG continuation and permanent failure pruning directly")
+            Some("nix-pacer manages DAG continuation and permanent failure pruning directly")
         }
         "--log-format" | "--quiet" | "--no-build-output" | "--no-print-build-logs" => Some(
-            "pacer requires verbose `--log-format internal-json -v -L` streams for phase and log parsing",
+            "nix-pacer requires verbose `--log-format internal-json -v -L` streams for phase and log parsing",
         ),
-        "--out-link" | "--no-link" => Some("pacer manages output GC root symlinks automatically"),
-        "--dry-run" => Some("use `pacer plan` for dry-run inspection instead"),
+        "--out-link" | "--no-link" => {
+            Some("nix-pacer manages output GC root symlinks automatically")
+        }
+        "--dry-run" => Some("use `nix-pacer plan` for dry-run inspection instead"),
         "--use-cgroups" | "--no-use-cgroups" => {
             Some("cgroup attribution settings are discovered from nix-daemon config")
         }
         "--timeout" | "--build-timeout" | "--max-silent-time" | "--build-max-silent-time" => {
-            Some("build timeout settings are managed by pacer's worker supervision")
+            Some("build timeout settings are managed by nix-pacer's worker supervision")
         }
         _ => None,
     }
@@ -427,33 +429,39 @@ fn rejected_short_flag(short_body: &str) -> Option<(&'static str, &'static str)>
     if prefix.starts_with('j') {
         return Some((
             "-j",
-            "use pacer's `--max-jobs` or `budgets.maxConcurrentJobs` instead",
+            "use nix-pacer's `--max-jobs` or `budgets.maxConcurrentJobs` instead",
         ));
     }
     if prefix.starts_with('o') {
-        return Some(("-o", "pacer manages output GC root symlinks automatically"));
+        return Some((
+            "-o",
+            "nix-pacer manages output GC root symlinks automatically",
+        ));
     }
     for ch in prefix.chars() {
         match ch {
             'j' => {
                 return Some((
                     "-j",
-                    "use pacer's `--max-jobs` or `budgets.maxConcurrentJobs` instead",
+                    "use nix-pacer's `--max-jobs` or `budgets.maxConcurrentJobs` instead",
                 ));
             }
             'k' => {
                 return Some((
                     "-k",
-                    "pacer manages DAG continuation and permanent failure pruning directly",
+                    "nix-pacer manages DAG continuation and permanent failure pruning directly",
                 ));
             }
             'o' => {
-                return Some(("-o", "pacer manages output GC root symlinks automatically"));
+                return Some((
+                    "-o",
+                    "nix-pacer manages output GC root symlinks automatically",
+                ));
             }
             'Q' => {
                 return Some((
                     "-Q",
-                    "pacer requires build log output for phase and failure classification",
+                    "nix-pacer requires build log output for phase and failure classification",
                 ));
             }
             _ => {}
@@ -466,23 +474,25 @@ fn managed_option_hint(key: &str) -> &'static str {
     let lower = key.trim().to_ascii_lowercase();
     match lower.as_str() {
         "max-jobs" | "build-max-jobs" => {
-            "use pacer's `--max-jobs` or `budgets.maxConcurrentJobs` instead"
+            "use nix-pacer's `--max-jobs` or `budgets.maxConcurrentJobs` instead"
         }
         "cores" | "build-cores" => {
-            "use pacer's `--cores`, `--solo-cores`, or `budgets.cores` instead"
+            "use nix-pacer's `--cores`, `--solo-cores`, or `budgets.cores` instead"
         }
         "builders" | "extra-builders" => {
-            "pacer isolates local worker builds and clears remote builders"
+            "nix-pacer isolates local worker builds and clears remote builders"
         }
         "keep-going" | "build-keep-going" => {
-            "pacer manages DAG continuation and permanent failure pruning directly"
+            "nix-pacer manages DAG continuation and permanent failure pruning directly"
         }
-        "log-format" => "pacer requires `--log-format internal-json` for phase and log streaming",
+        "log-format" => {
+            "nix-pacer requires `--log-format internal-json` for phase and log streaming"
+        }
         "max-silent-time" | "build-max-silent-time" | "timeout" | "build-timeout" => {
-            "build timeout settings are managed by pacer's worker supervision"
+            "build timeout settings are managed by nix-pacer's worker supervision"
         }
         "use-cgroups" => "cgroup attribution settings are discovered from nix-daemon config",
-        _ => "this setting is managed by pacer",
+        _ => "this setting is managed by nix-pacer",
     }
 }
 

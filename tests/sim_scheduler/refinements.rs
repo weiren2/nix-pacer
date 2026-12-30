@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-use pacer::config::policy::{PolicyConfig, PolicyRule, RuleMatch};
-use pacer::profiler::{ROLLING_WINDOW, aggregate_profile};
-use pacer::scheduler::engine::{SchedulerConfig, SchedulerEngine};
-use pacer::store::{CURRENT_SCHEMA_VERSION, Store};
-use pacer::types::{
+use nix_pacer::config::policy::{PolicyConfig, PolicyRule, RuleMatch};
+use nix_pacer::profiler::{ROLLING_WINDOW, aggregate_profile};
+use nix_pacer::scheduler::engine::{SchedulerConfig, SchedulerEngine};
+use nix_pacer::store::{CURRENT_SCHEMA_VERSION, Store};
+use nix_pacer::types::{
     ActivateAction, AttributionSource, BuildCancel, BuildSample, CoreSpec, DrvPath, DryRunPlan,
     GIB, MIB, ModeSource, OomAttributionSource, PkgKey, PressureBand, PsiMetric, RunOutcome,
     ScheduleMode, TelemetryCompleteness, UiSnapshot,
@@ -864,12 +864,12 @@ async fn sim_44_post_fixup_sticky_safe_tail_across_post_patch_mkspecs_and_restor
 #[tokio::test(start_paused = true)]
 async fn sim_45_unmeasured_vs_measured_peak_cores_and_cpu_contention_telemetry_trace_export() {
     // End-to-end fresh Schema v1 DB test covering peak_active_cores profile aggregation, live
-    // scheduling, CPU contention telemetry persistence, and real `pacer trace --latest` export:
+    // scheduling, CPU contention telemetry persistence, and real `nix-pacer trace --latest` export:
     // - An unmeasured sample (`peak_active_cores = None`, avg = 11.24c at 32c) produces
     //   `max_useful_cores = None` and schedules at full 32c Solo, while a measured sample
     //   (`peak_active_cores = Some(4.0)` at 16c) caps at `max_useful_cores = Some(5)`.
     // - Live `SchedulerEngine` persists all 4 CPU contention columns into `run_telemetry`.
-    // - Real `pacer trace --latest` CLI emits `"CPU PSI (%)"` and `"Non-Build Busy Cores"`.
+    // - Real `nix-pacer trace --latest` CLI emits `"CPU PSI (%)"` and `"Non-Build Busy Cores"`.
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("state.db");
     let store = Store::open(&db_path).unwrap();
@@ -1074,16 +1074,16 @@ async fn sim_45_unmeasured_vs_measured_peak_cores_and_cpu_contention_telemetry_t
     }));
     drop(store);
 
-    // Verify real `pacer trace --latest` CLI exports both CPU PSI and Non-Build Busy Cores tracks.
-    let pacer_bin = env!("CARGO_BIN_EXE_pacer");
-    let trace_out = StdCommand::new(pacer_bin)
+    // Verify real `nix-pacer trace --latest` CLI exports both CPU PSI and Non-Build Busy Cores tracks.
+    let nix_pacer_bin = env!("CARGO_BIN_EXE_nix-pacer");
+    let trace_out = StdCommand::new(nix_pacer_bin)
         .args(["trace", "--latest", "--state-db"])
         .arg(&db_path)
         .output()
         .unwrap();
     assert!(
         trace_out.status.success(),
-        "pacer trace CLI failed: {}",
+        "nix-pacer trace CLI failed: {}",
         String::from_utf8_lossy(&trace_out.stderr)
     );
     let trace_json: serde_json::Value = serde_json::from_slice(&trace_out.stdout).unwrap();
@@ -1092,7 +1092,7 @@ async fn sim_45_unmeasured_vs_measured_peak_cores_and_cpu_contention_telemetry_t
     let cpu_psi_event = trace_events
         .iter()
         .find(|e| e["ph"] == "C" && e["name"] == "CPU PSI (%)")
-        .expect("expected CPU PSI (%) counter track in pacer trace output");
+        .expect("expected CPU PSI (%) counter track in nix-pacer trace output");
     assert_eq!(cpu_psi_event["args"]["psi_cpu_some10"], 12.5);
     assert_eq!(cpu_psi_event["args"]["user_psi_cpu_some10"], 3.25);
     assert_eq!(cpu_psi_event["args"]["system_psi_cpu_some10"], 1.75);
@@ -1100,6 +1100,6 @@ async fn sim_45_unmeasured_vs_measured_peak_cores_and_cpu_contention_telemetry_t
     let non_build_event = trace_events
         .iter()
         .find(|e| e["ph"] == "C" && e["name"] == "Non-Build Busy Cores")
-        .expect("expected Non-Build Busy Cores counter track in pacer trace output");
+        .expect("expected Non-Build Busy Cores counter track in nix-pacer trace output");
     assert_eq!(non_build_event["args"]["non_build_busy_cores"], 2.4);
 }

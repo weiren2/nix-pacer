@@ -56,7 +56,7 @@ pub fn build_trace_json(
     json!({
         "displayTimeUnit": "ms",
         "metadata": {
-            "format": "pacer-trace/v1",
+            "format": "nix-pacer-trace/v1",
             "run_id": run.run_id,
             "flake_ref": run.flake_ref,
             "action": run.action.as_str(),

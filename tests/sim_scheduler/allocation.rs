@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-use pacer::config::policy::{BudgetsConfig, PolicyConfig, PolicyRule, RuleMatch};
-use pacer::scheduler::engine::{SchedulerConfig, SchedulerEngine};
-use pacer::store::Store;
-use pacer::types::{
+use nix_pacer::config::policy::{BudgetsConfig, PolicyConfig, PolicyRule, RuleMatch};
+use nix_pacer::scheduler::engine::{SchedulerConfig, SchedulerEngine};
+use nix_pacer::store::Store;
+use nix_pacer::types::{
     ActivateAction, BuildCancel, CoreSpec, DaemonConfig, DrainTarget, DrvPath, DryRunPlan, PkgKey,
     RunOutcome, ScheduleMode, UiEvent,
 };

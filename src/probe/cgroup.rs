@@ -335,7 +335,7 @@ pub fn has_all_required_controllers(controllers: &[String]) -> bool {
 }
 
 /// Core controllers required for live per-derivation memory/CPU telemetry (`cpu` + `memory`).
-/// `io` and `pids` are treated as optional at runtime (still checked by `pacer doctor`).
+/// `io` and `pids` are treated as optional at runtime (still checked by `nix-pacer doctor`).
 pub fn has_core_cgroup_controllers(controllers: &[String]) -> bool {
     CORE_CGROUP_CONTROLLERS
         .iter()
@@ -1372,7 +1372,7 @@ IOWeight=[not set]
         );
 
         // Conversely, setting CPUWeight=20 only on `nix-build.slice` while `nix.slice` stays 100
-        // reports 100 so `pacer doctor` does not falsely pass!
+        // reports 100 so `nix-pacer doctor` does not falsely pass!
         fs::write(top_nix.join("cpu.weight"), "100\n").unwrap();
         fs::write(top_nix.join("io.weight"), "default 100\n").unwrap();
         fs::write(nested.join("cpu.weight"), "20\n").unwrap();

@@ -45,7 +45,7 @@ fn format_already_locked(
 ) -> String {
     match holder {
         Some(info) => format!(
-            "another pacer run is already active (pid {}, flake_ref {:?}, started_at {}, lock {})",
+            "another nix-pacer run is already active (pid {}, flake_ref {:?}, started_at {}, lock {})",
             info.pid,
             info.flake_ref,
             info.started_at,
@@ -53,18 +53,18 @@ fn format_already_locked(
         ),
         None => match raw_content.map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => format!(
-                "another pacer run is already active (lock {}, metadata: {raw})",
+                "another nix-pacer run is already active (lock {}, metadata: {raw})",
                 path.display()
             ),
             None => format!(
-                "another pacer run is already active (lock {})",
+                "another nix-pacer run is already active (lock {})",
                 path.display()
             ),
         },
     }
 }
 
-/// Exclusive non-blocking advisory lock (`flock`) guarding mutating `pacer` runs.
+/// Exclusive non-blocking advisory lock (`flock`) guarding mutating `nix-pacer` runs.
 ///
 /// The lockfile is intentionally never unlinked on drop: unlinking an `flock`'d path creates an
 /// inode race where a newcomer creates a fresh inode and acquires a parallel lock while an

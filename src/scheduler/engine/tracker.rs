@@ -101,7 +101,7 @@ pub fn write_failure_log(
     let log_path = logs_dir.join(filename);
 
     let mut contents = String::with_capacity(512 + log_tail.len() * 64);
-    let _ = writeln!(contents, "# pacer build failure log");
+    let _ = writeln!(contents, "# nix-pacer build failure log");
     let _ = writeln!(contents, "# drv: {}", meta.drv_path);
     let _ = writeln!(contents, "# pkg_key: {}", meta.pkg_key);
     let _ = writeln!(contents, "# attempt: {}", meta.attempt);

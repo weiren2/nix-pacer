@@ -339,11 +339,11 @@ fn format_signal_warning(
     match result {
         SignalChildResult::Sent | SignalChildResult::AlreadyExited => None,
         SignalChildResult::PermissionDenied => Some(format!(
-            "pacer: warning: cannot send {signal_name} to activation step '{}' ({} pid {pid}): permission denied (for example, setuid sudo); waiting for process to exit",
+            "nix-pacer: warning: cannot send {signal_name} to activation step '{}' ({} pid {pid}): permission denied (for example, setuid sudo); waiting for process to exit",
             step.description, step.program
         )),
         SignalChildResult::Failed(errno) => Some(format!(
-            "pacer: warning: failed to send {signal_name} to activation step '{}' ({} pid {pid}): {}",
+            "nix-pacer: warning: failed to send {signal_name} to activation step '{}' ({} pid {pid}): {}",
             step.description,
             step.program,
             std::io::Error::from_raw_os_error(errno)

@@ -677,7 +677,7 @@ fn format_suggest_nix(result: &SuggestResult) -> String {
 
     let mut out = String::new();
     if !result.suggestions.is_empty() {
-        let _ = writeln!(out, "programs.pacer.rules = [");
+        let _ = writeln!(out, "programs.nix-pacer.rules = [");
         for s in &result.suggestions {
             let _ = writeln!(out, "  {} # {}", format_nix_rule_expr(s), s.comment);
         }
@@ -1124,7 +1124,7 @@ mod tests {
         assert_eq!(res.stale_rules[0].empirical_mode, ScheduleMode::Parallel);
 
         let nix = format_suggest(&res, SuggestFormat::Nix).unwrap();
-        assert!(nix.contains("programs.pacer.rules = ["));
+        assert!(nix.contains("programs.nix-pacer.rules = ["));
         assert!(!nix.contains("class ="));
         assert!(nix.contains(
             r#"{ match.pkgKey = "firefox-unwrapped"; mode = "exclusive"; quietHost = true; }"#

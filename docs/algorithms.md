@@ -1,6 +1,6 @@
 # Design Decisions & Algorithms
 
-This document presents the scheduling problem `pacer` solves, explains why simpler heuristics break under real NixOS source builds, and gives the exact mathematical specification of the auto-budgeting, DAG priority, batch core allocation, memory-conservation, pressure-control, and profiling algorithms implemented in the codebase.
+This document presents the scheduling problem `nix-pacer` solves, explains why simpler heuristics break under real NixOS source builds, and gives the exact mathematical specification of the auto-budgeting, DAG priority, batch core allocation, memory-conservation, pressure-control, and profiling algorithms implemented in the codebase.
 
 For runtime architecture, cgroup v2 attribution, and SQLite Schema v1 persistence, see [Architecture & Design](architecture.md). For operator workflows, configuration, and CLI flags, see [Usage & Configuration Guide](usage.md).
 
@@ -13,9 +13,9 @@ Orchestrating a local NixOS build closure from source is an online DAG schedulin
 3. **Delayed, bursty memory peaks & shared ZFS ARC**: Compiles allocate memory gradually after launch and spike late during LTO linking or parallel test suites, while physical RAM on ZFS hosts is shared with an uncapped Adaptive Replacement Cache (ARC) invisible to Linux `MemAvailable`.
 4. **Whole-host interference**: Unrelated desktop I/O spikes poison global `/proc/pressure/io`, and noisy sibling builds degrade Profile-Guided Optimization (PGO) binaries.
 
-`pacer` addresses these constraints with a closed-loop scheduler that separates behavioral modes, host-independent empirical profiles, and live hardware telemetry. Every mechanism in this specification targets a concrete failure mode:
+`nix-pacer` addresses these constraints with a closed-loop scheduler that separates behavioral modes, host-independent empirical profiles, and live hardware telemetry. Every mechanism in this specification targets a concrete failure mode:
 
-| Failure Mode | Why Naive Heuristics Fail | `pacer` Mechanism | Section |
+| Failure Mode | Why Naive Heuristics Fail | `nix-pacer` Mechanism | Section |
 | --- | --- | --- | --- |
 | Hardware-coupled rules & static RAM caps | Size classes (`heavy-mem`) break across laptops vs. workstations; `MemoryMax` or ARC caps waste idle RAM and trigger premature OOMs | Three orthogonal axes, live `is_mem_heavy` against host RAM $M$, and deterministic auto-budgets | [§1](#1-key-design-decisions), [§2](#2-host-capability-discovery--auto-budgets) |
 | Core fragmentation & prerequisite starvation | Greedy dispatch packs leftover 1–3c slivers; chain-only critical path ignores wide fan-out; tiny wrappers fragment compile waves | Bitset-exact downstream work priority, zero-core fast lanes, host/choke-point core floors, and stateless `plan_ready_batch` | [§3](#3-build-timing-model-critical-path-priority--batch-core-allocation) |
@@ -62,7 +62,7 @@ Orchestrating a local NixOS build closure from source is an online DAG schedulin
 
 Grouping packages into coarse buckets like `small`, `heavy-mem`, or `heavy-cuda` conflates *how a build behaves* with *whether it is large relative to one machine's RAM*. A build consuming $16\text{ GiB}$ of RAM is a solo giant on a $16\text{ GiB}$ laptop and an ordinary parallel job on a $256\text{ GiB}$ workstation.
 
-`pacer` separates:
+`nix-pacer` separates:
 1. **Behavioral mode** (`fetch`, `serial`, `parallel`, `flaky`, `exclusive`) — an intrinsic property of the derivation.
 2. **Physical profile** (serial and parallel timing, peak active cores, useful core ceiling, peak working-set commit, memory-per-core slope, OOM/flaky rates) — host-independent measurements persisted in SQLite.
 3. **Live host capabilities** (effective `cpuset` build threads $T$, total RAM $M$, swap topology, ZFS ARC, PSI, static build UID pool $`J_{\text{uid}}`$) — discovered at runtime.
@@ -71,37 +71,37 @@ Memory heaviness is computed live against the current host's $M$ at planning and
 
 ### Why No Static RAM Partitioning
 
-Capping ZFS ARC or placing hard `MemoryMax` limits on `nix-daemon.service` wastes RAM whenever builds are idle and still causes premature OOM kills during brief link spikes. `pacer` instead leaves ZFS ARC uncapped and combines discounted reclaimable ARC accounting with closed-loop admission control and warm-ARC launch pacing.
+Capping ZFS ARC or placing hard `MemoryMax` limits on `nix-daemon.service` wastes RAM whenever builds are idle and still causes premature OOM kills during brief link spikes. `nix-pacer` instead leaves ZFS ARC uncapped and combines discounted reclaimable ARC accounting with closed-loop admission control and warm-ARC launch pacing.
 
 ### Why No Manual Core / CCD Pinning
 
-Manually pinning builds to specific CPU subsets on hybrid or multi-CCD processors requires elevated privileges and forfeits compile throughput. Linux EEVDF scheduling paired with low `CPUWeight`/`IOWeight` on the top-level `nix.slice` (sibling of `user.slice`) and `Slice = "nix-build.slice"` keeps interactive workloads responsive automatically. Operators who *do* wish to restrict Nix builds to a CPU subset can configure `AllowedCPUs=` on `nix-build.slice` or `nix-daemon.service`; `pacer` reads `cpuset.cpus.effective` at startup and treats that count as $T$.
+Manually pinning builds to specific CPU subsets on hybrid or multi-CCD processors requires elevated privileges and forfeits compile throughput. Linux EEVDF scheduling paired with low `CPUWeight`/`IOWeight` on the top-level `nix.slice` (sibling of `user.slice`) and `Slice = "nix-build.slice"` keeps interactive workloads responsive automatically. Operators who *do* wish to restrict Nix builds to a CPU subset can configure `AllowedCPUs=` on `nix-build.slice` or `nix-daemon.service`; `nix-pacer` reads `cpuset.cpus.effective` at startup and treats that count as $T$.
 
 ### Why `match.pkgKey` Over Bare `pname` or Regex Rules
 
-Normalized package keys distinguish fundamentally different builds of the same upstream package (such as `python3-torch` vs. `python3-torch+cuda`, `linux-cachyos-lto` vs. `linux-cachyos-lto-modules-shrunk`, or `app` vs. `app-wrapper` / `app-fhsenv-rootfs`) while surviving version bumps and interpreter minor-version upgrades. That lets `pacer profile suggest --format nix` emit exact, low-maintenance rules without fragile regexes or wrapper-profile collisions.
+Normalized package keys distinguish fundamentally different builds of the same upstream package (such as `python3-torch` vs. `python3-torch+cuda`, `linux-cachyos-lto` vs. `linux-cachyos-lto-modules-shrunk`, or `app` vs. `app-wrapper` / `app-fhsenv-rootfs`) while surviving version bumps and interpreter minor-version upgrades. That lets `nix-pacer profile suggest --format nix` emit exact, low-maintenance rules without fragile regexes or wrapper-profile collisions.
 
 ---
 
 ## 2. Host Capability Discovery & Auto-Budgets
 
-At startup, `pacer` discovers:
+At startup, `nix-pacer` discovers:
 - **Effective build threads $T$**: parsed from `cpuset.cpus.effective` walking `nix-daemon.service` and its slice ancestors up to `/sys/fs/cgroup`, falling back to `available_parallelism()`.
 - **Online host threads $`T_{\text{online}}`$**: total online CPUs from `/sys/devices/system/cpu/online` (falling back to `/proc/stat` `cpu<N>` lines and $T$), used to compute host-wide non-build CPU usage even when builds are `cpuset`-constrained.
 - **Total RAM $M$**: from `/proc/meminfo` (`MemTotal`).
 - **Build UID cap $`J_{\text{uid}}`$**: unconstrained ($\infty$) when `auto-allocate-uids = true` or `build-users-group = ""` (single-user store); otherwise the member count of `build-users-group` (resolved via `nix config show`, `/etc/nix/nix.conf` fallback, and `/etc/group` + `/etc/passwd`).
-- **Daemon scheduling priority**: `nix-daemon` `CPUWeight` (compared against `user.slice/cpu.weight`), `Nice`, `CPUSchedulingPolicy`, and `IOWeight`, surfaced by `pacer doctor`.
+- **Daemon scheduling priority**: `nix-daemon` `CPUWeight` (compared against `user.slice/cpu.weight`), `Nice`, `CPUSchedulingPolicy`, and `IOWeight`, surfaced by `nix-pacer doctor`.
 
 ### Why These Auto-Budget Formulas
 
 A zero-tuning default must balance four tensions simultaneously across hosts from 4-thread VMs to 128-thread build servers:
 
-- **Concurrent reserve vs. solo saturation ($`B_{\text{green}}`$ vs. $`B_{\text{solo}}`$)**: Running parallel build waves at 100% of threads leaves zero slack for kernel/ZFS/`nix-daemon` threads, mild compiler overshoot, zero-footprint fast-lane jobs, and interactive desktop work; reserving `1..4` threads ($\approx 6.25\%$ from 16T to 64T) absorbs concurrent jitter while keeping `pacer plan` deterministic from $T$, and awarding $`B_{\text{solo}} = T`$ when only one build runs avoids leaving threads idle on lone bottlenecks.
+- **Concurrent reserve vs. solo saturation ($`B_{\text{green}}`$ vs. $`B_{\text{solo}}`$)**: Running parallel build waves at 100% of threads leaves zero slack for kernel/ZFS/`nix-daemon` threads, mild compiler overshoot, zero-footprint fast-lane jobs, and interactive desktop work; reserving `1..4` threads ($\approx 6.25\%$ from 16T to 64T) absorbs concurrent jitter while keeping `nix-pacer plan` deterministic from $T$, and awarding $`B_{\text{solo}} = T`$ when only one build runs avoids leaving threads idle on lone bottlenecks.
 - **Host-scaled core floor ($`g_{\text{host}}(B) = \lfloor B/4 \rfloor`$) & decoupled `Yellow` budget ($`B_{\text{yellow}} = \lfloor T/2 \rfloor`$)**: Using pure integer floor $\lfloor B/4 \rfloor$ guarantees at least 4-way concurrent high-parallel execution across every pool in `8..=43` while stopping parallel builds from launching crippled at 1–3 cores. Computing $`B_{\text{yellow}}`$ directly from $T$ keeps pressure throttling consistent regardless of `Green` reserve tuning.
 - **Multi-bottleneck job cap ($`J_{\max}`$)**: Concurrency can saturate CPU, RAM, or static `nixbld` UIDs independently. Taking the minimum across all three (plus a hard cap of `32`)—and adding $+2\text{ GiB}$ inside the RAM term so kernel-reported usable memory like $15.4\text{ GiB}$ on a $16\text{ GiB}$ host rounds to its nearest $4\text{ GiB}$ bucket instead of truncating downward—prevents over-spawning on memory- or UID-constrained machines.
 - **Host-relative `is_mem_heavy`**: Fixing a static GiB threshold either marks every Rust crate heavy on a $128\text{ GiB}$ workstation or lets $3\text{ GiB}$ jobs collide on an $8\text{ GiB}$ laptop; scaling with $M$ adapts automatically to the current machine.
 
-When overrides in `/etc/pacer/policy.json` are `null`, default budgets are derived deterministically from $`(T, M, J_{\text{uid}})`$:
+When overrides in `/etc/nix-pacer/policy.json` are `null`, default budgets are derived deterministically from $`(T, M, J_{\text{uid}})`$:
 
 ```math
 \begin{aligned}
@@ -144,7 +144,7 @@ A derivation with safety-margined predicted memory $\hat{P}$ is classified as me
 ### Budget Precedence
 
 ```math
-\text{Hardware Auto} \;<\; \texttt{/etc/pacer/policy.json} \;<\; \text{CLI flags } (\texttt{--cores},\; \texttt{--solo-cores},\; \texttt{-j})
+\text{Hardware Auto} \;<\; \texttt{/etc/nix-pacer/policy.json} \;<\; \text{CLI flags } (\texttt{--cores},\; \texttt{--solo-cores},\; \texttt{-j})
 ```
 
 Percentage `CoreSpec` values (`"<pct>%"` in $(0, 100]$) resolve as $\mathrm{clamp}(\mathrm{round}(T \cdot \text{pct}/100),\, 1,\, T)$. If `budgets.cores` or `--cores` is set explicitly while `soloCores`/`--solo-cores` is omitted, $`B_{\text{solo}}`$ is also capped to the explicit concurrent budget so interactive CPU throttling is never bypassed by a lone build.
@@ -157,7 +157,7 @@ Every dispatch cycle answers three coupled scheduling questions: **(1) in what o
 
 ### Two-Parameter Per-Build Timing Model (`BuildTiming`)
 
-**Why this model?** A single scalar wall-time estimate cannot tell the scheduler whether adding 8 more cores saves 5 minutes or 2 seconds. Because Nix locks `--cores` at process launch, `pacer` needs each build's *marginal wall-time reduction per added core* and its *parallel efficiency falloff*. Modeling wall time as Amdahl's law plus an empirical core ceiling captures both with just three interpretable parameters:
+**Why this model?** A single scalar wall-time estimate cannot tell the scheduler whether adding 8 more cores saves 5 minutes or 2 seconds. Because Nix locks `--cores` at process launch, `nix-pacer` needs each build's *marginal wall-time reduction per added core* and its *parallel efficiency falloff*. Modeling wall time as Amdahl's law plus an empirical core ceiling captures both with just three interpretable parameters:
 
 ```math
 T_i(c) = t_{\mathrm{serial},i} + \frac{w_{\mathrm{par},i}}{\min(c,\; c_{\max,i})}
@@ -187,7 +187,7 @@ For each unbuilt derivation $u$, `BuildDag` evaluates its nominal wall duration 
 - $`g_{\text{host}}(B_{\text{green}})`$ for general `Parallel` compute nodes,
 clamped by empirical `max_useful_cores` and any manual `minCores`/`maxCores` bounds.
 
-In one reverse-topological pass (`BuildDag::compute_critical_paths`, run at construction, after failure pruning, and after mid-run timing refreshes) using transient descendant bitsets in $O(|E|\cdot|V|/64)$ so diamond subgraphs are never double-counted and failed, pruned, and fast-lane nodes are excluded, `pacer` computes three exact downstream quantities:
+In one reverse-topological pass (`BuildDag::compute_critical_paths`, run at construction, after failure pruning, and after mid-run timing refreshes) using transient descendant bitsets in $O(|E|\cdot|V|/64)$ so diamond subgraphs are never double-counted and failed, pruned, and fast-lane nodes are excluded, `nix-pacer` computes three exact downstream quantities:
 
 - **Chain critical path** $`CP_{\mathrm{down}}(u)`$: longest single-chain duration downstream of $u$.
 - **Downstream compute count** $`N_{\mathrm{down}}(u)`$: exact count of transitive non-fast-lane compute descendants blocked behind $u$.
@@ -224,7 +224,7 @@ Sub-second packaging scripts, config generators, and wrappers (`BuildKind::Light
 
 For every compute candidate $i$, `resolve_core_bounds` computes $`[l_i, u_i]`$ from the active core pool $`B_{\text{pool}}`$, manual `minCores`/`maxCores`, static `BuildKind` `max_useful_cores`, empirical `max_useful_cores` (when `autoApplyProfiles = true` and not re-probing), `Serial` (`1c`, except a one-off `4c` re-probe on empirical `Serial`—never on manual `mode = "serial"`), `Flaky` (`safe_retry_cap(T)`), host-contextualized OOM cap, and retry core cap.
 
-To prevent starved launches, `min_parallel_cores` establishes a hard launch floor $`c_{\min,i}`$. If $`u_i \le 1`$, `mode = Serial`, $`w_{\mathrm{par},i} < 12\text{s}`$, or $`R_i < 2.2`$, the floor is simply $`\mathrm{clamp}(l_i, 1, u_i)`$. Otherwise, `pacer` computes a base floor bounded by both the build's 60%-efficiency core count and the maximum core count fitting in total effective host RAM $`E_{\text{ram}}`$:
+To prevent starved launches, `min_parallel_cores` establishes a hard launch floor $`c_{\min,i}`$. If $`u_i \le 1`$, `mode = Serial`, $`w_{\mathrm{par},i} < 12\text{s}`$, or $`R_i < 2.2`$, the floor is simply $`\mathrm{clamp}(l_i, 1, u_i)`$. Otherwise, `nix-pacer` computes a base floor bounded by both the build's 60%-efficiency core count and the maximum core count fitting in total effective host RAM $`E_{\text{ram}}`$:
 
 ```math
 \begin{aligned}
@@ -265,8 +265,8 @@ Every active compute build $a$ exposes a conservative remaining wall-time estima
 
 When active compute builds are running, `plan_ready_batch` avoids starving the highest-priority ready build `top` in two complementary cases:
 
-- **Under-floor core hold**: Let $`f_{\min,\mathrm{top}}`$ be `top`'s effective pool core footprint at $`c_{\min,\mathrm{top}}`$ (`top.min_footprint`, equal to $`c_{\min,\mathrm{top}}`$ normally and the oversubscriber's empirical footprint for oversubscribers). If $`f_{\min,\mathrm{top}} > 1`$ and $`C_{\text{avail}} < f_{\min,\mathrm{top}}`$, `pacer` holds those free cores rather than launching `top` below its floor. Before returning `WaitForCores`, it scans the remaining ready queue for a backfill build fitting both $`C_{\text{avail}}`$ and $`B_{\text{admit}}`$ at its own $`c_{\min}`$ that either has $`c_{\min} = 1`$ or is predicted to finish within $`1.05 \times t_{\text{next\_done}}`$ of the earliest active compute build.
-- **Active-host core-concentration wait**: Even when $`C_{\text{avail}} \ge f_{\min,\mathrm{top}}`$ and `top` fits RAM right now at $`c_{\mathrm{now}}`$, `pacer` sorts active compute builds by ascending $`\hat{r}_a`$ up to a hard cap $`\mathrm{MAX\_CORE\_WAIT} = 90\text{s}`$. For each prefix of $m$ active builds finishing within $`w_m = \hat{r}_m \le 90\text{s}`$, it predicts the core count $`c_{\mathrm{later}}`$ that `top` will actually receive once those $m$ builds release their cores and memory: when `top` is the lone ready build it expands directly up to $`B_{\text{solo}}`$ (when $m$ clears all active compute builds) or $`B_{\text{pool}}`$, bounded by `top`'s upper core limit and combined RAM headroom; when ready siblings exist, it queries the non-recursive batch selector on the hypothetical post-wait state so `top` never waits for cores that will immediately be shared with ready peers. If $`c_{\mathrm{later}} > c_{\mathrm{now}}`$ and waiting wins decisively under a $1.5\times$ wait-overrun safety margin:
+- **Under-floor core hold**: Let $`f_{\min,\mathrm{top}}`$ be `top`'s effective pool core footprint at $`c_{\min,\mathrm{top}}`$ (`top.min_footprint`, equal to $`c_{\min,\mathrm{top}}`$ normally and the oversubscriber's empirical footprint for oversubscribers). If $`f_{\min,\mathrm{top}} > 1`$ and $`C_{\text{avail}} < f_{\min,\mathrm{top}}`$, `nix-pacer` holds those free cores rather than launching `top` below its floor. Before returning `WaitForCores`, it scans the remaining ready queue for a backfill build fitting both $`C_{\text{avail}}`$ and $`B_{\text{admit}}`$ at its own $`c_{\min}`$ that either has $`c_{\min} = 1`$ or is predicted to finish within $`1.05 \times t_{\text{next\_done}}`$ of the earliest active compute build.
+- **Active-host core-concentration wait**: Even when $`C_{\text{avail}} \ge f_{\min,\mathrm{top}}`$ and `top` fits RAM right now at $`c_{\mathrm{now}}`$, `nix-pacer` sorts active compute builds by ascending $`\hat{r}_a`$ up to a hard cap $`\mathrm{MAX\_CORE\_WAIT} = 90\text{s}`$. For each prefix of $m$ active builds finishing within $`w_m = \hat{r}_m \le 90\text{s}`$, it predicts the core count $`c_{\mathrm{later}}`$ that `top` will actually receive once those $m$ builds release their cores and memory: when `top` is the lone ready build it expands directly up to $`B_{\text{solo}}`$ (when $m$ clears all active compute builds) or $`B_{\text{pool}}`$, bounded by `top`'s upper core limit and combined RAM headroom; when ready siblings exist, it queries the non-recursive batch selector on the hypothetical post-wait state so `top` never waits for cores that will immediately be shared with ready peers. If $`c_{\mathrm{later}} > c_{\mathrm{now}}`$ and waiting wins decisively under a $1.5\times$ wait-overrun safety margin:
 
 ```math
 1.5\,w_m + T_{\mathrm{top}}(c_{\mathrm{later}}) \le 0.90\,T_{\mathrm{top}}(c_{\mathrm{now}})
@@ -274,11 +274,11 @@ When active compute builds are running, `plan_ready_batch` avoids starving the h
 T_{\mathrm{top}}(c_{\mathrm{now}}) - \big(w_m + T_{\mathrm{top}}(c_{\mathrm{later}})\big) \ge 15.0\text{s},
 ```
 
-`pacer` holds for core concentration instead of locking `top` into a small leftover sliver. Before returning `WaitForCores`, it allows **strictly duration-bounded backfill** ($`T_j(c_j) \le 1.05\,w_m`$—never an unbounded `1c` job that could delay concentrated or solo execution). Because overrun estimates grow as $`0.5\,t_{\text{elapsed}}`$ alongside the $`90\text{s}`$ cap, active-host waiting is completely stateless and starvation-free.
+`nix-pacer` holds for core concentration instead of locking `top` into a small leftover sliver. Before returning `WaitForCores`, it allows **strictly duration-bounded backfill** ($`T_j(c_j) \le 1.05\,w_m`$—never an unbounded `1c` job that could delay concentrated or solo execution). Because overrun estimates grow as $`0.5\,t_{\text{elapsed}}`$ alongside the $`90\text{s}`$ cap, active-host waiting is completely stateless and starvation-free.
 
 #### RAM-Blocked Skipping
 
-When $`C_{\text{avail}} \ge f_{\min,\mathrm{top}}`$ but current admission headroom $`B_{\text{admit}}`$ cannot fit `top` at $`c_{\min,\mathrm{top}}`$, `pacer` does not crush `top` below $`c_{\min,\mathrm{top}}`$ and does not stall smaller ready peers: it skips `top` in this batch so lower-RAM peers that fit cleanly can run immediately, while `DrainController::ReservedGiant` drains siblings for `top` after $60\text{s}$ using `top`'s predicted RAM at $`c_{\min,\mathrm{top}}`$.
+When $`C_{\text{avail}} \ge f_{\min,\mathrm{top}}`$ but current admission headroom $`B_{\text{admit}}`$ cannot fit `top` at $`c_{\min,\mathrm{top}}`$, `nix-pacer` does not crush `top` below $`c_{\min,\mathrm{top}}`$ and does not stall smaller ready peers: it skips `top` in this batch so lower-RAM peers that fit cleanly can run immediately, while `DrainController::ReservedGiant` drains siblings for `top` after $60\text{s}$ using `top`'s predicted RAM at $`c_{\min,\mathrm{top}}`$.
 
 #### Joint-RAM Batch Width Search, Idle-Core Tail Accounting & Idle-Host Solo Concentration
 
@@ -293,7 +293,7 @@ Finally, on an idle host (`active_compute == 0`), evaluating $k = 1$ at the full
 
 Eligible packable builds $`Q`$ (in descending priority order, bounded by remaining cores, $`B_{\text{admit}}`$, job slots, oversubscriber footprints, and at most one heavy build under `Yellow`) are evaluated across every feasible batch width $`k \in \{1, \dots, |Q|\}`$.
 
-For each width $`k`$, `pacer` seeds every job $`i \in \{1, \dots, k\}`$ at $`c_i = c_{\min,i}`$ (subtracting its core footprint and predicted RAM $`\hat{P}_i(c_{\min,i})`$ from remaining cores and RAM), then assigns remaining cores one by one up to each build's full resolved upper bound $`u_i`$ (subject to remaining cores and joint RAM headroom) to the build maximizing priority-weighted marginal wall-time reduction:
+For each width $`k`$, `nix-pacer` seeds every job $`i \in \{1, \dots, k\}`$ at $`c_i = c_{\min,i}`$ (subtracting its core footprint and predicted RAM $`\hat{P}_i(c_{\min,i})`$ from remaining cores and RAM), then assigns remaining cores one by one up to each build's full resolved upper bound $`u_i`$ (subject to remaining cores and joint RAM headroom) to the build maximizing priority-weighted marginal wall-time reduction:
 
 ```math
 i^* = \arg\max_{i \in \{1,\dots,k\}} \left[ \mathrm{clamp}\!\left(\frac{\mathrm{Priority}_i}{\mathrm{Priority}_{\max}},\; 0.10,\; 1.0\right) \cdot \Delta T_i(c_i) \right]
@@ -327,7 +327,7 @@ W_{\mathrm{rest}}(k) &= W_{\text{unstarted}}(k) + \sum_{a \in \mathrm{active}} f
 \end{aligned}
 ```
 
-**Idle-host $k = 1$ Solo scoring & Solo-margin guard**: When zero compute builds are active (`active_compute == 0`), the $k = 1$ candidate is evaluated against the full solo budget $`B_{\text{solo}}`$ (bounded by `resolve_core_bounds` under $`B_{\text{solo}}`$ and `admit_budget_bytes`, tagged `AllocationReason::Solo`, with work bound $`T_1(c_1) + W_{\text{unstarted}}(1) / B_{\text{pool}}`$ because the solo job occupies the entire machine for $`T_1(c_1)`$). Whenever $`k = 1 < |Q|`$ assigns cores above $`c_{\mathrm{eff}}(1, 0.35)`$ while ready siblings exist, `pacer` selects Solo over the best multi-job width $`k_{\text{multi}}^* \ge 2`$ only when Solo saves meaningfully:
+**Idle-host $k = 1$ Solo scoring & Solo-margin guard**: When zero compute builds are active (`active_compute == 0`), the $k = 1$ candidate is evaluated against the full solo budget $`B_{\text{solo}}`$ (bounded by `resolve_core_bounds` under $`B_{\text{solo}}`$ and `admit_budget_bytes`, tagged `AllocationReason::Solo`, with work bound $`T_1(c_1) + W_{\text{unstarted}}(1) / B_{\text{pool}}`$ because the solo job occupies the entire machine for $`T_1(c_1)`$). Whenever $`k = 1 < |Q|`$ assigns cores above $`c_{\mathrm{eff}}(1, 0.35)`$ while ready siblings exist, `nix-pacer` selects Solo over the best multi-job width $`k_{\text{multi}}^* \ge 2`$ only when Solo saves meaningfully:
 
 ```math
 \Delta M = \mathrm{Makespan}(k_{\text{multi}}^*) - \mathrm{Makespan}(\text{solo}), \qquad
@@ -370,9 +370,9 @@ Thus a one-off transient OOM heals automatically after 3 consecutive clean build
 
 Four real-world Linux behaviors break a naive free-RAM admission check:
 
-1. **Launch-burst overcommit**: Freshly launched compilers use almost no RAM for the first 5–30 seconds and spike minutes later during LTO linking. Checking only live `MemAvailable` admits four $20\text{ GiB}$ builds back-to-back on a $64\text{ GiB}$ host before the first one finishes unpacking. `pacer` therefore subtracts every active build's **unmaterialized forecast** from effective RAM.
+1. **Launch-burst overcommit**: Freshly launched compilers use almost no RAM for the first 5–30 seconds and spike minutes later during LTO linking. Checking only live `MemAvailable` admits four $20\text{ GiB}$ builds back-to-back on a $64\text{ GiB}$ host before the first one finishes unpacking. `nix-pacer` therefore subtracts every active build's **unmaterialized forecast** from effective RAM.
 2. **Swap topology asymmetry (`ram_commit` vs. `live_commit`)**: Profiling needs a package's *canonical working set* (anonymous pages + swapped pages, independent of how much swap happened to trigger), whereas admission conservation must measure *physical RAM currently materialized*—counting compressed `zram` pages at their real RAM cost while counting off-RAM disk swap as `0` physical RAM.
-3. **Hidden ZFS ARC & eviction lag**: OpenZFS ABD buffers are invisible to Linux `MemAvailable`, so ignoring ARC wastes tens of GiB on ZFS workstations; conversely, launching several multi-GiB builds instantly into warm ARC outruns ARC eviction threads and triggers premature pressure spikes. `pacer` credits discounted reclaimable ARC and spaces ARC-reclaim launches by $9\text{s}$.
+3. **Hidden ZFS ARC & eviction lag**: OpenZFS ABD buffers are invisible to Linux `MemAvailable`, so ignoring ARC wastes tens of GiB on ZFS workstations; conversely, launching several multi-GiB builds instantly into warm ARC outruns ARC eviction threads and triggers premature pressure spikes. `nix-pacer` credits discounted reclaimable ARC and spaces ARC-reclaim launches by $9\text{s}$.
 4. **Stranded tail-phase resources**: Holding 15 cores and $20\text{ GiB}$ of unmaterialized RAM while a finished build spends 45 seconds running `strip` and `patchelf` stalls the next wave unnecessarily. Sticky safe-tail release unlocks both cores and unmaterialized RAM strictly after compilation finishes—without touching `installPhase`, where packages can still launch parallel doc/asset builds.
 
 ### Effective RAM & ZFS ARC Accounting
@@ -398,7 +398,7 @@ On non-ZFS hosts, $`R_{\text{arc}} = 0`$.
 
 ### Physical-RAM Commit Across Swap Topologies
 
-For each cgroup v2 build sample, `pacer` distinguishes canonical working set (for profiling) from physical RAM materialized right now (for admission conservation):
+For each cgroup v2 build sample, `nix-pacer` distinguishes canonical working set (for profiling) from physical RAM materialized right now (for admission conservation):
 
 ```math
 \begin{aligned}
@@ -472,7 +472,7 @@ S_{\text{solo}} = \begin{cases}
 ```
 
 - **Solo swap admission**: When zero compute builds are active and no other ready job fits directly in RAM, a large build with resolved upper core bound $`u_i \ge 1`$ may spill into $`B_{\text{admit}} + S_{\text{solo}}`$ at up to $`\min(u_i,\; \max(2,\; \lfloor u_i / 2 \rfloor))`$ cores (waiting up to $60\text{s}$ if pressure is `Red`/`Critical`).
-- **Per-derivation starvation guard**: If the same lone candidate still cannot fit for $120\text{s}$ while swap is below its safety limit ($< 85\%$ disk swap, $< 90\%$ zram, or not memory-exhausted on swapless hosts), `pacer` admits it solo with forced progress capped at $2$ cores (swapless/`ZramOnly`) or $4$ cores (`DiskOnly`/`Hybrid`).
+- **Per-derivation starvation guard**: If the same lone candidate still cannot fit for $120\text{s}$ while swap is below its safety limit ($< 85\%$ disk swap, $< 90\%$ zram, or not memory-exhausted on swapless hosts), `nix-pacer` admits it solo with forced progress capped at $2$ cores (swapless/`ZramOnly`) or $4$ cores (`DiskOnly`/`Hybrid`).
 - **Reserved-giant / `force_solo` drain**: If the highest-priority ready compute job is blocked by running siblings for $60\text{s}$ (either `force_solo`, or $`E_{\text{ram}} \ge \hat{P}(c_{\min}) > B_{\text{admit}}`$), `DrainController` transitions to `ReservedGiant` using the build's predicted RAM at $`c_{\min}`$ (`min_parallel_cores`) and pauses competing launches until siblings drain enough memory for the giant build to launch cleanly.
 
 ---
@@ -482,7 +482,7 @@ S_{\text{solo}} = \begin{cases}
 ### Three Failure Modes Solved
 
 1. **Global I/O PSI poisoning**: On desktop workstations, an unrelated `io_uring` app or a backup scrubbing a separate HDD pool can push global `/proc/pressure/io` above 50–80% while NVMe Nix builds are idle. `PressureController` therefore reads cgroup-scoped `nix-build.slice/io.pressure` directly and accepts global I/O PSI only when corroborated by memory PSI or active swapout.
-2. **Band flapping**: Instantaneous threshold checks oscillate rapidly between `Green` and `Yellow` as linkers spike and drop. `pacer` escalates immediately on alarm, but steps down strictly one band at a time only after continuous dwell (`15s`/`20s`/`30s`) with both calm PSI and extra RAM padding $`\Delta_{\text{pad}}`$.
+2. **Band flapping**: Instantaneous threshold checks oscillate rapidly between `Green` and `Yellow` as linkers spike and drop. `nix-pacer` escalates immediately on alarm, but steps down strictly one band at a time only after continuous dwell (`15s`/`20s`/`30s`) with both calm PSI and extra RAM padding $`\Delta_{\text{pad}}`$.
 3. **The ZFS "Yellow trap"**: Because ARC credit tightens from $`\alpha(\text{Green}) = 0.70`$ to $`\alpha(\text{Yellow}) = 0.55`$ on entering `Yellow`, testing `Yellow -> Green` exit against `Yellow`'s reduced ARC credit could hold a ZFS host permanently in `Yellow` after pressure subsides. Evaluating exit conditions against the **target band's** effective RAM $`E_{\text{ram}}(b')`$ eliminates the trap cleanly.
 
 ```mermaid
@@ -557,7 +557,7 @@ When an `exclusive` build with `quietHost = true` has drained all active builds 
 
 1. **CPU PSI gate (primary stall signal)**: Requires `/proc/pressure/cpu` `some.avg10 < maxCpuPsiSome10` (default $5.0$; skipped if CPU PSI is unavailable).
 2. **Active CPU utilization gate**: If `maxLoadAvg1m` is explicitly configured in policy, requires `loadavg_1m < maxLoadAvg1m`; otherwise checks the **5-second rolling `/proc/stat` CPU busy ratio** (`< maxCpuBusyRatio`, default $0.15$), seeded at probe initialization and computed with `saturating_sub` to ignore SMP `iowait` tick regressions.
-3. **Startup / non-Linux fallback**: On tick-0 startup before two `/proc/stat` samples exist, if Linux CPU PSI is present and calm, `pacer` passes without falling back to `loadavg_1m / T` so D-state storage tasks never falsely block quiet entry; it falls back to `loadavg_1m / T` only when both `/proc/stat` and CPU PSI are unavailable.
+3. **Startup / non-Linux fallback**: On tick-0 startup before two `/proc/stat` samples exist, if Linux CPU PSI is present and calm, `nix-pacer` passes without falling back to `loadavg_1m / T` so D-state storage tasks never falsely block quiet entry; it falls back to `loadavg_1m / T` only when both `/proc/stat` and CPU PSI are unavailable.
 
 Total waiting is bounded by `maxWaitSeconds` (default $180\text{s}$) so an active desktop never deadlocks the build.
 
@@ -570,7 +570,7 @@ Total waiting is bounded by `maxWaitSeconds` (default $180\text{s}$) so an activ
 Every `pkg_key` moves through a continuous learning lifecycle without requiring manual hints:
 
 1. **Run 1 (Cold Start)**: Static `.drv` analysis assigns a `BuildKind` with conservative initial memory, timing, and core-ceiling priors—immediately separating fast-lane wrappers, single-core wheels, standard compiles, and heavy GPU/PGO builds.
-2. **Runs 1–2 (Single-Point Learning)**: After the first build completes, `pacer` anchors peak working-set commit, updates `(serial_sec, parallel_work_sec)` via contention-damped EWMA, and refreshes remaining unstarted stages of that `pkg_key` within the same run.
+2. **Runs 1–2 (Single-Point Learning)**: After the first build completes, `nix-pacer` anchors peak working-set commit, updates `(serial_sec, parallel_work_sec)` via contention-damped EWMA, and refreshes remaining unstarted stages of that `pkg_key` within the same run.
 3. **Runs 3+ (Calibrated Profiles & Safe Optimization)**: Once observations span distinct core counts ($`c_{\max}/c_{\min} \ge 1.5`$), upper-envelope Theil-Sen fits a per-core memory slope; measured 2-second `peak_active_cores` bounds `max_useful_cores`; and asymmetric hysteresis promotes persistently serial packages while re-probing automatically if upstream parallelism improves.
 
 ### Static Derivation Classification (`BuildKind` & `InitialProfile`)
@@ -594,7 +594,7 @@ Before empirical samples exist (and as fallback parallel-fraction hints on hosts
 
 **Why upper-envelope Theil-Sen instead of OLS mean regression?** Build memory usage is asymmetric and outlier-prone: a cached incremental rebuild or an early failure uses far less RAM than a full link, whereas an OOM-killed attempt died *below* its true peak. Ordinary least squares fits the *mean*—systematically under-predicting link peaks and inviting repeat OOMs—and reacts wildly to single outliers. Computing the non-negative median pairwise slope (Theil-Sen) and shifting the intercept up to the P90/P95 residual quantile (strictly above inflated OOM observations) stays both outlier-resistant and conservatively peak-hugging.
 
-Over the latest $W = 12$ profile-eligible samples for a `pkg_key`—non-preempted and excluding environmental aborts (`disk_full` and `store_path_missing`, which remain stored in `build_samples` for `pacer trace` and `profile inspect --history`):
+Over the latest $W = 12$ profile-eligible samples for a `pkg_key`—non-preempted and excluding environmental aborts (`disk_full` and `store_path_missing`, which remain stored in `build_samples` for `nix-pacer trace` and `profile inspect --history`):
 
 1. **OOM memory inflation**: An OOM-killed sample terminated before finishing allocation, so its effective memory observation is inflated by $1.25\times$ (non-OOM samples contribute `peak_total_mem_bytes` only when `telemetry_completeness == Full`):
 
@@ -678,7 +678,7 @@ During each build, `RunningBuildTracker` maintains a 2.0-second sliding window o
 c_{\max} = \mathrm{clamp}\!\Big(\big\lceil 1.25 \cdot Q_{0.75}(\text{peak\_active\_cores}_{\text{nonsat}}) \big\rceil,\; 1,\; c_{\max,\text{nonsat}}\Big).
 ```
 
-- **Automatic re-probing (`should_reprobe_parallelism`)**: So packages whose upstream build systems become more parallel over time are never trapped under a stale empirical ceiling (manual rules are never re-probed), `pacer` allows a one-off higher-core re-probe when:
+- **Automatic re-probing (`should_reprobe_parallelism`)**: So packages whose upstream build systems become more parallel over time are never trapped under a stale empirical ceiling (manual rules are never re-probed), `nix-pacer` allows a one-off higher-core re-probe when:
   1. The newest 3 succeeded full-telemetry samples ($\ge 5\text{s}$) all ran at $`c \ge c_{\max}`$ and saturated $`c_{\max}`$, **or**
   2. An empirically `Serial` package completes 8 consecutive clean `< 4c` builds since its last multi-core check (granting a one-off `4c` re-probe), **or**
   3. An empirically `Serial` package experiences a $\ge 2\times$ wall-time jump over its prior median on a `< 4c` build.

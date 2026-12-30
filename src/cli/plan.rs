@@ -418,7 +418,7 @@ mod tests {
             "4"
         );
 
-        // OOM safety cap applies in `pacer plan` just as in live admission (even w/o auto-profile).
+        // OOM safety cap applies in `nix-pacer plan` just as in live admission (even w/o auto-profile).
         let oom_prof = make_prof(None, Some(16));
         let normal = make_node(ScheduleMode::Parallel, false, None, None, None);
         assert_eq!(cap(&normal, Some(&oom_prof), false), 8);

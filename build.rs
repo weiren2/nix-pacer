@@ -4,22 +4,22 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=PACER_GIT_REV");
-    println!("cargo:rerun-if-env-changed=PACER_GIT_BRANCH");
-    println!("cargo:rerun-if-env-changed=PACER_BUILD_SOURCE");
+    println!("cargo:rerun-if-env-changed=NIX_PACER_GIT_REV");
+    println!("cargo:rerun-if-env-changed=NIX_PACER_GIT_BRANCH");
+    println!("cargo:rerun-if-env-changed=NIX_PACER_BUILD_SOURCE");
 
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
     let (resolved_rev, formatted_version) = resolve_version(&pkg_version);
 
-    println!("cargo:rustc-env=PACER_GIT_REV={resolved_rev}");
-    println!("cargo:rustc-env=PACER_VERSION={formatted_version}");
+    println!("cargo:rustc-env=NIX_PACER_GIT_REV={resolved_rev}");
+    println!("cargo:rustc-env=NIX_PACER_VERSION={formatted_version}");
 }
 
 fn resolve_version(pkg_version: &str) -> (String, String) {
     // Tier 1: Explicit environment metadata (for example, pure Nix flake builds).
-    if let Some(env_rev) = non_empty_env("PACER_GIT_REV") {
-        let branch = non_empty_env("PACER_GIT_BRANCH");
-        let source = non_empty_env("PACER_BUILD_SOURCE").unwrap_or_else(|| "env".to_owned());
+    if let Some(env_rev) = non_empty_env("NIX_PACER_GIT_REV") {
+        let branch = non_empty_env("NIX_PACER_GIT_BRANCH");
+        let source = non_empty_env("NIX_PACER_BUILD_SOURCE").unwrap_or_else(|| "env".to_owned());
         let formatted = format_version(pkg_version, &env_rev, branch.as_deref(), &source);
         return (env_rev, formatted);
     }

@@ -13,8 +13,8 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 use tokio::time::Instant as TokioInstant;
 
-use pacer::store::Store;
-use pacer::types::{
+use nix_pacer::store::Store;
+use nix_pacer::types::{
     Accelerator, AttributionSource, BuildCancel, BuildOutcome, BuildRequest, CgroupSample,
     CgroupStats, CgroupSummary, CgroupTarget, DaemonConfig, DetectedFlags, DrvMeta, DrvPath,
     DryRunPlan, GIB, HostCapabilities, MIB, MemInfo, NixBackend, NixPassthroughArgs,

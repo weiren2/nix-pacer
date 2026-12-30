@@ -45,12 +45,12 @@ pub(crate) async fn cmd_execute(
         TrustStatus::Untrusted { user, detail } => {
             bail!(
                 "user {user:?} is not a Nix trusted-user ({detail}). \
-                 pacer requires trusted-user access so `--cores`, `--max-jobs 1`, and `--option builders \"\"` are honored by nix-daemon. \
+                 nix-pacer requires trusted-user access so `--cores`, `--max-jobs 1`, and `--option builders \"\"` are honored by nix-daemon. \
                  Add `nix.settings.trusted-users = [ \"root\" \"@wheel\" ];` to your NixOS configuration."
             );
         }
         TrustStatus::Unknown(reason) => {
-            eprintln!("pacer: warning: could not verify Nix trusted-user status ({reason})");
+            eprintln!("nix-pacer: warning: could not verify Nix trusted-user status ({reason})");
         }
     }
 
@@ -59,7 +59,7 @@ pub(crate) async fn cmd_execute(
         probe_host_capabilities(probe.as_ref(), backend.as_ref(), BuildCancel::new()).await;
     policy.validate_for_host(startup_caps.host_threads.max(1))?;
 
-    // Sweep only once `RunLock` is held: no other pacer run on this state dir can then be creating
+    // Sweep only once `RunLock` is held: no other nix-pacer run on this state dir can then be creating
     // or relying on `gcroot-*` links, so every dead-PID link found is truly orphaned.
     let _run_lock = RunLock::acquire(&state_dir, &target.flake_ref)?;
     let gcroot_dir = default_gcroot_dir(&state_dir);
@@ -70,14 +70,14 @@ pub(crate) async fn cmd_execute(
         swept_gcroots += sweep_stale_gcroots(&legacy_dir);
     }
     if swept_gcroots > 0 {
-        eprintln!("pacer: removed {swept_gcroots} stale GC root symlink(s)");
+        eprintln!("nix-pacer: removed {swept_gcroots} stale GC root symlink(s)");
     }
 
     let mut store = Store::open(&db_path)?;
     let maint = store.run_startup_maintenance(unix_now_secs())?;
     if maint.crashed_runs > 0 {
         eprintln!(
-            "pacer: marked {} stale running session(s) as crashed",
+            "nix-pacer: marked {} stale running session(s) as crashed",
             maint.crashed_runs
         );
     }
@@ -111,7 +111,7 @@ pub(crate) async fn cmd_execute(
 
     let _prefetch_gcroots: Vec<GcRootGuard> = if !dry_run.to_fetch.is_empty() {
         eprintln!(
-            "pacer: pre-fetching {} substitute path(s)...",
+            "nix-pacer: pre-fetching {} substitute path(s)...",
             dry_run.to_fetch.len()
         );
         let links = ok_or_interrupted!(
@@ -156,7 +156,7 @@ pub(crate) async fn cmd_execute(
 
     for (pkg, current, observed, conf) in &result.profile_notices {
         eprintln!(
-            "pacer: profile notice: {pkg} ran as {current}, empirical profile observed {observed} (conf={conf:.2}); run `pacer profile suggest`"
+            "nix-pacer: profile notice: {pkg} ran as {current}, empirical profile observed {observed} (conf={conf:.2}); run `nix-pacer profile suggest`"
         );
     }
 
@@ -295,7 +295,7 @@ pub fn format_run_summary(result: &SchedulerResult, cached_count: usize) -> Stri
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "pacer: run #{} finished [{}] in {}",
+        "nix-pacer: run #{} finished [{}] in {}",
         result.run_id,
         result.outcome,
         format_duration(result.elapsed_sec)
@@ -356,7 +356,7 @@ pub fn format_run_summary(result: &SchedulerResult, cached_count: usize) -> Stri
     }
 
     append_failure_details(&mut out, result);
-    let _ = writeln!(out, "  trace   : pacer trace {}", result.run_id);
+    let _ = writeln!(out, "  trace   : nix-pacer trace {}", result.run_id);
     out
 }
 
@@ -394,7 +394,7 @@ fn print_failure_summary(result: &SchedulerResult) {
     let _ = writeln!(out);
     let _ = writeln!(
         out,
-        "pacer: build ended with {} (realized={}, failed={}, pruned={})",
+        "nix-pacer: build ended with {} (realized={}, failed={}, pruned={})",
         result.outcome, result.stats.realized, result.stats.failed, result.stats.pruned
     );
     append_failure_details(&mut out, result);
@@ -497,7 +497,7 @@ mod tests {
                 "log : nix log /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-nolog-1.0.drv"
             )
         );
-        assert!(summary.contains("trace   : pacer trace 19"));
+        assert!(summary.contains("trace   : nix-pacer trace 19"));
     }
 
     #[tokio::test]

@@ -209,7 +209,7 @@ pub fn collect_build_badges(
 }
 
 /// Collects concise attribute badges (`lightweight`, `heavy`, `cuda`, `rocm`, `quiet`) for
-/// `pacer plan` rows in deterministic order.
+/// `nix-pacer plan` rows in deterministic order.
 pub fn collect_plan_badges(
     accelerator: Accelerator,
     quiet_host: bool,

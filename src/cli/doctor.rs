@@ -18,7 +18,7 @@ use crate::types::{
 use crate::ui::format_bytes;
 
 use super::args::DoctorArgs;
-use super::{PACER_VERSION, resolve_db_and_state_dir};
+use super::{NIX_PACER_VERSION, resolve_db_and_state_dir};
 
 const MIN_NIX_MAJOR: u32 = 2;
 const MIN_NIX_MINOR: u32 = 36;
@@ -135,7 +135,7 @@ pub(crate) async fn cmd_doctor(args: DoctorArgs) -> Result<ExitCode> {
         println!(
             "{}",
             serde_json::to_string_pretty(&DoctorJson {
-                version: PACER_VERSION,
+                version: NIX_PACER_VERSION,
                 ok: doctor_ok,
                 strict: args.strict,
                 checks,
@@ -252,7 +252,7 @@ fn collect_required_doctor_checks(checks: &mut Vec<DoctorCheck>, ctx: &DoctorCon
             status: "fail",
             detail: format!("{}: {err}", ctx.policy_display),
             fix_hint: Some(
-                "Fix invalid JSON, regex, XOR fields, or CoreSpec bounds in policy.json / `programs.pacer`."
+                "Fix invalid JSON, regex, XOR fields, or CoreSpec bounds in policy.json / `programs.nix-pacer`."
                     .to_owned(),
             ),
         }),
@@ -467,7 +467,7 @@ fn collect_recommended_doctor_checks(checks: &mut Vec<DoctorCheck>, ctx: &Doctor
             tier: "recommended",
             name: "remote_builders",
             status: "info",
-            detail: "nix-daemon configures remote builders; pacer forces `--option builders \"\"` on workers for local pacing".to_owned(),
+            detail: "nix-daemon configures remote builders; nix-pacer forces `--option builders \"\"` on workers for local pacing".to_owned(),
             fix_hint: None,
         });
     }
@@ -961,7 +961,7 @@ mod tests {
         let nix_ver = Ok(("nix (Nix) 2.36.0".to_owned(), Some((2, 36))));
         let trust = Ok(TrustStatus::Trusted);
         let daemon_res = Ok(daemon.clone());
-        let db_path = Path::new("/tmp/nonexistent-pacer-test.db");
+        let db_path = Path::new("/tmp/nonexistent-nix-pacer-test.db");
 
         let ctx = DoctorContext {
             diag: &diag,
@@ -1269,7 +1269,7 @@ mod tests {
             daemon_cfg: &daemon,
             policy_display: DEFAULT_POLICY_PATH,
             loaded_policy: &policy,
-            db_path: Path::new("/tmp/nonexistent-pacer-test.db"),
+            db_path: Path::new("/tmp/nonexistent-nix-pacer-test.db"),
             caps: &caps,
         };
 

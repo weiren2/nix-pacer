@@ -443,10 +443,10 @@ impl SchedulerEngine {
                 };
                 let warning_message = match abort_reason {
                     AbortReason::DiskFull => format!(
-                        "{reason} (triggered by {pkg_key}); halting scheduling — re-running `pacer` after freeing disk space will resume cleanly"
+                        "{reason} (triggered by {pkg_key}); halting scheduling — re-running `nix-pacer` after freeing disk space will resume cleanly"
                     ),
                     AbortReason::StorePathMissing => format!(
-                        "derivation {drv_path} ({pkg_key}) vanished from /nix/store mid-run (likely removed by Nix garbage collection); halting scheduling — re-running `pacer` will re-instantiate it cleanly without `--retry-failed`"
+                        "derivation {drv_path} ({pkg_key}) vanished from /nix/store mid-run (likely removed by Nix garbage collection); halting scheduling — re-running `nix-pacer` will re-instantiate it cleanly without `--retry-failed`"
                     ),
                 };
                 self.ui.on_event(&UiEvent::Warning {

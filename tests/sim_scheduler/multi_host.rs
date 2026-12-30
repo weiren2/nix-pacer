@@ -5,14 +5,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pacer::config::policy::{PolicyConfig, PolicyRule, RuleMatch};
-use pacer::scheduler::engine::{SchedulerConfig, SchedulerEngine};
-use pacer::types::{
+use nix_pacer::config::policy::{PolicyConfig, PolicyRule, RuleMatch};
+use nix_pacer::scheduler::engine::{SchedulerConfig, SchedulerEngine};
+use nix_pacer::types::{
     Accelerator, ActivateAction, BuildCancel, CoreSpec, DaemonConfig, DrvPath, DryRunPlan, GIB,
     MIB, MemInfo, PkgKey, PressureBand, PsiMetric, RunOutcome, ScheduleMode, SwapInfo, SwapKind,
     SystemSnapshot, UiEvent, ZfsArc,
 };
-use pacer::ui::format_ram_status;
+use nix_pacer::ui::format_ram_status;
 
 use crate::harness::{
     FakeNixBackend, FakeSystemProbe, LaunchRecord, RecordingUi, SimAttemptBehavior,

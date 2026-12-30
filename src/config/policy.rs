@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::{CoreSpec, GIB, HostCapabilities, ScheduleMode};
 
-pub const DEFAULT_POLICY_PATH: &str = "/etc/pacer/policy.json";
+pub const DEFAULT_POLICY_PATH: &str = "/etc/nix-pacer/policy.json";
 pub const DEFAULT_QUIET_MAX_CPU_BUSY_RATIO: f64 = 0.15;
 pub const DEFAULT_QUIET_MAX_CPU_PSI_SOME10: f64 = 5.0;
 pub const DEFAULT_QUIET_MAX_WAIT_SECONDS: u64 = 180;

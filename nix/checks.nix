@@ -1,8 +1,8 @@
 { self, pkgs }:
 let
   inherit (pkgs) lib;
-  pacerModule = import ./module.nix { inherit self; };
-  pacerPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.pacer;
+  nixPacerModule = import ./module.nix { inherit self; };
+  nixPacerPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.nix-pacer;
 
   stubBaseModule = {
     options = {
@@ -37,27 +37,27 @@ let
     config._module.args.pkgs = pkgs;
   };
 
-  evalPacer =
+  evalNixPacer =
     moduleConfig:
     lib.evalModules {
       modules = [
         stubBaseModule
-        pacerModule
+        nixPacerModule
         moduleConfig
       ];
     };
 
-  disabledEval = evalPacer { };
+  disabledEval = evalNixPacer { };
 
-  defaultEnabledEval = evalPacer {
-    programs.pacer = {
+  defaultEnabledEval = evalNixPacer {
+    programs.nix-pacer = {
       enable = true;
       package = pkgs.emptyFile;
     };
   };
 
-  customEval = evalPacer {
-    programs.pacer = {
+  customEval = evalNixPacer {
+    programs.nix-pacer = {
       enable = true;
       package = pkgs.emptyFile;
       autoApplyProfiles = false;
@@ -99,16 +99,16 @@ let
     };
   };
 
-  badEmptyMatchEval = evalPacer {
-    programs.pacer = {
+  badEmptyMatchEval = evalNixPacer {
+    programs.nix-pacer = {
       enable = true;
       package = pkgs.emptyFile;
       rules = [ { mode = "exclusive"; } ];
     };
   };
 
-  badMultiMatchEval = evalPacer {
-    programs.pacer = {
+  badMultiMatchEval = evalNixPacer {
+    programs.nix-pacer = {
       enable = true;
       package = pkgs.emptyFile;
       rules = [
@@ -123,16 +123,16 @@ let
     };
   };
 
-  badEmptyEffectEval = evalPacer {
-    programs.pacer = {
+  badEmptyEffectEval = evalNixPacer {
+    programs.nix-pacer = {
       enable = true;
       package = pkgs.emptyFile;
       rules = [ { match.pkgKey = "chromium"; } ];
     };
   };
 
-  badQuietHostNonExclusiveEval = evalPacer {
-    programs.pacer = {
+  badQuietHostNonExclusiveEval = evalNixPacer {
+    programs.nix-pacer = {
       enable = true;
       package = pkgs.emptyFile;
       rules = [
@@ -145,8 +145,8 @@ let
     };
   };
 
-  badQuietHostNoModeEval = evalPacer {
-    programs.pacer = {
+  badQuietHostNoModeEval = evalNixPacer {
+    programs.nix-pacer = {
       enable = true;
       package = pkgs.emptyFile;
       rules = [
@@ -158,8 +158,8 @@ let
     };
   };
 
-  badQuietGateXorEval = evalPacer {
-    programs.pacer = {
+  badQuietGateXorEval = evalNixPacer {
+    programs.nix-pacer = {
       enable = true;
       package = pkgs.emptyFile;
       quietGate = {
@@ -169,8 +169,8 @@ let
     };
   };
 
-  badRuleIntBoundsEval = evalPacer {
-    programs.pacer = {
+  badRuleIntBoundsEval = evalNixPacer {
+    programs.nix-pacer = {
       enable = true;
       package = pkgs.emptyFile;
       rules = [
@@ -183,8 +183,8 @@ let
     };
   };
 
-  badRulePctBoundsEval = evalPacer {
-    programs.pacer = {
+  badRulePctBoundsEval = evalNixPacer {
+    programs.nix-pacer = {
       enable = true;
       package = pkgs.emptyFile;
       rules = [
@@ -197,8 +197,8 @@ let
     };
   };
 
-  badBudgetBoundsEval = evalPacer {
-    programs.pacer = {
+  badBudgetBoundsEval = evalNixPacer {
+    programs.nix-pacer = {
       enable = true;
       package = pkgs.emptyFile;
       budgets = {
@@ -208,24 +208,24 @@ let
     };
   };
 
-  badZeroPercentEval = evalPacer {
-    programs.pacer = {
+  badZeroPercentEval = evalNixPacer {
+    programs.nix-pacer = {
       enable = true;
       package = pkgs.emptyFile;
       budgets.cores = "0%";
     };
   };
 
-  badOverHundredPercentEval = evalPacer {
-    programs.pacer = {
+  badOverHundredPercentEval = evalNixPacer {
+    programs.nix-pacer = {
       enable = true;
       package = pkgs.emptyFile;
       budgets.cores = "100.1%";
     };
   };
 
-  badZeroIntCoresEval = evalPacer {
-    programs.pacer = {
+  badZeroIntCoresEval = evalNixPacer {
+    programs.nix-pacer = {
       enable = true;
       package = pkgs.emptyFile;
       budgets.cores = 0;
@@ -233,7 +233,7 @@ let
   };
 
   failedAssertions = eval: lib.filter (a: !a.assertion) eval.config.assertions;
-  typeCheckFails = eval: !(builtins.tryEval eval.config.programs.pacer.budgets.cores).success;
+  typeCheckFails = eval: !(builtins.tryEval eval.config.programs.nix-pacer.budgets.cores).success;
 
   evalChecks = [
     {
@@ -242,7 +242,7 @@ let
     }
     {
       name = "disabled-no-etc";
-      ok = !(disabledEval.config.environment.etc ? "pacer/policy.json");
+      ok = !(disabledEval.config.environment.etc ? "nix-pacer/policy.json");
     }
     {
       name = "default-enabled-assertions";
@@ -308,8 +308,8 @@ let
 
   failures = lib.filter (c: !c.ok) evalChecks;
 
-  defaultPolicyFile = defaultEnabledEval.config.environment.etc."pacer/policy.json".source;
-  customPolicyFile = customEval.config.environment.etc."pacer/policy.json".source;
+  defaultPolicyFile = defaultEnabledEval.config.environment.etc."nix-pacer/policy.json".source;
+  customPolicyFile = customEval.config.environment.etc."nix-pacer/policy.json".source;
 
   nixSources = lib.fileset.toSource {
     root = ./..;
@@ -317,12 +317,12 @@ let
   };
 in
 {
-  pacer = pacerPkg;
+  nix-pacer = nixPacerPkg;
 
   module =
     assert lib.assertMsg (failures == [ ])
-      "pacer NixOS module check failed: ${lib.concatStringsSep ", " (map (c: c.name) failures)}";
-    pkgs.runCommand "pacer-module-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
+      "nix-pacer NixOS module check failed: ${lib.concatStringsSep ", " (map (c: c.name) failures)}";
+    pkgs.runCommand "nix-pacer-module-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
       jq -e '
         .autoApplyProfiles == true and
         .budgets == {} and
@@ -347,20 +347,20 @@ in
       echo "Verified ${toString (builtins.length evalChecks)} eval checks and 2 rendered policy JSON schemas." > "$out"
     '';
 
-  policy-e2e = pkgs.runCommand "pacer-policy-e2e-check" { } ''
-    ${pacerPkg}/bin/pacer profile report --policy ${defaultPolicyFile} --state-db "$TMPDIR/state.db" > /dev/null
-    ${pacerPkg}/bin/pacer profile report --policy ${customPolicyFile} --state-db "$TMPDIR/state.db" > /dev/null
+  policy-e2e = pkgs.runCommand "nix-pacer-policy-e2e-check" { } ''
+    ${nixPacerPkg}/bin/nix-pacer profile report --policy ${defaultPolicyFile} --state-db "$TMPDIR/state.db" > /dev/null
+    ${nixPacerPkg}/bin/nix-pacer profile report --policy ${customPolicyFile} --state-db "$TMPDIR/state.db" > /dev/null
 
     echo '{"autoApplyProfile": true}' > "$TMPDIR/bad.json"
-    if ${pacerPkg}/bin/pacer profile report --policy "$TMPDIR/bad.json" --state-db "$TMPDIR/state.db" 2>/dev/null; then
-      echo "expected pacer to reject unknown policy JSON field" >&2
+    if ${nixPacerPkg}/bin/nix-pacer profile report --policy "$TMPDIR/bad.json" --state-db "$TMPDIR/state.db" 2>/dev/null; then
+      echo "expected nix-pacer to reject unknown policy JSON field" >&2
       exit 1
     fi
 
     touch "$out"
   '';
 
-  fmt = pkgs.runCommand "pacer-nixfmt-check" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
+  fmt = pkgs.runCommand "nix-pacer-nixfmt-check" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
     find ${nixSources} -name '*.nix' -exec nixfmt --check {} +
     touch "$out"
   '';

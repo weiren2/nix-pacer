@@ -102,7 +102,7 @@ pub struct PlannedDag {
     pub profiles: BTreeMap<PkgKey, PkgProfile>,
 }
 
-/// Shared planning pipeline used by both `pacer plan` and `SchedulerEngine` so dry-run plans
+/// Shared planning pipeline used by both `nix-pacer plan` and `SchedulerEngine` so dry-run plans
 /// and live execution always share identical orthogonal classifications, host-relative
 /// memory-heaviness badges, core bounds, and critical-path ordering.
 pub fn build_planned_dag(

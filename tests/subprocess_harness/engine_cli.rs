@@ -1,11 +1,11 @@
-//! SQLite persistence plus end-to-end scheduler engine and `pacer` CLI flows (build, trace,
+//! SQLite persistence plus end-to-end scheduler engine and `nix-pacer` CLI flows (build, trace,
 //! profile export/import, and schema rejection).
 
 use std::process::Command as StdCommand;
 
-use pacer::nix::RealNixBackend;
-use pacer::store::Store;
-use pacer::types::{
+use nix_pacer::nix::RealNixBackend;
+use nix_pacer::store::Store;
+use nix_pacer::types::{
     ActivateAction, AttributionSource, BuildCancel, BuildRequest, BuildSample, DrvPath,
     DrvStateRecord, DrvStateStatus, ModeSource, NixBackend, NixPassthroughArgs,
     OomAttributionSource, PkgKey, PressureBand, RunOutcome, ScheduleMode, StorePath,
@@ -51,7 +51,7 @@ async fn sqlite_wal_schema_and_build_outcome_persistence() {
         let store = Store::open(&db_path).unwrap();
         assert_eq!(
             store.schema_version().unwrap(),
-            pacer::store::CURRENT_SCHEMA_VERSION
+            nix_pacer::store::CURRENT_SCHEMA_VERSION
         );
 
         let run_id = store
@@ -113,7 +113,7 @@ async fn sqlite_wal_schema_and_build_outcome_persistence() {
                 retry_count: 0,
                 flaky_pass: false,
                 pressure_band_at_start: PressureBand::Green,
-                host_mem_total_bytes: Some(128 * pacer::types::GIB),
+                host_mem_total_bytes: Some(128 * nix_pacer::types::GIB),
                 host_threads: Some(32),
                 finished_at: 1_700_000_010,
                 started_ms: 1_700_000_000_000,
@@ -157,10 +157,10 @@ fn cli_build_pins_top_drv_and_prefetch_in_state_gcroots_recovers_eval_cache_and_
     std::fs::create_dir_all(&gcroot_dir).unwrap();
 
     let legacy_xdg = tmp.path().join("xdg-runtime");
-    let legacy_pacer = legacy_xdg.join("pacer");
-    std::fs::create_dir_all(&legacy_pacer).unwrap();
+    let legacy_nix_pacer = legacy_xdg.join("nix-pacer");
+    std::fs::create_dir_all(&legacy_nix_pacer).unwrap();
 
-    // Seed dead-PID stale symlinks in BOTH `<state_dir>/gcroots` and legacy `$XDG_RUNTIME_DIR/pacer`.
+    // Seed dead-PID stale symlinks in BOTH `<state_dir>/gcroots` and legacy `$XDG_RUNTIME_DIR/nix-pacer`.
     let mut dead_child = StdCommand::new("/bin/sh")
         .args(["-c", "exit 0"])
         .spawn()
@@ -168,7 +168,7 @@ fn cli_build_pins_top_drv_and_prefetch_in_state_gcroots_recovers_eval_cache_and_
     let dead_pid = dead_child.id();
     assert!(dead_child.wait().unwrap().success());
     let stale_state_link = gcroot_dir.join(format!("gcroot-{dead_pid}-0"));
-    let stale_legacy_link = legacy_pacer.join(format!("gcroot-{dead_pid}-1"));
+    let stale_legacy_link = legacy_nix_pacer.join(format!("gcroot-{dead_pid}-1"));
     symlink(
         "/nix/store/11111111111111111111111111111111-stale-state",
         &stale_state_link,
@@ -233,9 +233,9 @@ fn cli_build_pins_top_drv_and_prefetch_in_state_gcroots_recovers_eval_cache_and_
 
     let current_path = std::env::var("PATH").unwrap_or_default();
     let test_path = format!("{}:{current_path}", bin_dir.display());
-    let pacer_bin = env!("CARGO_BIN_EXE_pacer");
+    let nix_pacer_bin = env!("CARGO_BIN_EXE_nix-pacer");
 
-    let out = StdCommand::new(pacer_bin)
+    let out = StdCommand::new(nix_pacer_bin)
         .args(["build", ".#workstation", "--ui", "plain", "--state-db"])
         .arg(&db_path)
         .env("PATH", test_path)
@@ -244,7 +244,7 @@ fn cli_build_pins_top_drv_and_prefetch_in_state_gcroots_recovers_eval_cache_and_
         .unwrap();
     assert!(
         out.status.success(),
-        "pacer build failed: stdout={}\nstderr={}",
+        "nix-pacer build failed: stdout={}\nstderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -332,16 +332,16 @@ fn cli_build_pins_top_drv_and_prefetch_in_state_gcroots_recovers_eval_cache_and_
     assert!(prefetch_invocation.contains(&"--out-link".to_owned()));
     assert!(!prefetch_invocation.contains(&"--no-link".to_owned()));
 
-    // After `pacer build` exits, `<state_dir>/gcroots` and legacy `$XDG_RUNTIME_DIR/pacer` are clean.
+    // After `nix-pacer build` exits, `<state_dir>/gcroots` and legacy `$XDG_RUNTIME_DIR/nix-pacer` are clean.
     assert_eq!(
         std::fs::read_dir(&gcroot_dir).unwrap().count(),
         0,
-        "all active-run GC roots must be cleaned up when pacer exits"
+        "all active-run GC roots must be cleaned up when nix-pacer exits"
     );
     assert_eq!(
-        std::fs::read_dir(&legacy_pacer).unwrap().count(),
+        std::fs::read_dir(&legacy_nix_pacer).unwrap().count(),
         0,
-        "pacer must not leave or create GC roots in legacy $XDG_RUNTIME_DIR/pacer"
+        "nix-pacer must not leave or create GC roots in legacy $XDG_RUNTIME_DIR/nix-pacer"
     );
 }
 
@@ -350,11 +350,11 @@ async fn engine_failure_logs_telemetry_phase_timeline_and_cli_trace_profile_roun
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
-    use pacer::config::PolicyConfig;
-    use pacer::probe::default_probe;
-    use pacer::scheduler::{SchedulerConfig, SchedulerEngine};
-    use pacer::types::{Accelerator, DaemonConfig, DrvMeta, DryRunPlan, HostCapabilities};
-    use pacer::ui::PlainUi;
+    use nix_pacer::config::PolicyConfig;
+    use nix_pacer::probe::default_probe;
+    use nix_pacer::scheduler::{SchedulerConfig, SchedulerEngine};
+    use nix_pacer::types::{Accelerator, DaemonConfig, DrvMeta, DryRunPlan, HostCapabilities};
+    use nix_pacer::ui::PlainUi;
 
     let tmp = TempDir::new().unwrap();
     let arg_lines_log = tmp.path().join("arg_lines.log");
@@ -421,7 +421,7 @@ async fn engine_failure_logs_telemetry_phase_timeline_and_cli_trace_profile_roun
     // Pre-probing capabilities avoids a duplicate `nix config show --json` inside engine.run().
     cfg.preprobed_capabilities = Some(HostCapabilities {
         host_threads: 8,
-        mem_total_bytes: 32 * pacer::types::GIB,
+        mem_total_bytes: 32 * nix_pacer::types::GIB,
         daemon: DaemonConfig::default(),
         ..Default::default()
     });
@@ -478,7 +478,7 @@ async fn engine_failure_logs_telemetry_phase_timeline_and_cli_trace_profile_roun
         .phase_timeline_json
         .as_deref()
         .expect("expected phase_timeline_json");
-    let spans: Vec<pacer::types::PhaseSpan> = serde_json::from_str(timeline_json).unwrap();
+    let spans: Vec<nix_pacer::types::PhaseSpan> = serde_json::from_str(timeline_json).unwrap();
     assert!(!spans.is_empty());
     assert_eq!(spans[0].phase, "unpackPhase");
 
@@ -495,20 +495,20 @@ async fn engine_failure_logs_telemetry_phase_timeline_and_cli_trace_profile_roun
     assert!(telemetry.len() >= 2);
     drop(store);
 
-    // Exercise the compiled `pacer` binary CLI end-to-end.
-    let pacer_bin = env!("CARGO_BIN_EXE_pacer");
+    // Exercise the compiled `nix-pacer` binary CLI end-to-end.
+    let nix_pacer_bin = env!("CARGO_BIN_EXE_nix-pacer");
 
     // 1. `--version`
-    let ver_out = StdCommand::new(pacer_bin)
+    let ver_out = StdCommand::new(nix_pacer_bin)
         .arg("--version")
         .output()
         .unwrap();
     assert!(ver_out.status.success());
     let ver_stdout = String::from_utf8(ver_out.stdout).unwrap();
-    assert!(ver_stdout.starts_with("pacer "));
+    assert!(ver_stdout.starts_with("nix-pacer "));
 
     // 2. `status --json` includes `"version"`
-    let status_out = StdCommand::new(pacer_bin)
+    let status_out = StdCommand::new(nix_pacer_bin)
         .args(["status", "--json", "--state-db"])
         .arg(&db_path)
         .output()
@@ -524,7 +524,7 @@ async fn engine_failure_logs_telemetry_phase_timeline_and_cli_trace_profile_roun
 
     // 3. `trace --latest -o <path>` emits valid Chrome Trace / Perfetto JSON
     let trace_path = tmp.path().join("trace.json");
-    let trace_out = StdCommand::new(pacer_bin)
+    let trace_out = StdCommand::new(nix_pacer_bin)
         .args(["trace", "--latest", "--state-db"])
         .arg(&db_path)
         .arg("-o")
@@ -549,7 +549,7 @@ async fn engine_failure_logs_telemetry_phase_timeline_and_cli_trace_profile_roun
 
     // 4. `profile export` -> scrubbed JSON -> `profile import --dry-run` -> `profile import`
     let bundle_path = tmp.path().join("fleet-bundle.json");
-    let export_out = StdCommand::new(pacer_bin)
+    let export_out = StdCommand::new(nix_pacer_bin)
         .args(["profile", "export", "--state-db"])
         .arg(&db_path)
         .arg("-o")
@@ -558,14 +558,14 @@ async fn engine_failure_logs_telemetry_phase_timeline_and_cli_trace_profile_roun
         .unwrap();
     assert!(export_out.status.success());
     let bundle_raw = std::fs::read_to_string(&bundle_path).unwrap();
-    assert!(bundle_raw.contains("pacer-profile-bundle/v2"));
+    assert!(bundle_raw.contains("nix-pacer-profile-bundle/v1"));
     assert!(
         !bundle_raw.contains(log_path.to_str().unwrap()),
         "exported profile bundle must scrub local failure log paths"
     );
 
     let target_db = tmp.path().join("target-state").join("state.db");
-    let dry_out = StdCommand::new(pacer_bin)
+    let dry_out = StdCommand::new(nix_pacer_bin)
         .args(["profile", "import"])
         .arg(&bundle_path)
         .args(["--dry-run", "--state-db"])
@@ -578,7 +578,7 @@ async fn engine_failure_logs_telemetry_phase_timeline_and_cli_trace_profile_roun
         "--dry-run must not create target state DB"
     );
 
-    let import_out = StdCommand::new(pacer_bin)
+    let import_out = StdCommand::new(nix_pacer_bin)
         .args(["profile", "import"])
         .arg(&bundle_path)
         .args(["--strategy", "merge", "--state-db"])
@@ -601,16 +601,16 @@ async fn engine_failure_logs_telemetry_phase_timeline_and_cli_trace_profile_roun
 #[test]
 fn cli_trace_cpu_contention_tracks_and_incompatible_schema_rejection() {
     let tmp = TempDir::new().unwrap();
-    let pacer_bin = env!("CARGO_BIN_EXE_pacer");
+    let nix_pacer_bin = env!("CARGO_BIN_EXE_nix-pacer");
 
-    // 1. Fresh Schema v1 DB: `pacer trace --latest` omits CPU contention tracks/rows where NULL
+    // 1. Fresh Schema v1 DB: `nix-pacer trace --latest` omits CPU contention tracks/rows where NULL
     //    and emits `"CPU PSI (%)"` and `"Non-Build Busy Cores"` once populated.
     let db_path = tmp.path().join("fresh.db");
     let store = Store::open(&db_path).unwrap();
-    assert_eq!(pacer::store::CURRENT_SCHEMA_VERSION, 1);
+    assert_eq!(nix_pacer::store::CURRENT_SCHEMA_VERSION, 1);
     assert_eq!(
         store.schema_version().unwrap(),
-        pacer::store::CURRENT_SCHEMA_VERSION
+        nix_pacer::store::CURRENT_SCHEMA_VERSION
     );
 
     let top_drv = DrvPath::from("/nix/store/00000000000000000000000000000000-top.drv");
@@ -644,8 +644,8 @@ fn cli_trace_cpu_contention_tracks_and_incompatible_schema_rejection() {
             cpu_user_sec: Some(1100.0),
             cpu_sys_sec: Some(24.0),
             build_phase_cpu_sec: Some(1011.6),
-            peak_total_mem_bytes: Some(4 * pacer::types::GIB),
-            cgroup_memory_peak_bytes: Some(4 * pacer::types::GIB),
+            peak_total_mem_bytes: Some(4 * nix_pacer::types::GIB),
+            cgroup_memory_peak_bytes: Some(4 * nix_pacer::types::GIB),
             peak_swap_bytes: Some(0),
             peak_pids: Some(32),
             io_read_bytes: None,
@@ -662,7 +662,7 @@ fn cli_trace_cpu_contention_tracks_and_incompatible_schema_rejection() {
             retry_count: 0,
             flaky_pass: false,
             pressure_band_at_start: PressureBand::Green,
-            host_mem_total_bytes: Some(128 * pacer::types::GIB),
+            host_mem_total_bytes: Some(128 * nix_pacer::types::GIB),
             host_threads: Some(32),
             finished_at: 1_700_000_100,
             started_ms: 1_700_000_000_000,
@@ -675,16 +675,16 @@ fn cli_trace_cpu_contention_tracks_and_incompatible_schema_rejection() {
 
     // First telemetry row has NULL CPU contention fields; trace must omit both counter tracks.
     store
-        .insert_run_telemetry(&pacer::types::RunTelemetrySample {
+        .insert_run_telemetry(&nix_pacer::types::RunTelemetrySample {
             run_id,
             timestamp_ms: 1_700_000_010_000,
             pressure_band: PressureBand::Green,
             active_jobs: 1,
             cores_used: 16,
             core_budget: 30,
-            mem_avail_bytes: 100 * pacer::types::GIB,
-            effective_ram_bytes: 94 * pacer::types::GIB,
-            admit_budget_bytes: 90 * pacer::types::GIB,
+            mem_avail_bytes: 100 * nix_pacer::types::GIB,
+            effective_ram_bytes: 94 * nix_pacer::types::GIB,
+            admit_budget_bytes: 90 * nix_pacer::types::GIB,
             arc_size_bytes: None,
             arc_reclaim_bytes: None,
             disk_swap_used_bytes: 0,
@@ -701,7 +701,7 @@ fn cli_trace_cpu_contention_tracks_and_incompatible_schema_rejection() {
         .unwrap();
     drop(store);
 
-    let null_trace_out = StdCommand::new(pacer_bin)
+    let null_trace_out = StdCommand::new(nix_pacer_bin)
         .args(["trace", "--latest", "--state-db"])
         .arg(&db_path)
         .output()
@@ -729,16 +729,16 @@ fn cli_trace_cpu_contention_tracks_and_incompatible_schema_rejection() {
     // Add a second row carrying populated CPU contention fields; only that row should be emitted.
     let store = Store::open(&db_path).unwrap();
     store
-        .insert_run_telemetry(&pacer::types::RunTelemetrySample {
+        .insert_run_telemetry(&nix_pacer::types::RunTelemetrySample {
             run_id,
             timestamp_ms: 1_700_000_020_000,
             pressure_band: PressureBand::Green,
             active_jobs: 1,
             cores_used: 30,
             core_budget: 30,
-            mem_avail_bytes: 100 * pacer::types::GIB,
-            effective_ram_bytes: 94 * pacer::types::GIB,
-            admit_budget_bytes: 90 * pacer::types::GIB,
+            mem_avail_bytes: 100 * nix_pacer::types::GIB,
+            effective_ram_bytes: 94 * nix_pacer::types::GIB,
+            admit_budget_bytes: 90 * nix_pacer::types::GIB,
             arc_size_bytes: None,
             arc_reclaim_bytes: None,
             disk_swap_used_bytes: 0,
@@ -755,7 +755,7 @@ fn cli_trace_cpu_contention_tracks_and_incompatible_schema_rejection() {
         .unwrap();
     drop(store);
 
-    let trace_out = StdCommand::new(pacer_bin)
+    let trace_out = StdCommand::new(nix_pacer_bin)
         .args(["trace", "--latest", "--state-db"])
         .arg(&db_path)
         .output()
@@ -793,7 +793,7 @@ fn cli_trace_cpu_contention_tracks_and_incompatible_schema_rejection() {
     assert_eq!(non_build_events[0]["args"]["non_build_busy_cores"], 2.25);
 
     // 2. Incompatible schema rejection: DB stamped with `PRAGMA user_version = 4` (not `1`) fails
-    //    cleanly in `Store` and in `pacer status` / `pacer trace --latest` with actionable hints.
+    //    cleanly in `Store` and in `nix-pacer status` / `nix-pacer trace --latest` with actionable hints.
     let incompat_db = tmp.path().join("incompatible-v4.db");
     drop(Store::open(&incompat_db).unwrap());
     {
@@ -803,16 +803,16 @@ fn cli_trace_cpu_contention_tracks_and_incompatible_schema_rejection() {
 
     assert!(matches!(
         Store::open_read_only(&incompat_db),
-        Err(pacer::store::StoreError::IncompatibleSchemaVersion {
+        Err(nix_pacer::store::StoreError::IncompatibleSchemaVersion {
             found: 4,
-            expected: pacer::store::CURRENT_SCHEMA_VERSION,
+            expected: nix_pacer::store::CURRENT_SCHEMA_VERSION,
         })
     ));
     assert!(matches!(
         Store::open(&incompat_db),
-        Err(pacer::store::StoreError::IncompatibleSchemaVersion {
+        Err(nix_pacer::store::StoreError::IncompatibleSchemaVersion {
             found: 4,
-            expected: pacer::store::CURRENT_SCHEMA_VERSION,
+            expected: nix_pacer::store::CURRENT_SCHEMA_VERSION,
         })
     ));
 
@@ -820,14 +820,14 @@ fn cli_trace_cpu_contention_tracks_and_incompatible_schema_rejection() {
         ("status", ["status", "--json", "--state-db"]),
         ("trace", ["trace", "--latest", "--state-db"]),
     ] {
-        let out = StdCommand::new(pacer_bin)
+        let out = StdCommand::new(nix_pacer_bin)
             .args(args)
             .arg(&incompat_db)
             .output()
             .unwrap();
         assert!(
             !out.status.success(),
-            "pacer {label} must fail cleanly on incompatible schema version 4"
+            "nix-pacer {label} must fail cleanly on incompatible schema version 4"
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stderr_lower = stderr.to_lowercase();
@@ -836,11 +836,11 @@ fn cli_trace_cpu_contention_tracks_and_incompatible_schema_rejection() {
                 && stderr.contains('4')
                 && stderr.contains('1')
                 && (stderr_lower.contains("back up") || stderr_lower.contains("remove")),
-            "pacer {label} stderr must report incompatible schema version with backup/remove hint, got: {stderr}"
+            "nix-pacer {label} stderr must report incompatible schema version with backup/remove hint, got: {stderr}"
         );
         assert!(
             !stderr_lower.contains("profile export"),
-            "pacer {label} stderr must not suggest `pacer profile export` against an incompatible DB: {stderr}"
+            "nix-pacer {label} stderr must not suggest `nix-pacer profile export` against an incompatible DB: {stderr}"
         );
     }
 

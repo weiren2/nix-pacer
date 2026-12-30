@@ -43,14 +43,14 @@ pub fn default_gcroot_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("gcroots")
 }
 
-/// Returns the legacy `$XDG_RUNTIME_DIR/pacer` directory when set and non-empty so startup
-/// sweeping can clean dead-PID symlinks left by older `pacer` releases.
+/// Returns the legacy `$XDG_RUNTIME_DIR/nix-pacer` directory when set and non-empty so startup
+/// sweeping can clean dead-PID symlinks left by older `nix-pacer` releases.
 pub fn legacy_runtime_gcroot_dir() -> Option<PathBuf> {
     let xdg = std::env::var_os("XDG_RUNTIME_DIR")?;
     if xdg.is_empty() {
         return None;
     }
-    Some(PathBuf::from(xdg).join("pacer"))
+    Some(PathBuf::from(xdg).join("nix-pacer"))
 }
 
 /// Allocates a collision-free symlink path (`<runtime_dir>/gcroot-<pid>-<seq>`) suitable for

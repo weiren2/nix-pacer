@@ -7,10 +7,12 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 
-use pacer::config::policy::{BudgetsConfig, PolicyConfig, PolicyRule, QuietGateConfig, RuleMatch};
-use pacer::scheduler::engine::{SchedulerConfig, SchedulerEngine};
-use pacer::store::Store;
-use pacer::types::{
+use nix_pacer::config::policy::{
+    BudgetsConfig, PolicyConfig, PolicyRule, QuietGateConfig, RuleMatch,
+};
+use nix_pacer::scheduler::engine::{SchedulerConfig, SchedulerEngine};
+use nix_pacer::store::Store;
+use nix_pacer::types::{
     ActivateAction, AttributionSource, BuildCancel, CgroupStats, CoreSpec, DrainTarget, DrvPath,
     DrvStateStatus, DryRunPlan, FailureClass, GIB, ModeSource, OomAttributionSource, PkgKey,
     RunOutcome, ScheduleMode, StorePath, TelemetryCompleteness, UiEvent, ZfsArc,
@@ -1541,7 +1543,7 @@ async fn sim_17_store_path_missing_halts_without_retry_poisoning_or_profile_corr
             "drv_state must have zero FailedPermanent rows after StorePathMissing"
         );
 
-        // Build sample IS recorded for `pacer trace`, while `pkg_profiles` stays untouched.
+        // Build sample IS recorded for `nix-pacer trace`, while `pkg_profiles` stays untouched.
         let samples = store.list_samples_for_run(res.run_id).unwrap();
         assert!(samples.iter().any(|s| {
             s.drv_path == vanished && s.failure_class == Some(FailureClass::StorePathMissing)

@@ -6,7 +6,7 @@
   ...
 }:
 let
-  cfg = config.programs.pacer;
+  cfg = config.programs.nix-pacer;
   jsonFormat = pkgs.formats.json { };
 
   validModes = [
@@ -169,14 +169,14 @@ let
   invalidCoreBoundRules = lib.filter (r: sameUnitGt r.minCores r.maxCores) cfg.rules;
 in
 {
-  options.programs.pacer = {
-    enable = lib.mkEnableOption "pacer adaptive local NixOS build orchestrator";
+  options.programs.nix-pacer = {
+    enable = lib.mkEnableOption "nix-pacer adaptive local NixOS build orchestrator";
 
     package = lib.mkOption {
       type = lib.types.package;
-      default = self.packages.${pkgs.stdenv.hostPlatform.system}.pacer;
-      defaultText = lib.literalExpression "inputs.nix-pacer.packages.\${pkgs.stdenv.hostPlatform.system}.pacer";
-      description = "The pacer package to install.";
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.nix-pacer;
+      defaultText = lib.literalExpression "inputs.nix-pacer.packages.\${pkgs.stdenv.hostPlatform.system}.nix-pacer";
+      description = "The nix-pacer package to install.";
     };
 
     autoApplyProfiles = lib.mkOption {
@@ -242,7 +242,7 @@ in
     rules = lib.mkOption {
       type = lib.types.listOf ruleType;
       default = [ ];
-      description = "Ordered manual scheduling and resource override rules rendered to /etc/pacer/policy.json.";
+      description = "Ordered manual scheduling and resource override rules rendered to /etc/nix-pacer/policy.json.";
     };
   };
 
@@ -250,31 +250,32 @@ in
     assertions = [
       {
         assertion = invalidMatchRules == [ ];
-        message = "Every entry in programs.pacer.rules must specify exactly one of match.pname, match.regex, or match.pkgKey.";
+        message = "Every entry in programs.nix-pacer.rules must specify exactly one of match.pname, match.regex, or match.pkgKey.";
       }
       {
         assertion = emptyEffectRules == [ ];
-        message = "Every entry in programs.pacer.rules must set at least one of mode, quietHost, minCores, maxCores, or maxRetries.";
+        message = "Every entry in programs.nix-pacer.rules must set at least one of mode, quietHost, minCores, maxCores, or maxRetries.";
       }
       {
         assertion = invalidQuietHostRules == [ ];
-        message = "programs.pacer.rules entries with quietHost = true must also set mode = \"exclusive\".";
+        message = "programs.nix-pacer.rules entries with quietHost = true must also set mode = \"exclusive\".";
       }
       {
         assertion = !(cfg.quietGate.maxCpuBusyRatio != null && cfg.quietGate.maxLoadAvg1m != null);
-        message = "programs.pacer.quietGate.maxCpuBusyRatio and maxLoadAvg1m are mutually exclusive.";
+        message = "programs.nix-pacer.quietGate.maxCpuBusyRatio and maxLoadAvg1m are mutually exclusive.";
       }
       {
         assertion = invalidCoreBoundRules == [ ];
-        message = "programs.pacer.rules has minCores > maxCores for same-unit bounds.";
+        message = "programs.nix-pacer.rules has minCores > maxCores for same-unit bounds.";
       }
       {
         assertion = !(sameUnitGt cfg.budgets.yellowCoreBudget cfg.budgets.cores);
-        message = "programs.pacer.budgets.yellowCoreBudget cannot exceed programs.pacer.budgets.cores.";
+        message = "programs.nix-pacer.budgets.yellowCoreBudget cannot exceed programs.nix-pacer.budgets.cores.";
       }
     ];
 
     environment.systemPackages = [ cfg.package ];
-    environment.etc."pacer/policy.json".source = jsonFormat.generate "pacer-policy.json" policyData;
+    environment.etc."nix-pacer/policy.json".source =
+      jsonFormat.generate "nix-pacer-policy.json" policyData;
   };
 }

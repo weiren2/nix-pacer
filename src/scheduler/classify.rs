@@ -82,7 +82,7 @@ pub fn nominal_cores_for_policy(
 
 /// Resolves orthogonal node policy via `PolicyMatcher::resolve`, builds per-node timing, and
 /// evaluates host-relative memory heaviness via `predict_admit_mem_bytes` +
-/// `HostCapabilities::is_mem_heavy` so `pacer plan` and live admission agree on `[heavy]` badges.
+/// `HostCapabilities::is_mem_heavy` so `nix-pacer plan` and live admission agree on `[heavy]` badges.
 pub fn classify_node(
     matcher: &PolicyMatcher,
     pkg_key: &PkgKey,
@@ -782,9 +782,9 @@ mod tests {
     #[test]
     fn shared_cgroup_oom_never_overrides_clear_tier2_compile_error() {
         let log = lines(&[
-            "   Compiling pacer v0.1.0",
+            "   Compiling nix-pacer v0.1.0",
             "error[E0425]: cannot find value `missing_ident` in this scope",
-            "error: could not compile `pacer`",
+            "error: could not compile `nix-pacer`",
         ]);
         let input = FailureInput {
             exit_code: 101,
@@ -1551,7 +1551,7 @@ mod tests {
 
         // Borderline empirical package (14.5 GiB raw peak at 7c, n=4 -> 1.15x admission margin =
         // 16.675 GiB >= 16.0 GiB on 128 GiB host) uses `predict_admit_mem_bytes` directly so
-        // `pacer plan` and live admission agree on `is_mem_heavy`.
+        // `nix-pacer plan` and live admission agree on `is_mem_heavy`.
         let mut borderline = test_profile(
             "borderline",
             Some(ScheduleMode::Parallel),

@@ -113,8 +113,8 @@ jobs:
         run: |
           set -euo pipefail
           short_rev="$(git rev-parse --short=7 HEAD)"
-          PACER_GIT_REV="${short_rev}" PACER_BUILD_SOURCE="release" cargo build --release --locked
-          ./target/release/pacer --version
+          NIX_PACER_GIT_REV="${short_rev}" NIX_PACER_BUILD_SOURCE="release" cargo build --release --locked
+          ./target/release/nix-pacer --version
 
       - name: Package release archive
         env:
@@ -122,17 +122,17 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          base="pacer-${tag}-${TARGET}"
+          base="nix-pacer-${tag}-${TARGET}"
           stage_dir="dist/${base}"
           mkdir -p "${stage_dir}"
-          cp target/release/pacer LICENSE README.md "${stage_dir}/"
+          cp target/release/nix-pacer LICENSE README.md "${stage_dir}/"
           tar -C dist -czf "dist/${base}.tar.gz" "${base}"
 
       - name: Upload release archive
         uses: actions/upload-artifact@v7
         with:
-          name: pacer-${{ matrix.target }}
-          path: dist/pacer-*.tar.gz
+          name: nix-pacer-${{ matrix.target }}
+          path: dist/nix-pacer-*.tar.gz
           retention-days: 5
           if-no-files-found: error
 
@@ -154,7 +154,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          LC_ALL=C sha256sum pacer-*.tar.gz | sort -k2 > SHA256SUMS.txt
+          LC_ALL=C sha256sum nix-pacer-*.tar.gz | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -163,7 +163,7 @@ jobs:
           body: |
             > **Installation notes**: NixOS users should install via the flake (`github:weiren2/nix-pacer`). Standalone Linux release archives dynamically link `glibc >= 2.39` and `libsqlite3`.
           files: |
-            dist/pacer-*.tar.gz
+            dist/nix-pacer-*.tar.gz
             dist/SHA256SUMS.txt
           fail_on_unmatched_files: true
           generate_release_notes: true

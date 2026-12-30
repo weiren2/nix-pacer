@@ -20,17 +20,17 @@
       packages = forAllSystems (
         pkgs:
         let
-          pacer = pkgs.callPackage ./nix/package.nix { inherit gitRev; };
+          nix-pacer = pkgs.callPackage ./nix/package.nix { inherit gitRev; };
         in
         {
-          default = pacer;
-          inherit pacer;
+          default = nix-pacer;
+          inherit nix-pacer;
         }
       );
 
       nixosModules = {
         default = import ./nix/module.nix { inherit self; };
-        pacer = self.nixosModules.default;
+        nix-pacer = self.nixosModules.default;
       };
 
       devShells = forAllSystems (pkgs: {

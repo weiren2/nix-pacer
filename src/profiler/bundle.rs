@@ -10,7 +10,7 @@ use crate::profiler::aggregator::{ROLLING_WINDOW, aggregate_profile};
 use crate::store::db::Store;
 use crate::types::{BuildSample, EnumParseError, PkgKey, PkgProfile};
 
-pub const PROFILE_BUNDLE_SCHEMA_VERSION: &str = "pacer-profile-bundle/v2";
+pub const PROFILE_BUNDLE_SCHEMA_VERSION: &str = "nix-pacer-profile-bundle/v1";
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -62,7 +62,7 @@ pub struct ProfileBundle {
     pub exported_at: i64,
     pub arch: String,
     pub os: String,
-    pub pacer_version: String,
+    pub nix_pacer_version: String,
     pub profiles: Vec<PkgProfile>,
     pub samples: Vec<BuildSample>,
 }
@@ -146,17 +146,17 @@ pub fn compile_pkg_glob(pattern: &str) -> Result<Regex> {
 }
 
 /// Exports profiles and up to `ROLLING_WINDOW` non-preempted samples per `pkg_key` into a
-/// scrubbed `pacer-profile-bundle/v2` payload (no local run IDs, log paths, or hostnames).
+/// scrubbed `nix-pacer-profile-bundle/v1` payload (no local run IDs, log paths, or hostnames).
 pub fn export_profile_bundle(
     store: &Store,
     pkg_globs: &[String],
-    pacer_version: &str,
+    nix_pacer_version: &str,
     now_unix: i64,
 ) -> Result<ProfileBundle> {
     export_profile_bundle_for_target(
         store,
         pkg_globs,
-        pacer_version,
+        nix_pacer_version,
         std::env::consts::ARCH,
         std::env::consts::OS,
         now_unix,
@@ -166,7 +166,7 @@ pub fn export_profile_bundle(
 pub fn export_profile_bundle_for_target(
     store: &Store,
     pkg_globs: &[String],
-    pacer_version: &str,
+    nix_pacer_version: &str,
     arch: &str,
     os: &str,
     now_unix: i64,
@@ -215,7 +215,7 @@ pub fn export_profile_bundle_for_target(
         exported_at: now_unix,
         arch: arch.to_owned(),
         os: os.to_owned(),
-        pacer_version: pacer_version.to_owned(),
+        nix_pacer_version: nix_pacer_version.to_owned(),
         profiles,
         samples,
     })
@@ -601,7 +601,7 @@ mod tests {
             started_ms: (finished_at - 120) * 1000,
             finished_ms: finished_at * 1000,
             phase_timeline_json: None,
-            log_path: Some("/home/alice/.local/state/pacer/logs/run-99-secret.log".into()),
+            log_path: Some("/home/alice/.local/state/nix-pacer/logs/run-99-secret.log".into()),
             peak_active_cores: Some(f64::from(cores) * 0.90),
         }
     }
@@ -660,7 +660,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(bundle.schema_version, "pacer-profile-bundle/v2");
+        assert_eq!(bundle.schema_version, "nix-pacer-profile-bundle/v1");
         assert_eq!(bundle.schema_version, PROFILE_BUNDLE_SCHEMA_VERSION);
         assert_eq!(bundle.profiles.len(), 1);
         assert_eq!(bundle.profiles[0].pkg_key.as_str(), "python3-torch+cuda");
@@ -695,9 +695,9 @@ mod tests {
         let json = serde_json::to_string(&bundle).unwrap();
         let bundle: ProfileBundle = serde_json::from_str(&json).unwrap();
 
-        // Schema mismatch (including legacy v1) fails cleanly.
+        // Schema mismatch fails cleanly.
         let mut bad_schema = bundle.clone();
-        bad_schema.schema_version = "pacer-profile-bundle/v1".to_owned();
+        bad_schema.schema_version = "nix-pacer-profile-bundle/v0".to_owned();
         let mut dst = Store::open_in_memory().unwrap();
         let opts_x86 = ImportOptions {
             strategy: ImportStrategy::Merge,

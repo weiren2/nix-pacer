@@ -3,8 +3,8 @@
 
 use std::process::Command as StdCommand;
 
-use pacer::nix::{NixError, RealNixBackend, parse_nix_passthrough_args};
-use pacer::types::{
+use nix_pacer::nix::{NixError, RealNixBackend, parse_nix_passthrough_args};
+use nix_pacer::types::{
     BuildCancel, BuildRequest, DrvPath, NixBackend, NixPassthroughArgs, ScheduleMode,
 };
 use tempfile::TempDir;
@@ -222,7 +222,7 @@ extra-trusted-public-keys = cache.example.org-1:ABCDEF=
 /// without mutating global environment variables inside the main parallel test process.
 #[test]
 fn real_env_sanitization_child_helper() {
-    let Ok(fake_bin) = std::env::var("PACER_ENV_HELPER_FAKE_BIN") else {
+    let Ok(fake_bin) = std::env::var("NIX_PACER_ENV_HELPER_FAKE_BIN") else {
         return;
     };
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -267,7 +267,7 @@ fn real_process_env_sanitization_strips_inherited_nix_config_and_overrides_user_
             "nix_config::real_env_sanitization_child_helper",
             "--nocapture",
         ])
-        .env("PACER_ENV_HELPER_FAKE_BIN", &fake_bin)
+        .env("NIX_PACER_ENV_HELPER_FAKE_BIN", &fake_bin)
         .env("NIX_USER_CONF_FILES", "/tmp/custom-user-nix.conf")
         .env(
             "NIX_CONFIG",

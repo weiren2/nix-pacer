@@ -37,7 +37,7 @@ pub enum StoreError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error(
-        "incompatible pacer database schema version {found} (expected {expected}); back up or remove the state database (e.g., mv state.db state.db.bak) so pacer can initialize a fresh schema v{expected} database"
+        "incompatible nix-pacer database schema version {found} (expected {expected}); back up or remove the state database (e.g., mv state.db state.db.bak) so nix-pacer can initialize a fresh schema v{expected} database"
     )]
     IncompatibleSchemaVersion { found: u32, expected: u32 },
     #[error("database exists but is uninitialized (schema version 0)")]
@@ -65,7 +65,7 @@ pub fn default_state_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
         && !xdg.is_empty()
     {
-        return PathBuf::from(xdg).join("pacer");
+        return PathBuf::from(xdg).join("nix-pacer");
     }
     if let Some(home) = std::env::var_os("HOME")
         && !home.is_empty()
@@ -73,9 +73,9 @@ pub fn default_state_dir() -> PathBuf {
         return PathBuf::from(home)
             .join(".local")
             .join("state")
-            .join("pacer");
+            .join("nix-pacer");
     }
-    PathBuf::from(".pacer-state")
+    PathBuf::from(".nix-pacer-state")
 }
 
 pub fn default_db_path() -> PathBuf {
@@ -1236,7 +1236,7 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let top = DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-top.drv");
 
-        // `pacer plan` is read-only and never records a run.
+        // `nix-pacer plan` is read-only and never records a run.
         assert!(
             store
                 .conn
