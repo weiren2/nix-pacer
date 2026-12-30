@@ -38,6 +38,19 @@ impl UiMode {
             Self::Json => "json",
         }
     }
+
+    pub fn resolve(self, is_tty: bool) -> Self {
+        match self {
+            Self::Auto => {
+                if is_tty && std::env::var("TERM").as_deref() != Ok("dumb") {
+                    Self::Ansi
+                } else {
+                    Self::Plain
+                }
+            }
+            other => other,
+        }
+    }
 }
 
 impl fmt::Display for UiMode {
@@ -67,18 +80,9 @@ impl FromStr for UiMode {
 /// `UiMode::Auto` selects `AnsiUi` when `stderr` is an interactive terminal (and `TERM != "dumb"`),
 /// falling back cleanly to `PlainUi` for pipes, CI logs, and redirected streams.
 pub fn create_ui(mode: UiMode) -> Box<dyn UiSink> {
-    match mode {
-        UiMode::Auto => {
-            let is_tty =
-                std::io::stderr().is_terminal() && std::env::var("TERM").as_deref() != Ok("dumb");
-            if is_tty {
-                Box::new(AnsiUi::stderr())
-            } else {
-                Box::new(PlainUi::stderr())
-            }
-        }
+    match mode.resolve(std::io::stderr().is_terminal()) {
         UiMode::Ansi => Box::new(AnsiUi::stderr()),
-        UiMode::Plain => Box::new(PlainUi::stderr()),
+        UiMode::Plain | UiMode::Auto => Box::new(PlainUi::stderr()),
         UiMode::Json => Box::new(JsonUi::stdout()),
     }
 }
@@ -165,6 +169,35 @@ pub fn format_swap_status(snapshot: &UiSnapshot) -> Option<String> {
         (None, Some(z)) => Some(z),
         (None, None) => None,
     }
+}
+
+pub fn format_cpu_contention_status(snapshot: &UiSnapshot) -> Option<String> {
+    if snapshot.cpu_contention_trim == 0 {
+        return None;
+    }
+    let base = if snapshot.base_core_budget > 0 {
+        snapshot.base_core_budget
+    } else {
+        snapshot
+            .core_budget
+            .saturating_add(snapshot.cpu_contention_trim)
+    };
+    let mut parts = vec![format!(
+        "{}/{} (-{} cpu)",
+        snapshot.core_budget, base, snapshot.cpu_contention_trim
+    )];
+    if let Some(busy) = snapshot.non_build_busy_cores.filter(|v| v.is_finite()) {
+        parts.push(format!("non-build {busy:.1}c"));
+    }
+    if let Some(psi) = snapshot.user_psi_cpu_some10.filter(|v| v.is_finite()) {
+        parts.push(format!("user PSI {psi:.1}%"));
+    }
+    Some(parts.join(", "))
+}
+
+pub fn format_remaining_eta(remaining_sec: Option<f64>) -> Option<String> {
+    let secs = remaining_sec.filter(|s| s.is_finite() && *s >= 0.0)?;
+    Some(format!("~{} left", format_duration(secs)))
 }
 
 pub const fn format_defer_reason(reason: DeferReason) -> &'static str {
@@ -402,6 +435,52 @@ mod tests {
         assert_eq!(
             collect_plan_badges(Accelerator::Cuda, false, true, false),
             vec!["heavy", "cuda"]
+        );
+
+        // UiMode::resolve handles explicit modes and Auto TTY fallback.
+        assert_eq!(UiMode::Plain.resolve(true), UiMode::Plain);
+        assert_eq!(UiMode::Ansi.resolve(false), UiMode::Ansi);
+        assert_eq!(UiMode::Json.resolve(false), UiMode::Json);
+        assert_eq!(UiMode::Auto.resolve(false), UiMode::Plain);
+
+        // Contention trim formatting.
+        assert_eq!(format_cpu_contention_status(&UiSnapshot::default()), None);
+        assert_eq!(
+            format_cpu_contention_status(&UiSnapshot {
+                core_budget: 24,
+                base_core_budget: 28,
+                cpu_contention_trim: 4,
+                non_build_busy_cores: Some(6.5),
+                user_psi_cpu_some10: Some(18.2),
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("24/28 (-4 cpu), non-build 6.5c, user PSI 18.2%")
+        );
+        assert_eq!(
+            format_cpu_contention_status(&UiSnapshot {
+                core_budget: 12,
+                base_core_budget: 0,
+                cpu_contention_trim: 4,
+                non_build_busy_cores: Some(f64::NAN),
+                user_psi_cpu_some10: None,
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("12/16 (-4 cpu)")
+        );
+
+        // Remaining ETA formatting.
+        assert_eq!(format_remaining_eta(None), None);
+        assert_eq!(format_remaining_eta(Some(f64::NAN)), None);
+        assert_eq!(format_remaining_eta(Some(-1.0)), None);
+        assert_eq!(
+            format_remaining_eta(Some(0.0)).as_deref(),
+            Some("~0.0s left")
+        );
+        assert_eq!(
+            format_remaining_eta(Some(252.0)).as_deref(),
+            Some("~4m12s left")
         );
     }
 }

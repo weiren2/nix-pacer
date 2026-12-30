@@ -1,10 +1,11 @@
 use std::io::{self, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::types::{DrainTarget, PressureBand, UiEvent, UiSink, UiSnapshot};
+use crate::types::{DeferReason, DrainTarget, PressureBand, UiEvent, UiSink, UiSnapshot};
 use crate::ui::{
-    collect_build_badges, first_non_empty_line, format_bytes, format_drain_target, format_duration,
-    format_ram_status, format_swap_status, pressure_badge,
+    collect_build_badges, first_non_empty_line, format_bytes, format_cpu_contention_status,
+    format_defer_reason, format_drain_target, format_duration, format_ram_status,
+    format_swap_status, pressure_badge,
 };
 
 const HEARTBEAT_INTERVAL_SEC: f64 = 30.0;
@@ -15,6 +16,9 @@ struct SnapshotMarker {
     failed: usize,
     pruned: usize,
     pressure_band: PressureBand,
+    core_budget: u16,
+    cpu_contention_trim: u16,
+    defer_reason: Option<DeferReason>,
     drain_target: DrainTarget,
 }
 
@@ -185,6 +189,9 @@ impl<W: Write + Send> UiSink for PlainUi<W> {
             failed: snapshot.failed,
             pruned: snapshot.pruned,
             pressure_band: snapshot.pressure_band,
+            core_budget: snapshot.core_budget,
+            cpu_contention_trim: snapshot.cpu_contention_trim,
+            defer_reason: snapshot.defer_reason,
             drain_target: snapshot.drain_target.clone(),
         };
         let state_changed = self.last_marker.as_ref() != Some(&marker);
@@ -201,12 +208,19 @@ impl<W: Write + Send> UiSink for PlainUi<W> {
         let swap_part = format_swap_status(snapshot)
             .map(|s| format!(" | {s}"))
             .unwrap_or_default();
+        let contention_part = format_cpu_contention_status(snapshot)
+            .map(|c| format!(" | contention={c}"))
+            .unwrap_or_default();
+        let defer_part = snapshot
+            .defer_reason
+            .map(|r| format!(" | defer={}", format_defer_reason(r)))
+            .unwrap_or_default();
         let drain_part = format_drain_target(&snapshot.drain_target)
             .map(|d| format!(" | drain={d}"))
             .unwrap_or_default();
 
         let msg = format!(
-            "STATUS [{}] RAM {ram_part}{swap_part} | Cores {}/{} | Done {}/{} (Failed {} Pruned {}) | Active {}{drain_part}",
+            "STATUS [{}] RAM {ram_part}{swap_part} | Cores {}/{} | Done {}/{} (Failed {} Pruned {}) | Active {}{contention_part}{defer_part}{drain_part}",
             pressure_badge(snapshot.pressure_band),
             snapshot.cores_used,
             snapshot.core_budget,
@@ -348,5 +362,36 @@ mod tests {
         });
         let oversub_text = String::from_utf8(oversub_ui.into_inner()).unwrap();
         assert!(oversub_text.contains("STATUS [YELLOW] RAM avail 64.0 GiB | Cores 30/16"));
+
+        let mut enriched_ui = PlainUi::with_fixed_timestamp(Vec::new(), "12:34:59");
+        let mut enriched_snap = UiSnapshot {
+            total_nodes: 10,
+            realized: 3,
+            pressure_band: PressureBand::Green,
+            mem_avail_bytes: 90 * GIB,
+            cores_used: 16,
+            core_budget: 24,
+            base_core_budget: 28,
+            cpu_contention_trim: 4,
+            non_build_busy_cores: Some(5.2),
+            user_psi_cpu_some10: Some(11.4),
+            defer_reason: Some(DeferReason::WaitingForCores),
+            elapsed_sec: 12.0,
+            ..Default::default()
+        };
+        enriched_ui.on_snapshot(&enriched_snap);
+        // Changing defer_reason must emit immediately even within heartbeat interval.
+        enriched_snap.elapsed_sec = 14.0;
+        enriched_snap.defer_reason = Some(DeferReason::QuietHostBusy);
+        enriched_ui.on_snapshot(&enriched_snap);
+
+        let enriched_text = String::from_utf8(enriched_ui.into_inner()).unwrap();
+        let enriched_lines: Vec<&str> = enriched_text.lines().collect();
+        assert_eq!(enriched_lines.len(), 2);
+        assert!(
+            enriched_lines[0].contains("contention=24/28 (-4 cpu), non-build 5.2c, user PSI 11.4%")
+        );
+        assert!(enriched_lines[0].contains("defer=waiting for cores"));
+        assert!(enriched_lines[1].contains("defer=waiting for quiet host CPU"));
     }
 }

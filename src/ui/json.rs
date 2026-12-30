@@ -63,7 +63,8 @@ impl<W: Write + Send> UiSink for JsonUi<W> {
 mod tests {
     use super::*;
     use crate::types::{
-        Accelerator, DrvPath, ModeSource, PkgKey, PressureBand, RunOutcome, ScheduleMode,
+        Accelerator, ActiveBuildSummary, DeferReason, DrvPath, GIB, ModeSource, PkgKey,
+        PressureBand, RunOutcome, ScheduleMode,
     };
 
     #[test]
@@ -124,7 +125,61 @@ mod tests {
         assert_eq!(parsed[2]["snapshot"]["pressure_band"], "green");
         assert_eq!(parsed[2]["snapshot"]["zfs_present"], false);
         assert_eq!(parsed[2]["snapshot"]["zram_used_ratio"], 0.25);
+        assert!(parsed[2]["snapshot"].get("defer_reason").is_none());
         assert_eq!(parsed[3]["kind"], "event");
         assert_eq!(parsed[3]["event"]["RunFinished"]["outcome"], "succeeded");
+    }
+
+    #[test]
+    fn json_ui_emits_enriched_snapshot_fields() {
+        let mut ui = JsonUi::with_writer(Vec::new());
+        ui.on_snapshot(&UiSnapshot {
+            total_nodes: 8,
+            realized: 3,
+            pressure_band: PressureBand::Yellow,
+            defer_reason: Some(DeferReason::HeavyCoScheduleBlocked),
+            cores_used: 16,
+            core_budget: 24,
+            base_core_budget: 28,
+            cpu_contention_trim: 4,
+            non_build_busy_cores: Some(6.25),
+            user_psi_cpu_some10: Some(14.5),
+            timestamp_unix: 1_700_000_123,
+            active_builds: vec![ActiveBuildSummary {
+                drv_path: DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-llvm-19.drv"),
+                pkg_key: PkgKey::from("llvm"),
+                mode: ScheduleMode::Parallel,
+                accelerator: Accelerator::None,
+                is_mem_heavy: true,
+                cores: 16,
+                phase: Some("buildPhase".into()),
+                elapsed_sec: 90.0,
+                remaining_sec: Some(252.0),
+                live_commit_bytes: 12 * GIB,
+                predicted_peak_bytes: 16 * GIB,
+                attempt: 1,
+            }],
+            ..Default::default()
+        });
+        ui.finish();
+
+        let text = String::from_utf8(ui.into_inner()).unwrap();
+        let line = text.lines().next().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(parsed["kind"], "snapshot");
+        assert_eq!(
+            parsed["snapshot"]["defer_reason"],
+            "heavy_co_schedule_blocked"
+        );
+        assert_eq!(parsed["snapshot"]["core_budget"], 24);
+        assert_eq!(parsed["snapshot"]["base_core_budget"], 28);
+        assert_eq!(parsed["snapshot"]["cpu_contention_trim"], 4);
+        assert_eq!(parsed["snapshot"]["non_build_busy_cores"], 6.25);
+        assert_eq!(parsed["snapshot"]["user_psi_cpu_some10"], 14.5);
+        assert_eq!(parsed["snapshot"]["timestamp_unix"], 1_700_000_123);
+        assert_eq!(
+            parsed["snapshot"]["active_builds"][0]["remaining_sec"],
+            252.0
+        );
     }
 }

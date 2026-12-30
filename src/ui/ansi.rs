@@ -2,8 +2,9 @@ use std::io::{self, Write};
 
 use crate::types::{DrainTarget, PressureBand, UiEvent, UiSink, UiSnapshot};
 use crate::ui::{
-    collect_build_badges, first_non_empty_line, format_bytes, format_drain_target, format_duration,
-    format_ram_status, format_swap_status, pressure_badge, truncate_chars,
+    collect_build_badges, first_non_empty_line, format_bytes, format_cpu_contention_status,
+    format_defer_reason, format_drain_target, format_duration, format_ram_status,
+    format_remaining_eta, format_swap_status, pressure_badge, truncate_chars,
 };
 
 const MAX_DISPLAYED_ACTIVE: usize = 8;
@@ -193,6 +194,16 @@ pub fn render_footer_lines(snapshot: &UiSnapshot, width: usize) -> Vec<String> {
         lines.push(format!("\x1b[33m{}\x1b[0m", truncate_chars(&plain, width)));
     }
 
+    if let Some(contention) = format_cpu_contention_status(snapshot) {
+        let plain = format!("  -> CPU contention: {contention}");
+        lines.push(format!("\x1b[33m{}\x1b[0m", truncate_chars(&plain, width)));
+    }
+
+    if let Some(reason) = snapshot.defer_reason {
+        let plain = format!("  -> Defer: {}", format_defer_reason(reason));
+        lines.push(format!("\x1b[33m{}\x1b[0m", truncate_chars(&plain, width)));
+    }
+
     for build in snapshot.active_builds.iter().take(MAX_DISPLAYED_ACTIVE) {
         let phase = build.phase.as_deref().unwrap_or("starting");
         let retry_tag = if build.attempt > 1 {
@@ -206,8 +217,11 @@ pub fn render_footer_lines(snapshot: &UiSnapshot, width: usize) -> Vec<String> {
         } else {
             format!("{}, {}", build.mode, badges.join(", "))
         };
+        let eta_part = format_remaining_eta(build.remaining_sec)
+            .map(|eta| format!(" ({eta})"))
+            .unwrap_or_default();
         let plain = format!(
-            "  * {} [{}] {}c{} | {} | {} | {}",
+            "  * {} [{}] {}c{} | {} | {} | {}{eta_part}",
             build.pkg_key,
             label,
             build.cores,
@@ -676,5 +690,32 @@ mod tests {
         let yellow_lines = render_footer_lines(&yellow_snap, 140);
         assert!(yellow_lines[0].contains("[YELLOW]"));
         assert!(yellow_lines[0].contains("Cores 32/16"));
+    }
+
+    #[test]
+    fn ansi_footer_renders_defer_reason_cpu_contention_and_remaining_eta() {
+        let mut snap = sample_snapshot();
+        snap.core_budget = 24;
+        snap.base_core_budget = 28;
+        snap.cpu_contention_trim = 4;
+        snap.non_build_busy_cores = Some(6.5);
+        snap.user_psi_cpu_some10 = Some(18.2);
+        snap.defer_reason = Some(crate::types::DeferReason::QuietHostBusy);
+        snap.active_builds[0].remaining_sec = Some(252.0);
+
+        let lines = render_footer_lines(&snap, 160);
+        assert_eq!(lines.len(), 5);
+        assert!(lines[1].contains("Drain: Exclusive firefox-unwrapped-135.0"));
+        assert!(
+            lines[2].contains("CPU contention: 24/28 (-4 cpu), non-build 6.5c, user PSI 18.2%")
+        );
+        assert!(lines[3].contains("Defer: waiting for quiet host CPU"));
+        assert!(lines[4].contains(
+            "python3-torch+cuda [parallel, heavy, cuda] 16c | buildPhase | 18.0 GiB | 2m22s (~4m12s left)"
+        ));
+
+        let narrow = render_footer_lines(&snap, 55);
+        assert_eq!(narrow.len(), 5);
+        assert!(narrow[4].chars().count() <= 55);
     }
 }
