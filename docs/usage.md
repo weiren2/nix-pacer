@@ -1,8 +1,8 @@
 # Usage & Configuration Guide
 
-This guide covers setting up `nix-pacer` on NixOS, configuring policies and scheduling rules, running day-to-day builds and activations, inspecting failure logs and Perfetto traces, reading learned timing/memory profiles, sharing profiles across a fleet, and diagnosing host capabilities with `nix-pacer doctor`.
+This guide covers setting up `nix-pacer` on NixOS, configuring policies, daemon priority presets, seed profiles, and scheduling rules, running day-to-day builds and live `watch` sessions, inspecting failure logs and Perfetto traces, comparing runs and replaying budgets offline, reading and rebuilding learned profiles, diagnosing host capabilities with `nix-pacer doctor`, and using generated shell completions and `nix-pacer(1)` man pages.
 
-For scheduler internals, cgroup v2 telemetry, and SQLite Schema v1 persistence, see [Architecture & Design](architecture.md). For scheduling rationale and the exact mathematical specification, see [Design Decisions & Algorithms](algorithms.md).
+For scheduler internals, cgroup v2 telemetry, state directory files, and SQLite Schema v1 persistence, see [Architecture & Design](architecture.md). For scheduling rationale and the exact mathematical specification, see [Design Decisions & Algorithms](algorithms.md).
 
 ---
 
@@ -13,12 +13,20 @@ For scheduler internals, cgroup v2 telemetry, and SQLite Schema v1 persistence, 
 - **Nix >= 2.36** with `experimental-features = nix-command flakes cgroups` and `use-cgroups = true`.
 - **Trusted user access**: your user (or `@wheel`) listed in `nix.settings.trusted-users` so `nix-daemon` honors per-worker `--cores`, `--max-jobs 1`, and `--option builders ""` flags.
 - **Linux cgroup v2 & PSI**: mounted at `/sys/fs/cgroup` with `/proc/pressure/memory` and `/proc/pressure/io` readable, plus systemd delegation and accounting on `nix-daemon.service`.
-- **Optional dedicated `nix-build.slice` & daemon deprioritization**: placing `nix-daemon.service` inside a dedicated slice with lower CPU/I/O weight and batch/idle scheduling lets interactive desktop tasks preempt builds immediately while giving `nix-pacer` isolated `nix-build.slice/io.pressure` and `system.slice/cpu.pressure` telemetry. `nix-pacer` still works cleanly without a dedicated slice.
+- **Optional dedicated `nix-build.slice` & daemon deprioritization**: placing `nix-daemon.service` inside `nix-build.slice` (`nix.slice/nix-build.slice`) with lower `CPUWeight`/`IOWeight` on the top-level `nix.slice` (the cgroup v2 sibling of `user.slice`) and batch/idle scheduling lets interactive desktop tasks preempt builds immediately while giving `nix-pacer` isolated `nix-build.slice/io.pressure` and `system.slice/cpu.pressure` telemetry. `nix-pacer` still works cleanly without a dedicated slice.
+
+Enable the built-in NixOS priority preset directly through the module (recommended):
 
 ```nix
-# Recommended NixOS isolation for responsive interactive workstations:
-# Place CPUWeight/IOWeight on top-level `nix.slice` (the cgroup v2 sibling of `user.slice`)
-# while running `nix-daemon.service` inside `nix-build.slice` (`nix.slice/nix-build.slice`).
+programs.nix-pacer = {
+  enable = true;
+  daemonPriority.enable = true;
+};
+```
+
+Equivalent manual NixOS configuration (if configuring outside `programs.nix-pacer.daemonPriority`):
+
+```nix
 systemd.slices.nix.sliceConfig = {
   CPUWeight = 20;
   IOWeight = 20;
@@ -38,7 +46,7 @@ Run `nix-pacer doctor` after installation to check all prerequisites (including 
 
 ### NixOS Module (`programs.nix-pacer`)
 
-Add `github:weiren2/nix-pacer` to your flake (tracking `main`, a release tag like `github:weiren2/nix-pacer/v0.3.0`, or `dev`) and import `nix-pacer.nixosModules.default`. Enabling `programs.nix-pacer.enable = true;` installs the `nix-pacer` package and writes `/etc/nix-pacer/policy.json`.
+Add `github:weiren2/nix-pacer` to your flake (tracking `main`, a release tag like `github:weiren2/nix-pacer/v0.4.0`, or `dev`) and import `nix-pacer.nixosModules.default`. Enabling `programs.nix-pacer.enable = true;` installs the `nix-pacer` package (along with Bash/Zsh/Fish completions and `nix-pacer(1)` man pages) and writes `/etc/nix-pacer/policy.json`.
 
 All budget fields default to `null`, letting `nix-pacer` discover host hardware and auto-scale at runtime (for example, `30/32` concurrent `green` cores, `32/32` `solo` cores, `16/32` `yellow` cores, and `min_par = 7` on a 32-thread workstation):
 
@@ -48,6 +56,21 @@ programs.nix-pacer = {
 
   # Automatically apply high-confidence learned profiles (default: true).
   autoApplyProfiles = true;
+
+  # Optional systemd slice + CPU/I/O scheduling preset for interactive workstations.
+  # Sets nix.slice CPUWeight/IOWeight, nix-build.slice, nix.daemonCPUSchedPolicy,
+  # and nix.daemonIOSchedClass via lib.mkDefault (does NOT change sandboxing, RAM caps,
+  # or CPU core pinning).
+  daemonPriority = {
+    enable = true;
+    # cpuWeight = 20;           # 1..=10000 on nix.slice (default: 20)
+    # ioWeight = 20;            # 1..=10000 on nix.slice (default: 20)
+    # cpuSchedPolicy = "batch"; # "other" | "batch" | "idle" (default: "batch")
+    # ioSchedClass = "idle";    # "none" | "rt" | "best-effort" | "idle" (default: "idle")
+  };
+
+  # Optional declarative `nix-pacer-profile-bundle/v1` paths for idempotent startup seeding.
+  # seedProfiles = [ ./fleet-profiles.json ];
 
   # Optional budget overrides. Leave unset to auto-scale from host hardware.
   # Core specs accept a positive integer (1..65535) or a percentage string ("<pct>%" in (0%, 100%]).
@@ -80,13 +103,34 @@ programs.nix-pacer = {
 };
 ```
 
+#### What `programs.nix-pacer.daemonPriority` Does (and Does Not Do)
+
+When `programs.nix-pacer.daemonPriority.enable = true`, the NixOS module configures only systemd slice placement and kernel CPU/I/O scheduling priority (all via `lib.mkDefault` so explicit host overrides win cleanly):
+
+| Option | Default | NixOS Attribute Set (`lib.mkDefault`) |
+| --- | --- | --- |
+| `daemonPriority.cpuWeight` | `20` | `systemd.slices.nix.sliceConfig.CPUWeight` (`1..=10000`) |
+| `daemonPriority.ioWeight` | `20` | `systemd.slices.nix.sliceConfig.IOWeight` (`1..=10000`) |
+| *(slice placement)* | `"nix-build.slice"` | `systemd.services.nix-daemon.serviceConfig.Slice` |
+| `daemonPriority.cpuSchedPolicy` | `"batch"` | `nix.daemonCPUSchedPolicy` (`"other"`, `"batch"`, `"idle"`) |
+| `daemonPriority.ioSchedClass` | `"idle"` | `nix.daemonIOSchedClass` (`"none"`, `"rt"`, `"best-effort"`, `"idle"`) |
+
+`CPUWeight` and `IOWeight` are placed on the top-level `nix.slice` (an immediate sibling of `user.slice` and `system.slice`, because cgroup v2 weights only arbitrate among siblings under the same parent), while `nix-daemon.service` runs inside `nix-build.slice` (`nix.slice/nix-build.slice`).
+
+> **Scope boundary:** `daemonPriority` governs **only** systemd slice placement and CPU/I/O scheduling priority. It does **NOT** alter Nix build sandboxing, apply static RAM caps (`MemoryMax`), or impose CPU pinning (`AllowedCPUs`). It is also strictly a NixOS module option and is **not** a field in `/etc/nix-pacer/policy.json`.
+
+#### Declarative Fleet Seeding (`programs.nix-pacer.seedProfiles`)
+
+`programs.nix-pacer.seedProfiles` accepts a list of profile bundle file paths (`nix-pacer-profile-bundle/v1`, e.g., a checked-in flake file or Nix store path) and emits them under `"seedProfiles"` in `/etc/nix-pacer/policy.json`. Build/activation commands (`build`, `switch`, `test`, `boot`) and `nix-pacer profile seed` import unseen or updated bundles idempotently using the `merge` strategy and persist `{ path, content_hash, seeded_at }` in `$XDG_STATE_HOME/nix-pacer/seeded.json`. Meanwhile, `nix-pacer plan` loads unseen `policy.seedProfiles` strictly read-only in memory without mutating or creating `state.db` or `seeded.json`, giving planning parity with seeded builds. Missing files, malformed JSON, or cross-architecture bundles emit warnings without aborting `plan` or builds.
+
 ### Standalone Policy JSON (`--policy`)
 
-If you run `nix-pacer` without the NixOS module (or want to test an alternate policy), pass `--policy /path/to/policy.json`. By default, `nix-pacer` loads `/etc/nix-pacer/policy.json` if present and falls back to hardware auto defaults when missing. Unknown JSON fields are rejected to catch typos early.
+If you run `nix-pacer` without the NixOS module (or want to test an alternate policy), pass `--policy /path/to/policy.json`. By default, `nix-pacer` loads `/etc/nix-pacer/policy.json` if present and falls back to hardware auto defaults when missing. Unknown JSON fields are rejected to catch typos early (`daemonPriority` belongs in NixOS configuration, not `policy.json`).
 
 ```json
 {
   "autoApplyProfiles": true,
+  "seedProfiles": ["/etc/nix-pacer/fleet-profiles.json"],
   "budgets": {
     "cores": "85%",
     "soloCores": "100%",
@@ -125,7 +169,7 @@ Every derivation is assigned one behavioral mode—resolved in strict precedence
 | --- | --- | --- |
 | `fetch` | Fast-laned with 0 compute core footprint (bounded by `fetch_cap` and build UIDs). | Fixed-output downloads, source tarballs |
 | `serial` | Runs on 1 core and can backfill immediately into free cores while larger parallel builds wait for their core floor. | Single-threaded configure/build tools, pure-Python wheel unpackers, `enableParallelBuilding = false` |
-| `parallel` | Default elastic mode. Prioritizes critical-path prerequisites, sizes concurrent batches automatically within host core floors and learned `max_useful_cores`, expands to `solo` when running alone, and fast-lanes sub-second `[lightweight]` wrappers at 0 cores (see [Design Decisions & Algorithms](algorithms.md#3-build-timing-model-critical-path-priority--batch-core-allocation)). | Compilers, browsers, kernels, C++/Rust/CMake/Meson/Cargo packages, wrapper derivations |
+| `parallel` | Default elastic mode. Prioritizes critical-path prerequisites against the live core pool, sizes concurrent batches automatically within host core floors and learned `max_useful_cores`, expands to `solo` when running alone, and fast-lanes sub-second `[lightweight]` wrappers at 0 cores (see [Design Decisions & Algorithms](algorithms.md#3-build-timing-model-critical-path-priority--batch-core-allocation)). | Compilers, browsers, kernels, C++/Rust/CMake/Meson/Cargo packages, wrapper derivations |
 | `flaky` | Caps concurrency to `safe_retry_cap(T)` (`clamp(floor(T/4), 2, 8)`) and isolates retries solo with lower concurrency. | Packages with timing-sensitive check phases |
 | `exclusive` | Drains active sibling builds first, runs alone up to the full `solo` budget, and optionally waits for a quiet CPU (`quietHost = true`). | Profile-Guided Optimization (PGO) builds such as Firefox |
 
@@ -149,7 +193,7 @@ Invalid configurations—such as `quietHost = true` on a non-`exclusive` rule, `
 
 ## 3. Day-to-Day Commands
 
-Always run `nix-pacer` as your normal user (never `sudo nix-pacer ...`). This keeps your profile database and failure logs under `$XDG_STATE_HOME/nix-pacer/` (`~/.local/state/nix-pacer/`) and preserves user Nix/SSH settings. Local `switch`, `test`, and `boot` invoke `sudo` strictly for the final activation step.
+Always run `nix-pacer` as your normal user (never `sudo nix-pacer ...`). This keeps your profile database and failure logs under `$XDG_STATE_HOME/nix-pacer/` (`~/.local/state/nix-pacer/`) and preserves user Nix/SSH settings. Local `switch`, `test`, and `boot` invoke `sudo` strictly for the final system activation step.
 
 ### Target Resolution
 
@@ -161,18 +205,27 @@ Always run `nix-pacer` as your normal user (never `sudo nix-pacer ...`). This ke
 
 ### Planning (`nix-pacer plan`)
 
-Inspect what will be fetched or built locally—including host budgets (`green`, `solo`, `min_par`, `max_jobs`), each derivation's `KIND` (`BuildKind`), resolved mode, `[lightweight]`/`[heavy]`/`[cuda]`/`[rocm]`/`[quiet]` badges, effective `MAX_C` core cap (or manual `min..max` range), `EST_WALL`, and `CRIT_PATH`—without running any builds:
+Inspect what will be fetched or built locally—without running any builds—including:
+
+- **Host budgets** (`green`, `solo`, `min_par`, `max_jobs`, and `[heavy]` RAM threshold).
+- **Closure ETA**: full simulated closure makespan (`simulate_dag`) alongside longest single-chain critical path and total 1-core CPU work (`Closure ETA : ... (critical path: ..., total 1c work: ...)`).
+- **Cache-miss attribution**: traces unbuilt leaf root causes across the DAG without diamond double-counting (`Cache-miss  : <N> root cause(s) -> <M> transitive rebuild(s)`), categorizing root causes into `prefer-local/no-substitutes`, `fixed-output`, `compiler/env-override` (`CFLAGS`/`NIX_CFLAGS_COMPILE`/`RUSTFLAGS`/`-march=`/custom `stdenv`), `local-source` (local flake/path inputs or `__impure`), `custom-builder`, and `uncached-leaf`, and listing up to 10 top root causes ranked by transitive rebuild count.
+- **Substituter verification (`--check-cache`)**: optionally probes up to 3 configured binary substituters via read-only `nix path-info --store <substituter> --json` (up to 32 leaf output paths, 10s timeout) to tag root causes `[in-cache]` vs. `[miss]` without ever failing `plan` when offline.
+- **Critical-path DAG table**: each derivation's `KIND` (`BuildKind`), resolved mode/source, `[lightweight]`/`[heavy]`/`[cuda]`/`[rocm]`/`[quiet]` badges, effective `MAX_C` core cap (or manual `min..max` range), `EST_WALL`, and `CRIT_PATH`.
 
 ```sh
 nix-pacer plan .#workstation
 
-# Preview how temporary budget overrides affect the plan
+# Also probe configured substituters for leaf cache-miss confirmation
+nix-pacer plan .#workstation --check-cache
+
+# Preview how temporary budget overrides affect the closure ETA and core caps
 nix-pacer plan .#workstation --cores 50% --solo-cores 75% -j 4
 
 # Preview scheduling without learned profiles, or include cached failures
 nix-pacer plan .#workstation --no-auto-profile --retry-failed
 
-# Machine-readable JSON output
+# Machine-readable JSON output (includes closure_eta_sec, total_work_sec, cache_miss_summary)
 nix-pacer plan .#workstation --ui json
 ```
 
@@ -180,12 +233,13 @@ nix-pacer plan .#workstation --ui json
 
 | Flag | Description |
 | --- | --- |
+| `--check-cache` | Probe configured binary caches via read-only `nix path-info` to confirm root-cause cache hits vs. misses. |
 | `--cores <SPEC>` | Override concurrent `green` core budget (integer or `"<pct>%"`). |
 | `--solo-cores <SPEC>` | Override `solo`/`exclusive` core budget (integer or `"<pct>%"`). |
 | `-j`, `--max-jobs <N>` | Override maximum concurrent Nix build jobs. |
 | `--no-auto-profile` | Disable automatic application of empirical mode and core-ceiling profiles for this plan. |
 | `--retry-failed` | Ignore cached permanent failure markers from prior runs. |
-| `--ui <auto\|ansi\|plain\|json>` | Output renderer (`auto` default; `json` prints structured plan JSON including `build_kind`, `is_lightweight`, `max_useful_cores`, `effective_max_cores`, `serial_sec`, `parallel_work_sec`, `est_wall_sec`, and `cp_sec`). |
+| `--ui <auto\|ansi\|plain\|json>` | Output renderer (`auto` default; `json` prints structured plan JSON including `closure_eta_sec`, `total_work_sec`, `cache_miss_summary`, `build_kind`, `is_lightweight`, `max_useful_cores`, `effective_max_cores`, `serial_sec`, `parallel_work_sec`, `est_wall_sec`, and `cp_sec`). |
 | `--policy <PATH>` | Alternate policy JSON path (default `/etc/nix-pacer/policy.json` if present). |
 | `--state-db <PATH>` | Alternate SQLite database path (default `$XDG_STATE_HOME/nix-pacer/state.db`). |
 | `-- <NIX_ARGS>...` | Forward extra Nix flags to evaluation and dry-run planning. |
@@ -215,6 +269,37 @@ nix-pacer switch .#workstation --cores 50% --solo-cores 75% -j 4
 ```
 
 Note that if you set `--cores` without setting `--solo-cores`, the solo budget is automatically capped to `--cores` so a lone build never silently exceeds your interactive throttle.
+
+**Live UI diagnostics (`AnsiUi`, `PlainUi`, `JsonUi`)**: While builds execute, the live footer and NDJSON snapshots surface:
+- **CPU contention trim**: `CPU contention: <budget>/<base> (-<trim> cpu), non-build <N>c, user PSI <X>%` whenever `CpuContentionController` trims cores due to sustained interactive or service CPU contention.
+- **Active deferral reason**: `Defer: <reason>` (or `defer_reason` in JSON) showing why queued derivations are currently waiting (for example `waiting for cores`, `YELLOW launch pacing`, `ZFS ARC reclaim pacing`, `heavy memory co-schedule blocked`, `draining siblings for exclusive build`, `waiting for quiet host CPU`, `draining siblings for reserved giant build`, `insufficient RAM headroom`, etc.).
+- **Phase-progress ETA**: `(~<dur> left)` (`remaining_sec` in JSON) computed from learned per-phase duration averages (`PhaseProgressProfile`) scaled to the build's assigned core count with anti-optimism bounds.
+
+### Live Monitoring (`nix-pacer watch`)
+
+Attach read-only from another terminal (or background dashboard) to an active `nix-pacer` build via `run.lock` and `$XDG_STATE_HOME/nix-pacer/live.json`:
+
+```sh
+# Attach to the currently running build (exits immediately if idle)
+nix-pacer watch
+
+# Wait for a build run to start, then stream live snapshots until completion
+nix-pacer watch --wait
+
+# Stream NDJSON snapshots at 500ms polling intervals
+nix-pacer watch --wait --interval-ms 500 --ui json
+```
+
+`nix-pacer watch` flags:
+
+| Flag | Description |
+| --- | --- |
+| `--wait` | Block until an active `nix-pacer` run starts instead of exiting immediately when idle (`Ctrl-C` exits with status `130`). |
+| `--interval-ms <MS>` | Poll interval in milliseconds (`>= 1`, default `250`). |
+| `--ui <auto\|ansi\|plain\|json>` | Renderer (`auto` default; `json` emits idle JSON or NDJSON `snapshot`/`event` lines). |
+| `--state-db <PATH>` | Alternate SQLite database path (watches `<dir-of-state-db>/live.json` and `run.lock`). |
+
+`nix-pacer watch` cross-checks `live.json`'s `pid` and `flake_ref` against the active `run.lock` so stale `live.json` files from crashed processes are ignored safely, and prints the recorded `RunFinished` outcome from `state.db` when the build finishes.
 
 ### Remote Deployment (`--target-host`)
 
@@ -276,13 +361,41 @@ Whenever a build attempt fails (whether permanently or before a retry), `nix-pac
 - **Best-effort write**: if disk space is exhausted (`ENOSPC`) or the directory cannot be written, `nix-pacer` continues cleanly and falls back to printing `nix log <drv>`.
 - **Failure-log retention**: startup maintenance automatically removes `.log` files older than **30 days** or beyond the newest **100** files.
 
+### Inspecting Failure Logs (`nix-pacer logs`)
+
+Inspect saved failure logs directly without searching `<state_dir>/logs/` manually:
+
+```sh
+# Print all failure logs from the latest run
+nix-pacer logs
+
+# Filter by package key, derivation hash/path, or log filename substring across all runs
+nix-pacer logs chromium --all --tail 80
+
+# Inspect a specific run and show only the last 50 lines per failing attempt
+nix-pacer logs --run 42 --tail 50
+```
+
+`nix-pacer logs` flags:
+
+| Flag | Description |
+| --- | --- |
+| `[TARGET]` | Optional substring filter matched against `pkg_key`, `drv_path`, or log filename. |
+| `--run <ID>` | Inspect failure logs for a specific run ID (mutually exclusive with `--latest` and `--all`). |
+| `--latest` | Explicitly select the most recent recorded run (default behavior when neither `--run` nor `--all` is given). |
+| `--all` | Search failure logs across all recorded runs. |
+| `--tail <N>` | Print only the last `N` lines of each matching log file. |
+| `--state-db <PATH>` | Alternate SQLite database path (also searches `<dir-of-state-db>/logs/`). |
+
+If `state.db` has not been created yet or a `log_path` was omitted/pruned, `nix-pacer logs` falls back to scanning `<state_dir>/logs/` directly and prints `nix log <drv>` hints when a log file has aged out.
+
 ### Active-Run GC Roots & Retention
 
 - **Durable active-run GC roots (`$XDG_STATE_HOME/nix-pacer/gcroots/`)**: During `build`, `switch`, `test`, and `boot`, `nix-pacer` holds indirect GC root symlinks (`gcroot-<pid>-<seq>`) under `<state_dir>/gcroots/` covering the evaluated top-level `.drv` (protecting all unbuilt transitive `.drv`s and `inputSrcs`), prefetched binary substitutes, realized intermediate build outputs, and the final closure through activation. Storing roots alongside `state.db` instead of `$XDG_RUNTIME_DIR` keeps detached builds protected even if an SSH session logs out without linger, and all active roots are unlinked cleanly when `nix-pacer` exits.
 - **Vanished-derivation recovery (`aborted_store_path_missing`)**: If a derivation still vanishes mid-run (for example due to manual store modification), `nix-pacer` classifies the failure as `store_path_missing`, halts scheduling with run outcome `aborted_store_path_missing` (cancelling in-flight siblings cleanly without pointless retries), and records `interrupted` in `drv_state` rather than `failed_permanent` so re-running `nix-pacer` recovers cleanly without `--retry-failed`.
 - **SQLite & stale-root startup retention**: Each new build run automatically prunes:
   - Stale dead-PID GC-root symlinks (`gcroot-<pid>-*`) left behind by crashed processes in `<state_dir>/gcroots/` (as well as legacy `$XDG_RUNTIME_DIR/nix-pacer`).
-  - Per-run time-series rows (`run_telemetry`) for runs older than **30 days** or beyond the newest **20** runs.
+  - Per-run time-series rows (`run_telemetry`) and per-run DAG sidecars (`runs/run-<id>-dag.json`) for runs older than **30 days** or beyond the newest **20** runs.
   - Raw `build_samples` older than **180 days** while always preserving at least the newest **24** samples per `pkg_key`.
 
 ---
@@ -327,7 +440,7 @@ Each trace contains:
 
 ## 6. Working with Learned Profiles (`nix-pacer profile`)
 
-As you build, `nix-pacer` continuously updates `pkg_profiles` in `state.db`. Because `autoApplyProfiles = true` by default, learned peak memory, calibrated per-core memory curves, serial/parallel build timing, empirical `max_useful_cores`, and safe mode refinements apply automatically on subsequent builds.
+As you build, `nix-pacer` continuously updates `pkg_profiles` in `state.db`. Because `autoApplyProfiles = true` by default, learned peak memory, calibrated per-core memory curves, serial/parallel build timing, empirical `max_useful_cores`, phase durations, and safe mode refinements apply automatically on subsequent builds.
 
 ### Reporting & Inspecting
 
@@ -409,6 +522,26 @@ cat fleet-profiles.json | nix-pacer profile import - --strategy merge
 | `--allow-cross-arch` | `false` | Required when importing a bundle whose `arch`/`os` (e.g. `x86_64/linux`) differs from the current host (e.g. `aarch64/linux`). |
 | `--dry-run` | `false` | Validates schema and architecture and prints exact package/sample counts without modifying SQLite. |
 
+### Seeding & Rebuilding Profiles (`profile seed`, `profile rebuild`)
+
+```sh
+# Preview declarative `programs.nix-pacer.seedProfiles` without writing state.db or seeded.json
+nix-pacer profile seed --dry-run
+
+# Apply `seedProfiles` from policy.json (or seed explicit bundle paths)
+nix-pacer profile seed
+nix-pacer profile seed ./fleet-profiles.json --policy /etc/nix-pacer/policy.json
+
+# Recompute all empirical `pkg_profiles` from existing `build_samples` in SQLite
+nix-pacer profile rebuild
+
+# Recompute a single `pkg_key`
+nix-pacer profile rebuild firefox-unwrapped
+```
+
+- **`nix-pacer profile seed [PATHS...] [--dry-run] [--policy <PATH>] [--state-db <PATH>]`**: Idempotently imports bundles using `merge` strategy (using `policy.seedProfiles` when no `[PATHS...]` are passed) and records `{ path, content_hash, seeded_at }` in `<state_dir>/seeded.json` so unchanged files are skipped on re-runs. Missing paths, invalid JSON, or cross-arch bundles emit warnings without failing. `--dry-run` neither mutates `state.db` nor creates `seeded.json`.
+- **`nix-pacer profile rebuild [PKG_KEY] [--state-db <PATH>]`**: Recomputes `pkg_profiles` inside one SQLite transaction from recorded `build_samples` (skipping `fod:*` and excluding preempted / environmental-abort samples). Useful after upgrading `nix-pacer` when aggregation heuristics change.
+
 ### Resetting Profiles (`profile reset`)
 
 Clear outdated or experimental profiles (specify exactly one selector):
@@ -443,6 +576,87 @@ nix-pacer doctor --json      # Structured JSON report including `version` and `p
 
 | Tier | Checks | Exit Behavior |
 | --- | --- | --- |
-| **Tier 1: Required** | `nix_binary`, `trusted_user`, `policy_config` (JSON/regex/XOR/CoreSpec validation for host threads), `sqlite_store` (DB readability and Schema v1 compatibility), `cgroup_v2_mount` *(Linux)* | Any failure causes non-zero exit. |
+| **Tier 1: Required** | `nix_binary`, `trusted_user`, `policy_config` (JSON/regex/XOR/CoreSpec/`seedProfiles` validation for host threads), `sqlite_store` (DB readability and Schema v1 compatibility), `cgroup_v2_mount` *(Linux)* | Any failure causes non-zero exit. |
 | **Tier 2: Recommended** | `nix_version` (`>= 2.36`), `use_cgroups` (checks both `use-cgroups = true` and `cgroups` in `experimental-features`), `cgroup_v2_delegation` (passes cleanly even when `nix-daemon` is idle and socket-activated), `psi_pressure` (`/proc/pressure/{memory,io}`), `nix_build_users` (handles `auto-allocate-uids`, single-user stores, and multi-user `nixbld` detection), `remote_builders` *(info)* | Warns by default; causes non-zero exit with `--strict`. |
-| **Tier 3: Optional / Host Capabilities** | `nix_build_slice`, `daemon_priority` (checks top-level dedicated slice / `nix-daemon` `CPUWeight` vs. `user.slice`, `Nice`, `CPUSchedulingPolicy`, and `IOWeight`; passes when deprioritized, warns with a copy-pasteable NixOS `systemd.slices.nix` / `nix-build.slice` / `daemonCPUSchedPolicy` hint when not deprioritized, and skips on non-Linux), `zfs_arcstats` *(skipped on non-ZFS hosts)*, `swap_topology` (`none`, `disk_only`, `zram_only`, `hybrid`, `+ zswap`), `psi_cpu`, `kernel_oom_journal`, `effective_cpus` (`cpuset` vs. online CPUs), `resolved_budgets` (e.g. `green=30c solo=32c yellow=16c min_par=7c max_jobs=8` on a 32-thread / 128 GiB workstation) | Informational only; never fails. |
+| **Tier 3: Optional / Host Capabilities** | `nix_build_slice`, `daemon_priority` (checks top-level dedicated slice / `nix-daemon` `CPUWeight` vs. `user.slice`, `Nice`, `CPUSchedulingPolicy`, and `IOWeight`; passes when deprioritized—such as via `programs.nix-pacer.daemonPriority.enable = true`—warns with a copy-pasteable NixOS snippet when not deprioritized, and skips on non-Linux), `zfs_arcstats` *(skipped on non-ZFS hosts)*, `swap_topology` (`none`, `disk_only`, `zram_only`, `hybrid`, `+ zswap`), `psi_cpu`, `kernel_oom_journal`, `effective_cpus` (`cpuset` vs. online CPUs), `resolved_budgets` (e.g. `green=30c solo=32c yellow=16c min_par=7c max_jobs=8` on a 32-thread / 128 GiB workstation) | Informational only; never fails. |
+
+---
+
+## 8. Run Comparison & Offline Replay (`nix-pacer run diff`, `nix-pacer replay`)
+
+### Comparing Recorded Runs (`nix-pacer run diff`)
+
+Compare two recorded runs to evaluate tuning changes, hardware upgrades, or nixpkgs updates:
+
+```sh
+# Compare run #41 against the latest recorded run
+nix-pacer run diff 41 --latest
+
+# Compare two explicit runs, showing top 10 regressions/improvements as JSON
+nix-pacer run diff 40 42 --top 10 --json
+```
+
+`nix-pacer run diff <RUN_A> [RUN_B | --latest]` flags:
+
+| Flag | Description |
+| --- | --- |
+| `<RUN_A>` | Baseline integer run ID. |
+| `[RUN_B]` | Target integer run ID (defaults to the most recent run when omitted; mutually exclusive with `--latest`). |
+| `--latest` | Explicitly compare `<RUN_A>` against the most recent recorded run. |
+| `--top <N>` | Maximum entries in each regression/improvement section (default `15`). |
+| `--json` | Emit structured `RunDiffReport` JSON. |
+| `--state-db <PATH>` | Alternate SQLite database path. |
+
+`run diff` summarizes `Makespan`, `Realized`, `Cached`, `Failed`, `Pruned`, `Concurrency (mean/peak)`, `Active cores (mean/peak)`, `Peak build RAM`, `Peak swap`, and PSI averages/peaks (`mem`, `io`, `cpu`, `user cpu`, `non-build busy cores`), followed by `Top Duration Regressions`, `Top Duration Improvements`, `Top Peak-Memory Regressions`, and `Top Peak-Memory Improvements`. When `runs/run-<id>-dag.json` or `run_telemetry` has aged out (`> 30d` or beyond newest `20` runs), `Cached`/`Pruned` display `-` and PSI rows note `pruned/empty` gracefully.
+
+### Offline What-If Simulation (`nix-pacer replay`)
+
+Replay a recorded run offline through `nix-pacer`'s discrete-event scheduler simulator (`simulate_dag`) to test alternative core budgets, job caps, memory limits, or policy files without rebuilding anything:
+
+```sh
+# Replay the latest run under 50% concurrent cores and 32 GiB simulated RAM
+nix-pacer replay --latest --cores 50% --mem-gib 32
+
+# Replay run #42 with an alternate policy JSON and emit structured JSON
+nix-pacer replay 42 --policy ./experimental-policy.json --json
+```
+
+`nix-pacer replay` flags:
+
+| Flag | Description |
+| --- | --- |
+| `[RUN_ID]` | Run ID to replay (defaults to the most recent run when omitted; mutually exclusive with `--latest`). |
+| `--latest` | Explicitly select the most recent recorded run. |
+| `--cores <SPEC>` | Override concurrent `green` core budget (`1..=65535` or `"<pct>%"`). |
+| `--solo-cores <SPEC>` | Override `solo`/`exclusive` core budget (`1..=65535` or `"<pct>%"`). |
+| `-j`, `--max-jobs <N>` | Override maximum concurrent Nix build jobs. |
+| `--mem-gib <GIB>` | Override simulated host physical RAM in GiB (finite positive float). |
+| `--policy <PATH>` | Alternate policy JSON path. |
+| `--json` | Emit structured `ReplayReport` JSON. |
+| `--state-db <PATH>` | Alternate SQLite database path. |
+
+Every replay report states its **`ReplayFidelity`**:
+- **`exact-sidecar`**: exact DAG edges and derivation metadata loaded from `<state_dir>/runs/run-<id>-dag.json` (retained 30 days / newest 20 runs).
+- **`store-drv`**: sidecar unavailable, reconstructed by parsing `/nix/store/*.drv` files directly.
+- **`flat-samples`**: `.drv` files already garbage-collected, synthesized flatly from `build_samples` (dependency edges unavailable on GC'd nodes).
+
+---
+
+## 9. Shell Completions & Man Pages (`nix-pacer(1)`)
+
+`build.rs` generates shell completions (via `clap_complete`) and manual pages (via `clap_mangen`) directly from `src/cli/def.rs` at build time:
+
+- **NixOS module & flake installs (`nix/package.nix`)**: installs completions and man pages automatically into the package output:
+  - Bash: `share/bash-completion/completions/nix-pacer.bash`
+  - Zsh: `share/zsh/site-functions/_nix-pacer`
+  - Fish: `share/fish/vendor_completions.d/nix-pacer.fish`
+  - Man pages: `share/man/man1/nix-pacer.1*` and per-subcommand pages (`nix-pacer-plan.1*`, `nix-pacer-watch.1*`, `nix-pacer-logs.1*`, `nix-pacer-run-diff.1*`, `nix-pacer-replay.1*`, `nix-pacer-profile-seed.1*`, etc.)
+
+```sh
+# Read top-level or subcommand documentation locally
+man nix-pacer
+man nix-pacer-plan
+man nix-pacer-profile-seed
+```
+
+- **Standalone release tarballs**: unpack `completions/` and `man/` from `nix-pacer-v<version>-<target>.tar.gz` into your shell's completion directory and `MANPATH` (for example `~/.local/share/bash-completion/completions/`, `~/.local/share/zsh/site-functions/`, `~/.config/fish/completions/`, and `~/.local/share/man/man1/`).

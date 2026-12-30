@@ -11,18 +11,19 @@ Orchestrating a local NixOS build closure from source is an online DAG schedulin
 1. **Malleable at launch, rigid after launch**: Nix accepts `--cores N` only when a worker starts; once spawned, a derivation keeps its core allocation until completion. Over-splitting cores at launch locks a 20-minute compile into a tiny sliver, whereas under-splitting strands cores behind serial configure/link stages.
 2. **Heterogeneous, largely unprofiled DAGs**: A single NixOS closure mixes sub-second wrapper scripts, single-threaded wheel unpackers, high-fan-out compiler prerequisites, bimodal compile-plus-LTO builds, and massive CUDA/ROCm toolchains—often encountering packages for the first time.
 3. **Delayed, bursty memory peaks & shared ZFS ARC**: Compiles allocate memory gradually after launch and spike late during LTO linking or parallel test suites, while physical RAM on ZFS hosts is shared with an uncapped Adaptive Replacement Cache (ARC) invisible to Linux `MemAvailable`.
-4. **Whole-host interference**: Unrelated desktop I/O spikes poison global `/proc/pressure/io`, and noisy sibling builds degrade Profile-Guided Optimization (PGO) binaries.
+4. **Whole-host interference**: Unrelated desktop I/O spikes poison global `/proc/pressure/io`, non-build background/interactive CPU contention competes with build threads, and noisy sibling builds degrade Profile-Guided Optimization (PGO) binaries.
 
 `nix-pacer` addresses these constraints with a closed-loop scheduler that separates behavioral modes, host-independent empirical profiles, and live hardware telemetry. Every mechanism in this specification targets a concrete failure mode:
 
 | Failure Mode | Why Naive Heuristics Fail | `nix-pacer` Mechanism | Section |
 | --- | --- | --- | --- |
 | Hardware-coupled rules & static RAM caps | Size classes (`heavy-mem`) break across laptops vs. workstations; `MemoryMax` or ARC caps waste idle RAM and trigger premature OOMs | Three orthogonal axes, live `is_mem_heavy` against host RAM $M$, and deterministic auto-budgets | [§1](#1-key-design-decisions), [§2](#2-host-capability-discovery--auto-budgets) |
-| Core fragmentation & prerequisite starvation | Greedy dispatch packs leftover 1–3c slivers; chain-only critical path ignores wide fan-out; tiny wrappers fragment compile waves | Bitset-exact downstream work priority, zero-core fast lanes, host/choke-point core floors, and stateless `plan_ready_batch` | [§3](#3-build-timing-model-critical-path-priority--batch-core-allocation) |
+| Core fragmentation, prerequisite starvation & stale ETAs | Greedy dispatch packs leftover 1–3c slivers; static pool priority misranks under throttling; unphased ETAs ignore phase progress | Live-pool bitset downstream priority, zero-core fast lanes, host/choke-point core floors, phase-progress ETAs, and stateless `plan_ready_batch` | [§3](#3-build-timing-model-critical-path-priority--batch-core-allocation) |
 | Launch-burst RAM overcommit & warm-ARC thrash | Admitting whenever `MemAvailable >= peak` ignores in-flight warmup, `zram` RAM cost, and slow ZFS ARC eviction | Unmaterialized forecast conservation, swap-aware `ram_commit`, discounted ARC credit + 9s ramp pacing, and sticky safe-tail release | [§4](#4-memory-conservation-zfs-arc-tail-phase-release--admission-control) |
-| Band flapping, desktop I/O poisoning & ZFS Yellow trap | Global I/O PSI fires on unrelated apps; raw thresholds oscillate; lower Yellow ARC credit traps ZFS hosts in Yellow | Cgroup-scoped `build_io_psi`, immediate escalation, `15s`/`20s`/`30s` dwell with RAM padding, and target-band ARC evaluation | [§5](#5-pressure-state-machine-cgroup-scoped-io-psi--hysteresis) |
+| Band flapping, desktop I/O poisoning, ZFS Yellow trap & blind preemption | Global I/O PSI fires on unrelated apps; raw thresholds oscillate; lower Yellow ARC credit traps ZFS; youngest-first preemption kills critical-path bottlenecks | Cgroup-scoped `build_io_psi`, immediate escalation, `15s`/`20s`/`30s` dwell with target-band ARC evaluation, and slack-aware victim ranking | [§5](#5-pressure-state-machine-cgroup-scoped-io-psi--hysteresis) |
 | Noisy PGO builds & `loadavg` idle stalls | Concurrent compiles distort PGO profiles; 1-minute `loadavg` decays slowly ($\approx 117\text{s}$) and inflates on D-state disk I/O | `Exclusive` drain barrier + 5-second `/proc/stat` busy ratio and CPU PSI `quietGate` | [§6](#6-fast-quiet-host-gate-quietgate) |
-| Cold-start blindness, OLS under-prediction & stale caps | Mean regression under-predicts bimodal/OOM peaks; average CPU parallelism under-bounds bimodal compile+LTO concurrency | Static `.drv` `BuildKind`, upper-envelope Theil-Sen memory fit, 2-second rolling `peak_active_cores`, and automatic re-probing | [§7](#7-static-classification-buildkind-empirical-timing--memory-regression) |
+| Cold-start blindness, OLS under-prediction & mid-run stale classifications | Mean regression under-predicts bimodal/OOM peaks; average CPU parallelism under-bounds compile+LTO concurrency; static `.drv` guesses persist mid-run | Static `.drv` `BuildKind`, upper-envelope Theil-Sen memory fit, 2-second rolling `peak_active_cores`, automatic re-probing, and mid-run `refresh_pkg_policy` | [§7](#7-static-classification-buildkind-empirical-timing--memory-regression) |
+| Interactive desktop stutter vs. harmless background cores | Static core caps starve empty builds; raw host CPU busy % throttles builds on spare non-build cores or uncontended sleep | Spare-core subtraction, slice-isolated CPU PSI corroboration, 2.5s/15s asymmetric hysteresis, and `min_par` floor clamp (`CpuContentionController`) | [§8](#8-closed-loop-cpu-contention-pacing) |
 
 ## Contents
 
@@ -35,6 +36,7 @@ Orchestrating a local NixOS build closure from source is an online DAG schedulin
 - [5. Pressure State Machine, Cgroup-Scoped I/O PSI & Hysteresis](#5-pressure-state-machine-cgroup-scoped-io-psi--hysteresis)
 - [6. Fast Quiet-Host Gate (`quietGate`)](#6-fast-quiet-host-gate-quietgate)
 - [7. Static Classification (`BuildKind`), Empirical Timing & Memory Regression](#7-static-classification-buildkind-empirical-timing--memory-regression)
+- [8. Closed-Loop CPU Contention Pacing](#8-closed-loop-cpu-contention-pacing)
 
 ## Notation Quick-Reference
 
@@ -42,7 +44,7 @@ Orchestrating a local NixOS build closure from source is an online DAG schedulin
 | --- | --- |
 | $T$, $`T_{\text{online}}`$ | Effective build CPU threads (`cpuset.cpus.effective`) and total online host CPUs. |
 | $M$ | Total host physical RAM (`MemTotal`). |
-| $`B_{\text{green}}`$, $`B_{\text{solo}}`$, $`B_{\text{yellow}}`$ | Concurrent `Green`, full `Solo`, and throttled `Yellow` core budgets ($`B_{\text{pool}}`$ denotes the active concurrent pool). |
+| $`B_{\text{green}}`$, $`B_{\text{solo}}`$, $`B_{\text{yellow}}`$ | Base concurrent `Green`, full `Solo`, and throttled `Yellow` core budgets ($`B_{\text{pool}}`$ denotes the active concurrent pool after pressure throttling and CPU contention trim). |
 | $`g_{\text{host}}(B)`$ | Host-scaled minimum parallel core floor baseline ($\mathrm{clamp}(\lfloor B/4 \rfloor, 2, 10)$ for $B \ge 4$). |
 | $`J_{\text{uid}}`$, $`J_{\max}`$ | Static build-user UID pool cap and resolved maximum concurrent job count. |
 | $`R_{\text{reserve}}(M)`$ | Host-scaled physical RAM safety reserve held unallocated during admission. |
@@ -53,6 +55,8 @@ Orchestrating a local NixOS build closure from source is an online DAG schedulin
 | $`L_{\mathrm{down}}(u, B)`$ | Downstream completion lower bound behind DAG node $u$ across a $B$-core pool ($`\max(CP_{\mathrm{down}}(u), W_{\mathrm{down}}(u)/B)`$). |
 | $`\hat{P}(c)`$ | Safety-margined predicted peak RAM of a build at $c$ cores. |
 | $`\text{IO}_{\text{eff}}`$ | Effective build I/O PSI (cgroup-scoped `nix-build.slice/io.pressure` when readable; corroborated global fallback otherwise). |
+| $`H`$, $`\mathrm{slack}_a`$ | Live DAG makespan horizon and schedule slack of running build $a$ (`update_active_slacks`). |
+| $`\tau`$, $`c_{\mathrm{non\_build\_busy}}`$, $`p_{\mathrm{corr}}`$ | Active CPU contention core trim, 5s rolling non-build busy core count, and slice-isolated corroborating CPU PSI (`CpuContentionController`). |
 
 ---
 
@@ -205,7 +209,7 @@ L_{\mathrm{down}}(u, B) &= \max\!\left(CP_{\mathrm{down}}(u),\; \frac{W_{\mathrm
 \end{aligned}
 ```
 
-Ready compute candidates are ordered by descending $`\mathrm{Priority}(u, B_{\text{green}})`$, tie-breaking by descending $\hat{d}(u)$, then lexicographically ascending `drv_path`. High-fan-out prerequisites therefore sort ahead of shallow leaves even before profiling data exists. When a build finishes mid-run, `SchedulerEngine` calls `dag.refresh_pkg_timing` across all still-unstarted (`Pending`, `Ready`, `RetryWait`) nodes of that `pkg_key` and recomputes critical paths so newly learned timing updates priority and sizing within the same run.
+Ready compute candidates are ordered dynamically against the **live concurrent pool budget** $`B_{\mathrm{pool}} = \mathrm{core\_budget}(T)`$ (`ready_compute_candidates_for(pool_cores)` and `unstarted_compute_nodes_for(pool_cores)`), descending by $`\mathrm{Priority}(u, B_{\mathrm{pool}})`$, tie-breaking by descending $\hat{d}(u)$, then lexicographically ascending `drv_path`. Evaluating $`W_{\mathrm{down}}(u) / B_{\mathrm{pool}}`$ against the live pool rather than static $`B_{\text{green}}`$ automatically re-ranks queues under `Yellow` throttling or active CPU contention trims—elevating high-fan-out prerequisites whose downstream parallel work takes proportionally longer to drain on a narrower pool. Even before profiling data exists, high-fan-out prerequisites sort ahead of shallow leaves. When a build finishes mid-run, `SchedulerEngine` calls `dag.refresh_pkg_policy` (falling back to `dag.refresh_pkg_timing`) across all still-unstarted (`Pending`, `Ready`, `RetryWait`) nodes of that `pkg_key` and recomputes critical paths so newly learned policy, heaviness, and timing update priority and sizing within the same run ([§7](#mid-run-policy-heaviness--timing-refresh)).
 
 ### Fast Lane for `Fetch` and `Lightweight` Derivations
 
@@ -253,13 +257,48 @@ When zero compute builds are active and only one compute build is ready (or the 
 
 **Why wait instead of launching immediately?** Even when enough cores are free to clear a build's minimum floor (say 8 free cores out of 30), launching a 20-minute build now locks it into 8 cores when two active builds are only 20 seconds from exiting and freeing the whole machine. Waiting 20 seconds to run at 30–32 cores saves over 10 minutes—provided the wait is bounded and overrun-safe so a misestimated sibling can never cause starvation.
 
-Every active compute build $a$ exposes a conservative remaining wall-time estimate (`ActiveBuild::estimate_remaining_sec`):
+#### Phase-Progress ETA Refinement (`PhaseProgressProfile`) & Remaining Wall Time
+
+**Why refine remaining wall time by phase?** A package with a 30-second `configurePhase` followed by a 20-minute `buildPhase` looks identical early on to a 20-minute `configurePhase` + 30-second `buildPhase` build if only total elapsed time is tracked—and once a slow build finishes `buildPhase` and enters `installPhase`, an unphased linear estimate still assumes compile work remains. Averaging historical phase durations from `build_samples` (`PhaseProgressProfile`) and scaling only non-serial phases to the launch core count $c$ tracks real progress across Nix phases while keeping conservative anti-optimism floors.
+
+At run start (and after succeeded phased completions), `build_phase_progress_profiles` averages positive durations $`\bar{d}_p`$ over the latest $W = 12$ succeeded, non-preempted, non-environmental-abort samples per `pkg_key`. When a build launches at $c$ cores with modeled wall estimate $`T(c) = \hat{d}_a`$, `scale_phase_profile` preserves strictly serial Nix phases $`\mathcal{P}_{\mathrm{serial}}`$ (`unpackPhase`, `patchPhase`, `updateAutotoolsGnuConfigScriptsPhase`, `configurePhase`, `fixupPhase`, `distPhase`, `stripPhase`, `pythonOutputDistPhase`) and scales remaining (compile/check/install) phases to match $`\hat{d}_a`$:
+
+```math
+S_{\mathrm{serial}} = \sum_{p \in \mathcal{P}_{\mathrm{serial}}} \bar{d}_p, \qquad
+S_{\mathrm{par}} = \sum_{p \notin \mathcal{P}_{\mathrm{serial}}} \bar{d}_p, \qquad
+d'_p = \begin{cases}
+  \bar{d}_p & \text{if } S_{\mathrm{par}} > 0 \;\land\; S_{\mathrm{serial}} < \hat{d}_a \;\land\; p \in \mathcal{P}_{\mathrm{serial}}, \\
+  \bar{d}_p \cdot \dfrac{\hat{d}_a - S_{\mathrm{serial}}}{S_{\mathrm{par}}} & \text{if } S_{\mathrm{par}} > 0 \;\land\; S_{\mathrm{serial}} < \hat{d}_a \;\land\; p \notin \mathcal{P}_{\mathrm{serial}}, \\
+  \bar{d}_p \cdot \dfrac{\hat{d}_a}{S_{\mathrm{serial}} + S_{\mathrm{par}}} & \text{otherwise.}
+\end{cases}
+```
+
+During execution, if an active build $a$ is not in a safe tail phase and its current phase $p^*$ (entered at elapsed time $`t_{p^*}`$) appears in its `PhaseProgressProfile` with total $`D_{\mathrm{prof}} = \max(\text{total\_profiled\_sec}, \sum_p d'_p)`$, `ActiveBuild::estimate_remaining_sec` maps canonical non-hook phases (`pre*`/`post*` hooks excluded) to an ordered stage index $\mathrm{stage}(p) \in \{0,\dots,9\}$ (`unpack`, `patch`, `configure`, `build`/`compile`, `profiling`, `check`/`test`, `install`, `fixup`/`strip`, `installCheck`, `dist`) to compute completed prior phase time $`D_{\mathrm{prior}}`$ and remaining phase-aware time $`\hat{r}_{\mathrm{phase},a}`$:
+
+```math
+\begin{aligned}
+t_{\mathrm{in}} &= \max(0,\; t_{\mathrm{elapsed},a} - t_{p^*}), \qquad
+D_{\mathrm{prior}} = \begin{cases}
+  \sum_{p \ne p^*,\, \mathrm{stage}(p) < \mathrm{stage}(p^*)} d'_p & \text{if } \mathrm{stage}(p^*) \text{ defined}, \\
+  \min\!\big(t_{p^*},\; \max(0,\; D_{\mathrm{prof}} - d'_{p^*})\big) & \text{otherwise},
+\end{cases} \\[4pt]
+\hat{r}_{\mathrm{phase},a} &= \max\!\big(0,\; d'_{p^*} - t_{\mathrm{in}}\big) + \max\!\big(0,\; D_{\mathrm{prof}} - D_{\mathrm{prior}} - d'_{p^*}\big).
+\end{aligned}
+```
+
+Every active compute build $a$ exposes a conservative remaining wall-time estimate $\hat{r}_a$ (used for UI ETAs, batch makespan scoring, active-host core-concentration waits, and live slack computation), bounded below by an anti-optimism floor ($`E = \hat{d}_a`$ when positive, else $`D_{\mathrm{prof}}`$):
 
 ```math
 \hat{r}_a = \begin{cases}
   5.0\text{s} & \text{if } \mathrm{is\_in\_safe\_tail}(a), \\
-  \max\!\big(1.0\text{s},\; \max(\hat{d}_a - t_{\text{elapsed},a},\; 0.25\,\hat{d}_a)\big) & \text{if } \hat{d}_a > 0 \;\land\; t_{\text{elapsed},a} \le \hat{d}_a, \\
-  \max\!\big(1.0\text{s},\; 0.5\,t_{\text{elapsed},a}\big) & \text{otherwise.}
+  \max\!\Big(1.0\text{s},\; \hat{r}_{\mathrm{phase},a},\; \mathrm{floor}_a(E)\Big) & \text{if matched in } \texttt{PhaseProgressProfile}, \\
+  \max\!\Big(1.0\text{s},\; \hat{d}_a - t_{\mathrm{elapsed},a},\; \mathrm{floor}_a(\hat{d}_a)\Big) & \text{if } \hat{d}_a > 0 \;\land\; t_{\mathrm{elapsed},a} \le \hat{d}_a \text{ (unphased)}, \\
+  \max\!\big(1.0\text{s},\; 0.5\,t_{\mathrm{elapsed},a}\big) & \text{otherwise,}
+\end{cases}
+\qquad
+\mathrm{floor}_a(E) = \begin{cases}
+  0.25\,E & \text{if } E > 0 \;\land\; t_{\mathrm{elapsed},a} \le E, \\
+  0.5\,t_{\mathrm{elapsed},a} & \text{otherwise.}
 \end{cases}
 ```
 
@@ -542,9 +581,24 @@ De-escalation steps down **strictly one band at a time** after continuous dwell 
 
 Exit thresholds require calm PSI (`Yellow`: $`\text{mem}_{\text{some10}} < 4`$, $`\text{mem}_{\text{full10}} < 0.5`$, $`\text{IO}_{\text{eff}} < 20`$; `Red`: $`\text{mem}_{\text{some10}} < 10`$, $`\text{mem}_{\text{full10}} < 2`$, $`\text{mem}_{\text{some60}} < 8`$, $`\text{IO}_{\text{eff}} < 35`$; `Critical`: $`\text{mem}_{\text{full10}} < 8`$) plus RAM above the band floor plus $`\Delta_{\text{pad}}`$ and swap below its release threshold (`< 0.15`/`0.35`/`0.55` disk, `< 0.50`/`0.70`/`0.85` zram—or ample RAM so cold idle swap never sticks).
 
-### Preemption & Memory Exhaustion Halt
+### Slack-Aware Preemption & Memory Exhaustion Halt
 
-- **Critical preemption**: If `Critical` persists continuously for $15\text{s}$ with $\ge 2$ active compute builds (excluding fast-lane builds) and no preemption in flight or in its $30\text{s}$ post-preemption cooldown, `select_preemption_victim` cancels and re-queues the youngest (`min elapsed_sec`, tie-broken by largest `live_commit`) non-exclusive, non-`force_solo`, non-fast-lane active build holding at least $1\text{ GiB}$ commit (falling back to largest `live_commit` if none reaches $1\text{ GiB}$). Preemption does not consume a retry attempt.
+**Why slack-aware victim selection instead of youngest-first?** When `Critical` memory pressure triggers with two or more compute builds running, always killing the youngest build can abort a critical-path compiler bottleneck that started 10 seconds after a non-critical leaf package—delaying the entire closure makespan. Computing instantaneous schedule slack across the live DAG lets `select_preemption_victim` shed high-slack side branches first while protecting zero-slack critical-path builds.
+
+- **Live schedule slack (`BuildDag::update_active_slacks`)**: On every $500\text{ms}$ system poll, `SchedulerEngine` evaluates the live makespan horizon $H$ over all running and unstarted (`Pending`, `Ready`, `RetryWait`) nodes and assigns each running build $a$ its non-negative schedule slack:
+
+```math
+H = \max\!\left(\max_{a \in \mathrm{Running}} \big(\hat{r}_a + CP_{\mathrm{down}}(a)\big),\; \max_{u \in \mathrm{Unstarted}} CP(u)\right), \qquad
+\mathrm{slack}_a = \max\!\Big(0,\; H - \big(\hat{r}_a + CP_{\mathrm{down}}(a)\big)\Big).
+```
+
+- **Critical preemption (`select_preemption_victim`)**: If `Critical` persists continuously for $15\text{s}$ with $\ge 2$ active compute builds (excluding fast-lane builds) and no preemption in flight or in its $30\text{s}$ post-preemption cooldown, `select_preemption_victim` filters eligible candidates (non-exclusive, non-`force_solo`, non-fast-lane, not already preempting). Among candidates holding `live_commit >= 1 GiB`, it selects the victim minimizing effective makespan cost:
+
+```math
+\mathrm{Cost}_{\mathrm{preempt}}(a) = \max\!\big(0,\; t_{\mathrm{elapsed},a} - \mathrm{slack}_a\big),
+```
+
+  breaking ties by ascending $`t_{\mathrm{elapsed},a}`$, descending `live_commit`, and lexicographically ascending `drv_path` (falling back to largest `live_commit`, then descending cost, if no eligible build holds $\ge 1\text{ GiB}$). Preemption does not consume a retry attempt.
 - **Memory exhaustion halt (`is_memory_exhausted`)**: When zero builds are active, launches pause if $`\text{MemAvailable} + R_{\text{arc}} < \theta_{\text{red}}`$ (on `DiskOnly`/`Hybrid` when $`s_{\text{disk}} \ge 0.90`$; on `ZramOnly` unconditionally or when $`s_{\text{zram}} \ge 0.95`$ and below $`\theta_{\text{low}}`$; on swapless hosts unconditionally).
 
 ---
@@ -570,8 +624,16 @@ Total waiting is bounded by `maxWaitSeconds` (default $180\text{s}$) so an activ
 Every `pkg_key` moves through a continuous learning lifecycle without requiring manual hints:
 
 1. **Run 1 (Cold Start)**: Static `.drv` analysis assigns a `BuildKind` with conservative initial memory, timing, and core-ceiling priors—immediately separating fast-lane wrappers, single-core wheels, standard compiles, and heavy GPU/PGO builds.
-2. **Runs 1–2 (Single-Point Learning)**: After the first build completes, `nix-pacer` anchors peak working-set commit, updates `(serial_sec, parallel_work_sec)` via contention-damped EWMA, and refreshes remaining unstarted stages of that `pkg_key` within the same run.
+2. **Runs 1–2 (Single-Point Learning)**: After the first build completes, `nix-pacer` anchors peak working-set commit, updates `(serial_sec, parallel_work_sec)` via contention-damped EWMA, and refreshes remaining unstarted stages of that `pkg_key` within the same run via `refresh_pkg_policy`.
 3. **Runs 3+ (Calibrated Profiles & Safe Optimization)**: Once observations span distinct core counts ($`c_{\max}/c_{\min} \ge 1.5`$), upper-envelope Theil-Sen fits a per-core memory slope; measured 2-second `peak_active_cores` bounds `max_useful_cores`; and asymmetric hysteresis promotes persistently serial packages while re-probing automatically if upstream parallelism improves.
+
+### Mid-Run Policy, Heaviness & Timing Refresh
+
+Whenever a build completes and updates `pkg_profiles` in SQLite (`commit_completion_and_notify`), `SchedulerEngine` invokes `BuildDag::refresh_pkg_policy` across all still-unstarted (`Pending`, `Ready`, `RetryWait`) nodes matching `pkg_key` before dispatching unblocked dependents:
+
+- **Bidirectional `is_mem_heavy` promotion & demotion**: Re-evaluates `is_mem_heavy` against live host RAM $M$ using the updated profile—demoting nodes whose cold-start `BuildKind` (`big-parallel`, `cuda`) over-predicted RAM (unlocking `Yellow` co-scheduling mid-run) and promoting `standard` nodes whose first observed sample exceeded the host's heavy threshold.
+- **`Manual` rule preservation**: Nodes governed by `ModeSource::Manual` strictly retain their pinned `mode`, `mode_source`, `quiet_host`, `manual_min_cores`/`manual_max_cores`, and `max_retries` (updating `build_kind`/`accelerator` only when mode-compatible), whereas non-manual nodes adopt updated `mode`, `mode_source`, `build_kind`, and `accelerator` classifications.
+- **`is_lightweight` & DAG recomputation**: Re-evaluates `is_lightweight` (demoting any `pkg_key` whose sample disqualified fast-lane execution while preserving existing `RetryConstraint`s), applies updated `timing` via `apply_node_timing`, and recomputes `compute_critical_paths()` if any node changed (falling back to `refresh_pkg_timing` when no node matched re-classification).
 
 ### Static Derivation Classification (`BuildKind` & `InitialProfile`)
 
@@ -706,3 +768,92 @@ At $`n_{\text{mem}} = 3`$, $\text{confidence} = 0.70$, aligning with the optimiz
 - **Linux kernels**: Collapses kernel versions across vanilla and flavored NixOS kernels (`cachyos`, `zen`, `xanmod`, `lqx`, `hardened`, `rt`, `lts`, `libre`) while preserving flavor tags and sub-derivations (`linux-cachyos-lto`, `linux-zen-modules-shrunk`), and never mangles `linux-headers`, `linux-firmware`, `linux-pam`, or `linux-api-headers`.
 - **Toolchains & semantic/structural variants**: Normalizes versioned compiler slots (`llvm`, `clang`, `lld`, `gcc`, `rustc`, `ghc`, `openjdk`, `dotnet-sdk`), preserves semantic tags (`-unwrapped`, `-lto`, `-static`, `-debug`, `-minimal`, `-bin`, `-docs`), and preserves post-version structural Nixpkgs sub-derivation suffixes (`-extracted`, `-fhs`, `-fhsenv`, `-rootfs`, `-bwrap`, `-init`, `-desktop`, `-wrapper`, `-wrapped`, including chains such as `-fhsenv-rootfs`) even when `pname` matches the parent package—and keeps unambiguous wrapper tags (`-wrapper`, `-wrapped`) separated even when `env["version"]` includes the suffix—so fast wrappers never pollute real build profiles.
 - **GPU accelerator suffix**: Appends `+cuda` or `+rocm` when GPU compute toolchains are detected, separating heavy GPU builds from CPU-only builds of the same package.
+
+---
+
+## 8. Closed-Loop CPU Contention Pacing
+
+### Why Subtract Spare Non-Build Cores and Corroborate with Slice PSI?
+
+Throttling builds whenever raw host CPU usage rises breaks two real-world cases:
+1. **Spare & `cpuset`-isolated threads**: On a 32-thread workstation with $`B_{\text{green}} = 30`$ (2 reserved OS threads), or a `cpuset`-constrained `nix-build.slice` limited to $T = 16$ of $`T_{\text{online}} = 32`$ CPUs, non-build workloads using those $`T_{\text{online}} - B_{\text{green}}`$ spare cores do not contend with builds at all.
+2. **Harmless background work vs. interactive stutter**: Low-priority background batch tasks occupying spare cores without inducing scheduler stalls (`user.slice/cpu.pressure` calm) should not cause false trims, whereas direct interactive stalls in `user.slice` demand prompt relief even when total non-build CPU utilization is modest.
+
+`CpuContentionController` (`src/control/contention.rs`) runs orthogonally to the memory/I/O `PressureBand` state machine inside `AdmissionController::update_pressure`.
+
+### Synchronized Non-Build Busy Cores & Slice-Isolated PSI Corroboration
+
+On each $500\text{ms}$ system poll, `LinuxProbe` updates two synchronized 5-second rolling estimators (`min_span = 2.0s`): host `/proc/stat` busy ratio $`r_{\text{host}}`$ (`CpuBusyWindow`) and Nix build cgroup `cpu.stat` (`usage_usec`) active cores $`c_{\text{build\_busy}}`$ (`CgroupCpuBusyWindow` over `nix-build.slice` or `nix-daemon.service`). Non-build busy cores (`compute_non_build_busy_cores`) isolate external CPU demand:
+
+```math
+c_{\mathrm{non\_build\_busy}} = \max\!\Big(0,\; \mathrm{clamp}(r_{\text{host}}, 0, 1)\cdot T_{\text{online}} - \max(0, c_{\text{build\_busy}})\Big).
+```
+
+To confirm real scheduling contention rather than harmless idle-core utilization, `CpuContentionController` computes spare non-build threads $`c_{\mathrm{spare}}`$ and excess busy cores $`c_{\mathrm{excess}}`$, alongside slice-isolated CPU PSI $`p_{\mathrm{corr}}`$ (`some.avg10` from `user.slice/cpu.pressure` $`p_{\mathrm{user}}`$, `system.slice/cpu.pressure` $`p_{\mathrm{sys}}`$ when `dedicated_build_slice` is true, and global `/proc/pressure/cpu` $`p_{\mathrm{global}}`$ strictly as fallback when slice PSI is absent or `nix-daemon` shares `system.slice`):
+
+```math
+\begin{aligned}
+c_{\mathrm{spare}} &= \max\!\big(0,\; T_{\text{online}} - B_{\text{green}}\big), \qquad
+c_{\mathrm{excess}} = \max\!\big(0,\; c_{\mathrm{non\_build\_busy}} - c_{\mathrm{spare}}\big), \\[4pt]
+p_{\mathrm{corr}} &= \begin{cases}
+  \max(p_{\mathrm{user}}, p_{\mathrm{sys}}) & \text{if } p_{\mathrm{user}}, p_{\mathrm{sys}} \text{ both present}, \\
+  \max(p_{\mathrm{user}}, p_{\mathrm{global}}) & \text{if } p_{\mathrm{user}} \text{ present, } p_{\mathrm{sys}} \text{ absent, and } \neg\text{dedicated\_build\_slice}, \\
+  p_{\mathrm{user}} & \text{if } p_{\mathrm{user}} \text{ present, } p_{\mathrm{sys}} \text{ absent, and } \text{dedicated\_build\_slice}, \\
+  p_{\mathrm{sys}} & \text{if } p_{\mathrm{user}} \text{ absent and } p_{\mathrm{sys}} \text{ present}, \\
+  p_{\mathrm{global}} \text{ (or } 0\text{)} & \text{otherwise.}
+\end{cases}
+\end{aligned}
+```
+
+### Dual-Trigger Target Trim & Floor Clamp
+
+Let $`c_{\mathrm{floor}} = \max\!\big(1,\; \min(g_{\mathrm{host}}(T),\; B_{\text{green}})\big)`$ and maximum allowable trim $`\tau_{\max} = \max(0,\; B_{\text{green}} - c_{\mathrm{floor}})`$ so CPU contention pacing can never crush the concurrent pool below the host's parallel core floor. `compute_target_trim` combines a corroborated busy-core trigger with a direct `user.slice` interactive PSI trigger:
+
+```math
+\begin{aligned}
+\theta_{\mathrm{psi}}(\tau) &= \begin{cases}
+  0.5 & \text{if } \tau > 0 \quad (\text{hold}), \\
+  2.0 & \text{if } \tau = 0 \quad (\text{engage}),
+\end{cases} \\[4pt]
+\tau_{\mathrm{excess}} &= \begin{cases}
+  \max\!\big(1,\; \mathrm{round}(c_{\mathrm{excess}})\big) & \text{if } c_{\mathrm{excess}} \ge 1.0 \;\land\; p_{\mathrm{corr}} \ge \theta_{\mathrm{psi}}(\tau), \\
+  0 & \text{otherwise},
+\end{cases} \\[4pt]
+\psi_{\mathrm{trim}}(p) &= \max\!\left(1,\; \mathrm{round}\!\left(B_{\text{green}} \cdot \mathrm{clamp}\!\left(\frac{p}{50.0},\; 0,\; 0.50\right)\right)\right), \\[4pt]
+\tau_{\mathrm{psi}} &= \begin{cases}
+  \psi_{\mathrm{trim}}(p_{\mathrm{user}}) & \text{if } p_{\mathrm{user}} \ge 5.0, \\
+  \min\!\big(\tau,\; \psi_{\mathrm{trim}}(5.0)\big) & \text{if } \tau > 0 \;\land\; 2.5 \le p_{\mathrm{user}} < 5.0, \\
+  0 & \text{otherwise},
+\end{cases} \\[4pt]
+\tau_{\mathrm{target}} &= \min\!\big(\tau_{\max},\; \max(\tau_{\mathrm{excess}},\; \tau_{\mathrm{psi}})\big).
+\end{aligned}
+```
+
+### Asymmetric Engage/Recover Hysteresis & Budget Application
+
+To absorb transient desktop bursts without oscillation while responding swiftly to sustained contention, `CpuContentionController::update` applies asymmetric dwell timers:
+
+- **Engage / escalate ($`\tau_{\mathrm{target}} > \tau`$)** after continuous dwell of $`\Delta t_{\mathrm{engage}} = 2.5\text{s}`$: jumps directly to $`\tau \leftarrow \tau_{\mathrm{target}}`$.
+- **Step-down recovery ($`\tau_{\mathrm{target}} < \tau`$)** after continuous dwell of $`\Delta t_{\mathrm{recover}} = 15.0\text{s}`$ per step: halves the remaining gap via ceiling division so build concurrency recovers smoothly without sudden re-saturation spikes:
+
+```math
+\tau \leftarrow \max\!\left(\tau_{\mathrm{target}},\; \tau - \max\!\left(1,\; \left\lceil \frac{\tau - \tau_{\mathrm{target}}}{2} \right\rceil\right)\right).
+```
+
+Finally, `AdmissionController::core_budget` and `solo_core_budget` subtract the active trim clamped safely to each band's parallel floor:
+
+```math
+\begin{aligned}
+B_{\mathrm{base}}(b) &= \begin{cases} B_{\text{green}} & b = \text{Green}, \\ B_{\text{yellow}} & \text{otherwise}, \end{cases}
+\qquad
+B_{\mathrm{solo,base}}(b) = \begin{cases} B_{\text{solo}} & b = \text{Green}, \\ B_{\text{yellow}} & \text{otherwise}, \end{cases} \\[4pt]
+c_{\mathrm{floor}}(b) &= \max\!\big(1,\; \min(g_{\mathrm{host}}(T),\; B_{\mathrm{base}}(b))\big),
+\qquad
+c_{\mathrm{floor,solo}}(b) = \max\!\big(1,\; \min(g_{\mathrm{host}}(T),\; B_{\mathrm{solo,base}}(b))\big), \\[4pt]
+\tau_{\mathrm{eff}}(b) &= \min\!\big(\tau,\; B_{\mathrm{base}}(b) - c_{\mathrm{floor}}(b)\big), \\[4pt]
+B_{\mathrm{pool}}(b) &= \max\!\big(c_{\mathrm{floor}}(b),\; B_{\mathrm{base}}(b) - \tau_{\mathrm{eff}}(b)\big), \qquad
+B_{\mathrm{solo,pool}}(b) = \max\!\big(c_{\mathrm{floor,solo}}(b),\; B_{\mathrm{solo,base}}(b) - \tau_{\mathrm{eff}}(b)\big).
+\end{aligned}
+```
+
+The applied trim (`base_core_budget`, `cpu_contention_trim`) alongside live `non_build_busy_cores` and `user_psi_cpu_some10` are emitted in `UiSnapshot`, `live.json`, and `run_telemetry` for observability across live builds, `nix-pacer watch`, `nix-pacer trace`, and `nix-pacer run diff`.
