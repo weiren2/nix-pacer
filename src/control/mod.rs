@@ -1,4 +1,5 @@
 pub mod admission;
+pub mod contention;
 pub mod drain;
 pub mod pressure;
 pub mod sizer;
@@ -8,6 +9,7 @@ pub use admission::{
     HeadroomSnapshot, LaunchCandidate, MAX_CONCURRENT_FETCHES, MAX_CONCURRENT_LIGHTWEIGHT,
     PlannedLaunch, sample_ram_commit_bytes, select_preemption_victim,
 };
+pub use contention::{CpuContentionConfig, CpuContentionController};
 pub use drain::{DEFAULT_GIANT_WAIT_SEC, DrainController, TopReadyJob};
 pub use pressure::{
     HeadroomThresholds, PressureConfig, PressureController, effective_io_psi_full_avg10,

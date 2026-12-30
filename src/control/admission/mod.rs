@@ -3,8 +3,9 @@ mod dispatch;
 mod tests;
 
 use crate::config::policy::BudgetsConfig;
+use crate::control::contention::{CpuContentionConfig, CpuContentionController};
 use crate::control::pressure::{PressureConfig, PressureController};
-use crate::control::sizer::SizerCandidate;
+use crate::control::sizer::{SizerCandidate, pool_min_parallel_cores};
 use crate::types::{
     ActiveBuild, CgroupStats, DeferReason, DrvPath, GIB, HostCapabilities, PressureBand,
     ScheduleMode, SystemSnapshot,
@@ -134,8 +135,11 @@ pub struct DispatchPlan {
 pub struct AdmissionController {
     budgets: BudgetsConfig,
     caps: HostCapabilities,
+    online_threads_override: Option<u16>,
+    last_host_threads: u16,
     config: AdmissionConfig,
     pressure: PressureController,
+    contention: CpuContentionController,
     critical_since: Option<f64>,
     preempt_in_flight: Option<DrvPath>,
     preempt_cooldown_until: Option<f64>,
@@ -163,11 +167,16 @@ impl AdmissionController {
                 dwell_critical_to_red_sec: config.dwell_critical_to_red_sec,
             },
         );
+        let contention = CpuContentionController::new(caps.dedicated_build_slice);
+        let last_host_threads = caps.host_threads;
         Self {
             budgets,
             caps,
+            online_threads_override: None,
+            last_host_threads,
             config,
             pressure,
+            contention,
             critical_since: None,
             preempt_in_flight: None,
             preempt_cooldown_until: None,
@@ -178,6 +187,17 @@ impl AdmissionController {
         }
     }
 
+    pub fn with_online_threads(mut self, online_threads: u16) -> Self {
+        self.online_threads_override = (online_threads > 0).then_some(online_threads);
+        self
+    }
+
+    pub fn with_contention_config(mut self, config: CpuContentionConfig) -> Self {
+        self.contention =
+            CpuContentionController::with_config(self.caps.dedicated_build_slice, config);
+        self
+    }
+
     pub fn capabilities(&self) -> &HostCapabilities {
         &self.caps
     }
@@ -185,6 +205,11 @@ impl AdmissionController {
     pub fn set_capabilities(&mut self, caps: HostCapabilities) {
         self.pressure
             .set_psi_mem_io_available(caps.psi_mem_io_available);
+        self.contention
+            .set_dedicated_build_slice(caps.dedicated_build_slice);
+        if caps.host_threads > 0 {
+            self.last_host_threads = caps.host_threads;
+        }
         self.caps = caps;
     }
 
@@ -196,12 +221,25 @@ impl AdmissionController {
         self.config.arc_alpha_for_band(self.band())
     }
 
-    pub fn core_budget(&self, host_threads: u16) -> u16 {
-        let t = if host_threads > 0 {
+    fn effective_host_threads(&self, host_threads: u16) -> u16 {
+        if host_threads > 0 {
             host_threads
+        } else if self.last_host_threads > 0 {
+            self.last_host_threads
         } else {
-            self.caps.host_threads
-        };
+            self.caps.host_threads.max(1)
+        }
+    }
+
+    fn resolved_online_threads(&self, host_threads: u16) -> u16 {
+        self.online_threads_override
+            .or_else(|| (self.caps.online_threads > 0).then_some(self.caps.online_threads))
+            .unwrap_or_else(|| host_threads.max(1))
+    }
+
+    /// Core budget derived solely from memory/IO `PressureBand` before CPU contention trimming.
+    pub fn base_core_budget(&self, host_threads: u16) -> u16 {
+        let t = self.effective_host_threads(host_threads);
         match self.band() {
             PressureBand::Green => self.budgets.resolved_green_cores(t),
             PressureBand::Yellow | PressureBand::Red | PressureBand::Critical => {
@@ -210,18 +248,40 @@ impl AdmissionController {
         }
     }
 
-    pub fn solo_core_budget(&self, host_threads: u16) -> u16 {
-        let t = if host_threads > 0 {
-            host_threads
-        } else {
-            self.caps.host_threads
-        };
+    fn base_solo_core_budget(&self, host_threads: u16) -> u16 {
+        let t = self.effective_host_threads(host_threads);
         match self.band() {
             PressureBand::Green => self.budgets.resolved_solo_cores(t),
             PressureBand::Yellow | PressureBand::Red | PressureBand::Critical => {
                 self.budgets.resolved_yellow_cores(t)
             }
         }
+    }
+
+    fn trim_for_host(&self, host_threads: u16) -> u16 {
+        let t = self.effective_host_threads(host_threads);
+        let base = self.base_core_budget(t);
+        let floor = pool_min_parallel_cores(t).min(base).max(1);
+        self.contention.trim_cores().min(base.saturating_sub(floor))
+    }
+
+    /// Applied CPU contention trim (cores subtracted from `base_core_budget`).
+    pub fn cpu_contention_trim(&self) -> u16 {
+        self.trim_for_host(0)
+    }
+
+    pub fn core_budget(&self, host_threads: u16) -> u16 {
+        let t = self.effective_host_threads(host_threads);
+        let base = self.base_core_budget(t);
+        let floor = pool_min_parallel_cores(t).min(base).max(1);
+        base.saturating_sub(self.trim_for_host(t)).max(floor)
+    }
+
+    pub fn solo_core_budget(&self, host_threads: u16) -> u16 {
+        let t = self.effective_host_threads(host_threads);
+        let base = self.base_solo_core_budget(t);
+        let floor = pool_min_parallel_cores(t).min(base).max(1);
+        base.saturating_sub(self.trim_for_host(t)).max(floor)
     }
 
     pub fn max_jobs(&self) -> u16 {
@@ -256,6 +316,9 @@ impl AdmissionController {
         snapshot: &SystemSnapshot,
         now_sec: f64,
     ) -> Option<(PressureBand, PressureBand)> {
+        if snapshot.host_threads > 0 {
+            self.last_host_threads = snapshot.host_threads;
+        }
         let config = &self.config;
         let changed = self.pressure.update(
             snapshot,
@@ -263,6 +326,13 @@ impl AdmissionController {
             now_sec,
         );
         self.sync_pressure_timers(now_sec);
+
+        let host_threads = self.effective_host_threads(snapshot.host_threads);
+        let online_threads = self.resolved_online_threads(host_threads);
+        let base_green = self.budgets.resolved_green_cores(host_threads);
+        self.contention
+            .update(snapshot, base_green, online_threads, host_threads, now_sec);
+
         changed
     }
 
@@ -434,9 +504,11 @@ impl AdmissionController {
 
 /// Selects the preemption victim in `Critical` state:
 /// non-exclusive, non-`force_solo`, non-fast-lane (`!is_fast_lane()`) active compute builds with
-/// `live_commit_bytes >= min_victim_bytes`, preferring smallest `elapsed_sec` (least work lost)
-/// and tie-breaking by largest `live_commit_bytes`. Falls back to largest `live_commit_bytes` if
-/// none meets `min_victim_bytes`. Never preempts when `active_compute <= 1`.
+/// `live_commit_bytes >= min_victim_bytes`, ranking eligible candidates by effective makespan cost
+/// `(elapsed_sec - slack_sec.max(0.0)).max(0.0)` ascending (high-slack jobs shed before critical-path
+/// bottlenecks), breaking ties by `elapsed_sec` ascending, then `live_commit_bytes` descending, then
+/// `drv_path` ascending. Falls back to largest `live_commit_bytes` if none meets `min_victim_bytes`.
+/// Never preempts when `active_compute <= 1`.
 pub fn select_preemption_victim(active: &[ActiveBuild], min_victim_bytes: u64) -> Option<DrvPath> {
     let active_compute = active.iter().filter(|j| !j.is_fast_lane()).count();
     if active_compute <= 1 {
@@ -461,8 +533,11 @@ pub fn select_preemption_victim(active: &[ActiveBuild], min_victim_bytes: u64) -
         heavy_enough
             .into_iter()
             .min_by(|a, b| {
-                a.elapsed_sec
-                    .total_cmp(&b.elapsed_sec)
+                effective_makespan_cost_sec(a)
+                    .total_cmp(&effective_makespan_cost_sec(b))
+                    .then_with(|| {
+                        clean_nonneg_sec(a.elapsed_sec).total_cmp(&clean_nonneg_sec(b.elapsed_sec))
+                    })
                     .then_with(|| b.live_commit_bytes.cmp(&a.live_commit_bytes))
                     .then_with(|| a.drv_path.cmp(&b.drv_path))
             })
@@ -473,9 +548,24 @@ pub fn select_preemption_victim(active: &[ActiveBuild], min_victim_bytes: u64) -
             .max_by(|a, b| {
                 a.live_commit_bytes
                     .cmp(&b.live_commit_bytes)
-                    .then_with(|| b.elapsed_sec.total_cmp(&a.elapsed_sec))
+                    .then_with(|| {
+                        effective_makespan_cost_sec(b).total_cmp(&effective_makespan_cost_sec(a))
+                    })
+                    .then_with(|| {
+                        clean_nonneg_sec(b.elapsed_sec).total_cmp(&clean_nonneg_sec(a.elapsed_sec))
+                    })
                     .then_with(|| b.drv_path.cmp(&a.drv_path))
             })
             .map(|j| j.drv_path.clone())
     }
+}
+
+fn clean_nonneg_sec(v: f64) -> f64 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+fn effective_makespan_cost_sec(build: &ActiveBuild) -> f64 {
+    let elapsed = clean_nonneg_sec(build.elapsed_sec);
+    let slack = clean_nonneg_sec(build.slack_sec);
+    (elapsed - slack).max(0.0)
 }

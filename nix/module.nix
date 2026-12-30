@@ -19,6 +19,7 @@ let
 
   u16Positive = lib.types.ints.between 1 65535;
   u8Unsigned = lib.types.ints.between 0 255;
+  weightOneToTenThousand = lib.types.ints.between 1 10000;
 
   parsePercent =
     s:
@@ -126,7 +127,7 @@ let
     };
 
   policyData = {
-    inherit (cfg) autoApplyProfiles;
+    inherit (cfg) autoApplyProfiles seedProfiles;
     budgets = filterNulls {
       inherit (cfg.budgets)
         cores
@@ -244,38 +245,94 @@ in
       default = [ ];
       description = "Ordered manual scheduling and resource override rules rendered to /etc/nix-pacer/policy.json.";
     };
+
+    daemonPriority = {
+      enable = lib.mkEnableOption "low-priority nix-daemon slice and CPU/I/O scheduling preset for interactive workstations";
+
+      cpuWeight = lib.mkOption {
+        type = weightOneToTenThousand;
+        default = 20;
+        description = "Systemd CPUWeight on nix.slice (sibling of user.slice) when daemonPriority is enabled.";
+      };
+
+      ioWeight = lib.mkOption {
+        type = weightOneToTenThousand;
+        default = 20;
+        description = "Systemd IOWeight on nix.slice when daemonPriority is enabled.";
+      };
+
+      cpuSchedPolicy = lib.mkOption {
+        type = lib.types.enum [
+          "other"
+          "batch"
+          "idle"
+        ];
+        default = "batch";
+        description = "CPU scheduling policy for nix-daemon (nix.daemonCPUSchedPolicy) when daemonPriority is enabled.";
+      };
+
+      ioSchedClass = lib.mkOption {
+        type = lib.types.enum [
+          "none"
+          "rt"
+          "best-effort"
+          "idle"
+        ];
+        default = "idle";
+        description = "I/O scheduling class for nix-daemon (nix.daemonIOSchedClass) when daemonPriority is enabled.";
+      };
+    };
+
+    seedProfiles = lib.mkOption {
+      type = lib.types.listOf lib.types.path;
+      default = [ ];
+      description = "Declarative profile bundle paths emitted into policy.json seedProfiles for idempotent startup import.";
+    };
   };
 
-  config = lib.mkIf cfg.enable {
-    assertions = [
+  config = lib.mkIf cfg.enable (
+    lib.mkMerge [
       {
-        assertion = invalidMatchRules == [ ];
-        message = "Every entry in programs.nix-pacer.rules must specify exactly one of match.pname, match.regex, or match.pkgKey.";
-      }
-      {
-        assertion = emptyEffectRules == [ ];
-        message = "Every entry in programs.nix-pacer.rules must set at least one of mode, quietHost, minCores, maxCores, or maxRetries.";
-      }
-      {
-        assertion = invalidQuietHostRules == [ ];
-        message = "programs.nix-pacer.rules entries with quietHost = true must also set mode = \"exclusive\".";
-      }
-      {
-        assertion = !(cfg.quietGate.maxCpuBusyRatio != null && cfg.quietGate.maxLoadAvg1m != null);
-        message = "programs.nix-pacer.quietGate.maxCpuBusyRatio and maxLoadAvg1m are mutually exclusive.";
-      }
-      {
-        assertion = invalidCoreBoundRules == [ ];
-        message = "programs.nix-pacer.rules has minCores > maxCores for same-unit bounds.";
-      }
-      {
-        assertion = !(sameUnitGt cfg.budgets.yellowCoreBudget cfg.budgets.cores);
-        message = "programs.nix-pacer.budgets.yellowCoreBudget cannot exceed programs.nix-pacer.budgets.cores.";
-      }
-    ];
+        assertions = [
+          {
+            assertion = invalidMatchRules == [ ];
+            message = "Every entry in programs.nix-pacer.rules must specify exactly one of match.pname, match.regex, or match.pkgKey.";
+          }
+          {
+            assertion = emptyEffectRules == [ ];
+            message = "Every entry in programs.nix-pacer.rules must set at least one of mode, quietHost, minCores, maxCores, or maxRetries.";
+          }
+          {
+            assertion = invalidQuietHostRules == [ ];
+            message = "programs.nix-pacer.rules entries with quietHost = true must also set mode = \"exclusive\".";
+          }
+          {
+            assertion = !(cfg.quietGate.maxCpuBusyRatio != null && cfg.quietGate.maxLoadAvg1m != null);
+            message = "programs.nix-pacer.quietGate.maxCpuBusyRatio and maxLoadAvg1m are mutually exclusive.";
+          }
+          {
+            assertion = invalidCoreBoundRules == [ ];
+            message = "programs.nix-pacer.rules has minCores > maxCores for same-unit bounds.";
+          }
+          {
+            assertion = !(sameUnitGt cfg.budgets.yellowCoreBudget cfg.budgets.cores);
+            message = "programs.nix-pacer.budgets.yellowCoreBudget cannot exceed programs.nix-pacer.budgets.cores.";
+          }
+        ];
 
-    environment.systemPackages = [ cfg.package ];
-    environment.etc."nix-pacer/policy.json".source =
-      jsonFormat.generate "nix-pacer-policy.json" policyData;
-  };
+        environment.systemPackages = [ cfg.package ];
+        environment.etc."nix-pacer/policy.json".source =
+          jsonFormat.generate "nix-pacer-policy.json" policyData;
+      }
+      (lib.mkIf cfg.daemonPriority.enable {
+        systemd.slices.nix.sliceConfig = {
+          CPUWeight = lib.mkDefault cfg.daemonPriority.cpuWeight;
+          IOWeight = lib.mkDefault cfg.daemonPriority.ioWeight;
+        };
+        systemd.services.nix-daemon.serviceConfig.Slice = lib.mkDefault "nix-build.slice";
+        nix.daemonCPUSchedPolicy = lib.mkDefault cfg.daemonPriority.cpuSchedPolicy;
+        nix.daemonIOSchedClass = lib.mkDefault cfg.daemonPriority.ioSchedClass;
+      })
+    ]
+  );
 }

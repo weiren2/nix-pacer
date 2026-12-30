@@ -4,6 +4,13 @@ let
   nixPacerModule = import ./module.nix { inherit self; };
   nixPacerPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.nix-pacer;
 
+  sampleSeedBundle = pkgs.writeText "seed-bundle.json" (
+    builtins.toJSON {
+      schemaVersion = "nix-pacer-profile-bundle/v1";
+      profiles = [ ];
+    }
+  );
+
   stubBaseModule = {
     options = {
       environment = {
@@ -20,6 +27,65 @@ let
             }
           );
           default = { };
+        };
+      };
+      systemd = {
+        slices = lib.mkOption {
+          type = lib.types.attrsOf (
+            lib.types.submodule {
+              options.sliceConfig = lib.mkOption {
+                type = lib.types.attrsOf (
+                  lib.types.oneOf [
+                    lib.types.int
+                    lib.types.str
+                    lib.types.bool
+                  ]
+                );
+                default = { };
+              };
+            }
+          );
+          default = { };
+        };
+        services = lib.mkOption {
+          type = lib.types.attrsOf (
+            lib.types.submodule {
+              options.serviceConfig = lib.mkOption {
+                type = lib.types.attrsOf (
+                  lib.types.oneOf [
+                    lib.types.int
+                    lib.types.str
+                    lib.types.bool
+                  ]
+                );
+                default = { };
+              };
+            }
+          );
+          default = { };
+        };
+      };
+      nix = {
+        daemonCPUSchedPolicy = lib.mkOption {
+          type = lib.types.nullOr (
+            lib.types.enum [
+              "other"
+              "batch"
+              "idle"
+            ]
+          );
+          default = null;
+        };
+        daemonIOSchedClass = lib.mkOption {
+          type = lib.types.nullOr (
+            lib.types.enum [
+              "none"
+              "rt"
+              "best-effort"
+              "idle"
+            ]
+          );
+          default = null;
         };
       };
       assertions = lib.mkOption {
@@ -49,6 +115,13 @@ let
 
   disabledEval = evalNixPacer { };
 
+  disabledWithDaemonPriorityEval = evalNixPacer {
+    programs.nix-pacer = {
+      enable = false;
+      daemonPriority.enable = true;
+    };
+  };
+
   defaultEnabledEval = evalNixPacer {
     programs.nix-pacer = {
       enable = true;
@@ -56,11 +129,46 @@ let
     };
   };
 
+  daemonPriorityEval = evalNixPacer {
+    programs.nix-pacer = {
+      enable = true;
+      package = pkgs.emptyFile;
+      daemonPriority.enable = true;
+    };
+  };
+
+  daemonPriorityCustomEval = evalNixPacer {
+    programs.nix-pacer = {
+      enable = true;
+      package = pkgs.emptyFile;
+      daemonPriority = {
+        enable = true;
+        cpuWeight = 40;
+        ioWeight = 50;
+        cpuSchedPolicy = "idle";
+        ioSchedClass = "best-effort";
+      };
+    };
+  };
+
+  daemonPriorityOverrideEval = evalNixPacer {
+    programs.nix-pacer = {
+      enable = true;
+      package = pkgs.emptyFile;
+      daemonPriority.enable = true;
+    };
+    systemd.slices.nix.sliceConfig.CPUWeight = 55;
+    systemd.services.nix-daemon.serviceConfig.Slice = "custom-nix.slice";
+    nix.daemonCPUSchedPolicy = "other";
+    nix.daemonIOSchedClass = "best-effort";
+  };
+
   customEval = evalNixPacer {
     programs.nix-pacer = {
       enable = true;
       package = pkgs.emptyFile;
       autoApplyProfiles = false;
+      seedProfiles = [ sampleSeedBundle ];
       budgets = {
         cores = "85%";
         soloCores = "100%";
@@ -232,8 +340,32 @@ let
     };
   };
 
+  badDaemonWeightZeroEval = evalNixPacer {
+    programs.nix-pacer = {
+      enable = true;
+      package = pkgs.emptyFile;
+      daemonPriority = {
+        enable = true;
+        cpuWeight = 0;
+      };
+    };
+  };
+
+  badDaemonWeightHighEval = evalNixPacer {
+    programs.nix-pacer = {
+      enable = true;
+      package = pkgs.emptyFile;
+      daemonPriority = {
+        enable = true;
+        ioWeight = 10001;
+      };
+    };
+  };
+
   failedAssertions = eval: lib.filter (a: !a.assertion) eval.config.assertions;
   typeCheckFails = eval: !(builtins.tryEval eval.config.programs.nix-pacer.budgets.cores).success;
+  daemonWeightFails =
+    field: eval: !(builtins.tryEval eval.config.programs.nix-pacer.daemonPriority.${field}).success;
 
   evalChecks = [
     {
@@ -245,12 +377,79 @@ let
       ok = !(disabledEval.config.environment.etc ? "nix-pacer/policy.json");
     }
     {
+      name = "disabled-no-daemon-priority";
+      ok =
+        !(disabledWithDaemonPriorityEval.config.systemd.slices ? nix)
+        && !(disabledWithDaemonPriorityEval.config.systemd.services ? nix-daemon)
+        && disabledWithDaemonPriorityEval.config.nix.daemonCPUSchedPolicy == null
+        && disabledWithDaemonPriorityEval.config.nix.daemonIOSchedClass == null;
+    }
+    {
       name = "default-enabled-assertions";
       ok = failedAssertions defaultEnabledEval == [ ];
     }
     {
       name = "default-enabled-package";
       ok = defaultEnabledEval.config.environment.systemPackages == [ pkgs.emptyFile ];
+    }
+    {
+      name = "default-enabled-leaves-daemon-priority-unset";
+      ok =
+        defaultEnabledEval.config.programs.nix-pacer.daemonPriority.enable == false
+        && !(defaultEnabledEval.config.systemd.slices ? nix)
+        && !(defaultEnabledEval.config.systemd.services ? nix-daemon)
+        && defaultEnabledEval.config.nix.daemonCPUSchedPolicy == null
+        && defaultEnabledEval.config.nix.daemonIOSchedClass == null;
+    }
+    {
+      name = "daemon-priority-defaults";
+      ok =
+        failedAssertions daemonPriorityEval == [ ]
+        &&
+          daemonPriorityEval.config.systemd.slices.nix.sliceConfig == {
+            CPUWeight = 20;
+            IOWeight = 20;
+          }
+        && daemonPriorityEval.config.systemd.services.nix-daemon.serviceConfig.Slice == "nix-build.slice"
+        && daemonPriorityEval.config.nix.daemonCPUSchedPolicy == "batch"
+        && daemonPriorityEval.config.nix.daemonIOSchedClass == "idle";
+    }
+    {
+      name = "daemon-priority-custom-knobs";
+      ok =
+        failedAssertions daemonPriorityCustomEval == [ ]
+        &&
+          daemonPriorityCustomEval.config.systemd.slices.nix.sliceConfig == {
+            CPUWeight = 40;
+            IOWeight = 50;
+          }
+        &&
+          daemonPriorityCustomEval.config.systemd.services.nix-daemon.serviceConfig.Slice == "nix-build.slice"
+        && daemonPriorityCustomEval.config.nix.daemonCPUSchedPolicy == "idle"
+        && daemonPriorityCustomEval.config.nix.daemonIOSchedClass == "best-effort";
+    }
+    {
+      name = "daemon-priority-mkdefault-overrideable";
+      ok =
+        failedAssertions daemonPriorityOverrideEval == [ ]
+        &&
+          daemonPriorityOverrideEval.config.systemd.slices.nix.sliceConfig == {
+            CPUWeight = 55;
+            IOWeight = 20;
+          }
+        &&
+          daemonPriorityOverrideEval.config.systemd.services.nix-daemon.serviceConfig.Slice
+          == "custom-nix.slice"
+        && daemonPriorityOverrideEval.config.nix.daemonCPUSchedPolicy == "other"
+        && daemonPriorityOverrideEval.config.nix.daemonIOSchedClass == "best-effort";
+    }
+    {
+      name = "rejects-zero-daemon-cpu-weight";
+      ok = daemonWeightFails "cpuWeight" badDaemonWeightZeroEval;
+    }
+    {
+      name = "rejects-over-10000-daemon-io-weight";
+      ok = daemonWeightFails "ioWeight" badDaemonWeightHighEval;
     }
     {
       name = "custom-enabled-assertions";
@@ -325,6 +524,7 @@ in
     pkgs.runCommand "nix-pacer-module-check" { nativeBuildInputs = [ pkgs.jq ]; } ''
       jq -e '
         .autoApplyProfiles == true and
+        .seedProfiles == [] and
         .budgets == {} and
         .quietGate == { maxWaitSeconds: 180 } and
         .retry == { defaultMaxRetries: 2 } and
@@ -332,8 +532,9 @@ in
         (has("classes") | not)
       ' ${defaultPolicyFile} > /dev/null
 
-      jq -e '
+      jq -e --arg seed "${sampleSeedBundle}" '
         .autoApplyProfiles == false and
+        .seedProfiles == [$seed] and
         .budgets == { cores: "85%", soloCores: "100%", yellowCoreBudget: "50%", maxConcurrentJobs: 8 } and
         .quietGate == { maxCpuBusyRatio: 0.2, maxCpuPsiSome10: 6.5, maxWaitSeconds: 120 } and
         .retry == { defaultMaxRetries: 3 } and

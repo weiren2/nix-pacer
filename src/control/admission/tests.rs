@@ -981,3 +981,389 @@ fn idle_host_solo_selection_commits_against_solo_cores_even_when_siblings_ready(
     assert_eq!(plan.launches[0].effective_core_footprint, 32);
     assert_eq!(plan.launches[0].reason, "solo_fits_ram_budget");
 }
+
+#[test]
+fn cpu_contention_spare_immunity_psi_corroboration_hysteresis_and_orthogonality() {
+    let mut drain = DrainController::new(QuietGateConfig::default());
+
+    // 1. Spare-core immunity on default 32T host (green=30, spare=2):
+    //    2.5 non-build busy cores -> excess_busy = 0.5 < 1.0 -> zero trim even with CPU PSI.
+    let mut ctrl = AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
+    let mut spare_snap = workstation_snapshot(80, 0, 0.0);
+    spare_snap.non_build_busy_cores = Some(2.5);
+    spare_snap.user_psi_cpu = Some(PsiMetric {
+        some_avg10: 3.5,
+        ..Default::default()
+    });
+    for t in [0.0, 2.0, 5.0] {
+        assert_eq!(ctrl.update_pressure(&spare_snap, t), None);
+        assert_eq!(ctrl.cpu_contention_trim(), 0);
+        assert_eq!(ctrl.base_core_budget(32), 30);
+        assert_eq!(ctrl.core_budget(32), 30);
+        assert_eq!(ctrl.solo_core_budget(32), 32);
+    }
+
+    // 2. with_online_threads on cpuset-constrained daemon (16 build threads on 32 online threads):
+    //    base_green=15, spare=17 -> 15 busy cores stay immune; 21 busy cores with PSI trim 4.
+    let mut cpuset_caps = workstation_caps(Some(32));
+    cpuset_caps.host_threads = 16;
+    cpuset_caps.online_threads = 0;
+    let mut cpuset_ctrl =
+        AdmissionController::new(BudgetsConfig::default(), cpuset_caps).with_online_threads(32);
+    let mut cpuset_snap = workstation_snapshot(80, 0, 0.0);
+    cpuset_snap.host_threads = 16;
+    cpuset_snap.non_build_busy_cores = Some(15.0);
+    cpuset_snap.user_psi_cpu = Some(PsiMetric {
+        some_avg10: 3.0,
+        ..Default::default()
+    });
+    cpuset_ctrl.update_pressure(&cpuset_snap, 0.0);
+    cpuset_ctrl.update_pressure(&cpuset_snap, 5.0);
+    assert_eq!(cpuset_ctrl.cpu_contention_trim(), 0);
+    assert_eq!(cpuset_ctrl.core_budget(16), 15);
+
+    cpuset_snap.non_build_busy_cores = Some(21.0); // excess = 21 - 17 = 4
+    cpuset_ctrl.update_pressure(&cpuset_snap, 6.0);
+    cpuset_ctrl.update_pressure(&cpuset_snap, 9.0);
+    assert_eq!(cpuset_ctrl.cpu_contention_trim(), 4);
+    assert_eq!(cpuset_ctrl.base_core_budget(16), 15);
+    assert_eq!(cpuset_ctrl.core_budget(16), 11);
+
+    // 3. PSI corroboration: uncorroborated 10 non-build cores must NOT trim when slice PSI is calm.
+    let mut uncorroborated = workstation_snapshot(80, 0, 0.0);
+    uncorroborated.non_build_busy_cores = Some(10.0);
+    uncorroborated.user_psi_cpu = Some(PsiMetric {
+        some_avg10: 0.2,
+        ..Default::default()
+    });
+    uncorroborated.system_psi_cpu = Some(PsiMetric {
+        some_avg10: 0.1,
+        ..Default::default()
+    });
+    uncorroborated.psi_cpu = Some(PsiMetric {
+        some_avg10: 25.0,
+        ..Default::default()
+    });
+    for t in [6.0, 9.0, 15.0] {
+        ctrl.update_pressure(&uncorroborated, t);
+        assert_eq!(ctrl.cpu_contention_trim(), 0);
+    }
+
+    // 4. Asymmetric engage (~2.5s) & recovery (~15s step-down), plus orthogonality from PressureBand
+    //    and fast-lane Fetch/Lightweight exemption.
+    let mut contended = workstation_snapshot(80, 0, 0.0);
+    contended.non_build_busy_cores = Some(10.0); // excess = 8
+    contended.user_psi_cpu = Some(PsiMetric {
+        some_avg10: 6.0,
+        ..Default::default()
+    });
+    assert_eq!(ctrl.update_pressure(&contended, 20.0), None);
+    assert_eq!(ctrl.update_pressure(&contended, 22.0), None);
+    assert_eq!(ctrl.cpu_contention_trim(), 0);
+    assert_eq!(ctrl.update_pressure(&contended, 22.5), None);
+    assert_eq!(ctrl.band(), PressureBand::Green);
+    assert_eq!(ctrl.base_core_budget(32), 30);
+    assert_eq!(ctrl.cpu_contention_trim(), 8);
+    assert_eq!(ctrl.core_budget(32), 22);
+    assert_eq!(ctrl.solo_core_budget(32), 24);
+
+    // Extreme CPU contention still leaves PressureBand::Green and admits Fetch + Lightweight!
+    let mut extreme = workstation_snapshot(80, 0, 0.0);
+    extreme.non_build_busy_cores = Some(30.0);
+    extreme.user_psi_cpu = Some(PsiMetric {
+        some_avg10: 45.0,
+        ..Default::default()
+    });
+    ctrl.update_pressure(&extreme, 23.0);
+    ctrl.update_pressure(&extreme, 26.0);
+    assert_eq!(ctrl.band(), PressureBand::Green);
+    assert_eq!(ctrl.base_core_budget(32), 30);
+    assert_eq!(ctrl.cpu_contention_trim(), 22);
+    assert_eq!(ctrl.core_budget(32), 8);
+    assert_eq!(ctrl.solo_core_budget(32), 10);
+
+    let d_fetch = drv("src-fast");
+    let d_lw = drv("lw-fast");
+    let d_big = drv("llvm-trimmed");
+    let fast_and_compute = ctrl.plan_next_launches(
+        DispatchInput {
+            ready_fetch: &[candidate(&d_fetch, ScheduleMode::Fetch, BuildKind::Fetch)],
+            ready_lightweight: &[candidate(
+                &d_lw,
+                ScheduleMode::Parallel,
+                BuildKind::Lightweight,
+            )],
+            ready_compute: &[candidate(
+                &d_big,
+                ScheduleMode::Parallel,
+                BuildKind::BigParallel,
+            )],
+            unstarted_compute: &[],
+            active: &[],
+            snapshot: &extreme,
+            auto_apply_profiles: true,
+            now_sec: 26.0,
+        },
+        &mut drain,
+    );
+    assert_eq!(fast_and_compute.launches.len(), 3);
+    assert_eq!(fast_and_compute.launches[0].drv_path, d_fetch);
+    assert_eq!(fast_and_compute.launches[1].drv_path, d_lw);
+    assert_eq!(fast_and_compute.launches[2].drv_path, d_big);
+    assert_eq!(fast_and_compute.launches[2].cores, 10);
+
+    // Return to calm: holds full trim for 15s, then steps down smoothly (22->11->5->2->1->0).
+    let calm = workstation_snapshot(80, 0, 0.0);
+    ctrl.update_pressure(&calm, 30.0);
+    ctrl.update_pressure(&calm, 44.5);
+    assert_eq!(ctrl.cpu_contention_trim(), 22);
+
+    ctrl.update_pressure(&calm, 45.0);
+    assert_eq!(ctrl.cpu_contention_trim(), 11);
+    assert_eq!(ctrl.core_budget(32), 19);
+    ctrl.update_pressure(&calm, 60.0);
+    assert_eq!(ctrl.cpu_contention_trim(), 5);
+    ctrl.update_pressure(&calm, 75.0);
+    assert_eq!(ctrl.cpu_contention_trim(), 2);
+    ctrl.update_pressure(&calm, 90.0);
+    assert_eq!(ctrl.cpu_contention_trim(), 1);
+    ctrl.update_pressure(&calm, 105.0);
+    assert_eq!(ctrl.cpu_contention_trim(), 0);
+    assert_eq!(ctrl.core_budget(32), 30);
+}
+
+#[test]
+fn cpu_contention_clamps_to_floors_and_interacts_cleanly_with_yellow_pressure() {
+    // 1. Small hosts (4T -> min_floor=2, 1T -> min_floor=1).
+    let small4 = HostCapabilities {
+        host_threads: 4,
+        mem_total_bytes: 16 * GIB,
+        psi_mem_io_available: true,
+        psi_cpu_available: true,
+        ..Default::default()
+    };
+    let mut ctrl4 = AdmissionController::new(BudgetsConfig::default(), small4);
+    let mut snap4 = workstation_snapshot(12, 0, 0.0);
+    snap4.mem.mem_total_bytes = 16 * GIB;
+    snap4.host_threads = 4;
+    snap4.non_build_busy_cores = Some(4.0);
+    snap4.user_psi_cpu = Some(PsiMetric {
+        some_avg10: 30.0,
+        ..Default::default()
+    });
+    ctrl4.update_pressure(&snap4, 0.0);
+    ctrl4.update_pressure(&snap4, 3.0);
+    assert_eq!(ctrl4.base_core_budget(4), 4);
+    assert_eq!(ctrl4.core_budget(4), 2);
+    assert_eq!(ctrl4.cpu_contention_trim(), 2);
+
+    let tiny1 = HostCapabilities {
+        host_threads: 1,
+        mem_total_bytes: 4 * GIB,
+        psi_mem_io_available: true,
+        psi_cpu_available: true,
+        ..Default::default()
+    };
+    let mut ctrl1 = AdmissionController::new(BudgetsConfig::default(), tiny1);
+    let mut snap1 = workstation_snapshot(3, 0, 0.0);
+    snap1.mem.mem_total_bytes = 4 * GIB;
+    snap1.host_threads = 1;
+    snap1.non_build_busy_cores = Some(1.0);
+    snap1.user_psi_cpu = Some(PsiMetric {
+        some_avg10: 30.0,
+        ..Default::default()
+    });
+    ctrl1.update_pressure(&snap1, 0.0);
+    ctrl1.update_pressure(&snap1, 3.0);
+    assert_eq!(ctrl1.core_budget(1), 1);
+    assert_eq!(ctrl1.solo_core_budget(1), 1);
+    assert_eq!(ctrl1.cpu_contention_trim(), 0);
+
+    // 2. Yellow + contention interaction on 32T host (Yellow base = 16, min_floor = 8).
+    let mut y_ctrl = AdmissionController::new(BudgetsConfig::default(), workstation_caps(Some(32)));
+    let mut y_snap = workstation_snapshot(80, 0, 0.0);
+    y_snap.psi_memory.some_avg10 = 12.0; // Yellow
+    y_snap.non_build_busy_cores = Some(6.0); // excess = 4
+    y_snap.user_psi_cpu = Some(PsiMetric {
+        some_avg10: 4.0,
+        ..Default::default()
+    });
+    y_ctrl.update_pressure(&y_snap, 0.0);
+    y_ctrl.update_pressure(&y_snap, 3.0);
+    assert_eq!(y_ctrl.band(), PressureBand::Yellow);
+    assert_eq!(y_ctrl.base_core_budget(32), 16);
+    assert_eq!(y_ctrl.cpu_contention_trim(), 4);
+    assert_eq!(y_ctrl.core_budget(32), 12);
+    assert_eq!(y_ctrl.solo_core_budget(32), 12);
+
+    // Extreme contention in Yellow still clamps cleanly at floor=8 (never drops below 8).
+    y_snap.non_build_busy_cores = Some(26.0); // excess = 24
+    y_ctrl.update_pressure(&y_snap, 4.0);
+    y_ctrl.update_pressure(&y_snap, 7.0);
+    assert_eq!(y_ctrl.base_core_budget(32), 16);
+    assert_eq!(y_ctrl.cpu_contention_trim(), 8);
+    assert_eq!(y_ctrl.core_budget(32), 8);
+    assert_eq!(y_ctrl.solo_core_budget(32), 8);
+
+    // Explicit low yellow_core_budget (4 < pool_min_parallel_cores(32) = 8) stays at 4.
+    let low_yellow_budgets = BudgetsConfig {
+        yellow_core_budget: Some(crate::types::CoreSpec::Absolute(4)),
+        ..Default::default()
+    };
+    let mut low_y_ctrl = AdmissionController::new(low_yellow_budgets, workstation_caps(Some(32)));
+    low_y_ctrl.update_pressure(&y_snap, 0.0);
+    low_y_ctrl.update_pressure(&y_snap, 3.0);
+    assert_eq!(low_y_ctrl.band(), PressureBand::Yellow);
+    assert_eq!(low_y_ctrl.base_core_budget(32), 4);
+    assert_eq!(low_y_ctrl.core_budget(32), 4);
+    assert_eq!(low_y_ctrl.cpu_contention_trim(), 0);
+}
+
+#[test]
+fn slack_aware_preemption_sheds_high_slack_before_critical_path_and_preserves_ties_and_guards() {
+    // 1. High-slack job (elapsed=100s, slack=85s -> makespan cost 15s) sheds BEFORE zero-slack
+    //    critical-path bottleneck (elapsed=35s, slack=0s -> makespan cost 35s).
+    let mut cp_bottleneck = active_job(ActiveJobSpec {
+        name: "llvm-critical",
+        mode: ScheduleMode::Parallel,
+        is_lightweight: false,
+        cores: 16,
+        predicted_gib: 16,
+        live_gib: 12,
+        ram_gib: 12,
+        elapsed_sec: 35.0,
+        is_mem_heavy: true,
+    });
+    cp_bottleneck.slack_sec = 0.0;
+
+    let mut side_branch = active_job(ActiveJobSpec {
+        name: "side-branch",
+        mode: ScheduleMode::Parallel,
+        is_lightweight: false,
+        cores: 8,
+        predicted_gib: 12,
+        live_gib: 8,
+        ram_gib: 8,
+        elapsed_sec: 100.0,
+        is_mem_heavy: true,
+    });
+    side_branch.slack_sec = 85.0;
+
+    let mut excl = active_job(ActiveJobSpec {
+        name: "excl-pgo",
+        mode: ScheduleMode::Exclusive,
+        is_lightweight: false,
+        cores: 16,
+        predicted_gib: 20,
+        live_gib: 16,
+        ram_gib: 16,
+        elapsed_sec: 5.0,
+        is_mem_heavy: true,
+    });
+    excl.slack_sec = 500.0;
+
+    let mut lw = active_job(ActiveJobSpec {
+        name: "lw-wrapper",
+        mode: ScheduleMode::Parallel,
+        is_lightweight: true,
+        cores: 1,
+        predicted_gib: 2,
+        live_gib: 2,
+        ram_gib: 2,
+        elapsed_sec: 1.0,
+        is_mem_heavy: false,
+    });
+    lw.slack_sec = 500.0;
+
+    let mut preempting_job = active_job(ActiveJobSpec {
+        name: "already-preempting",
+        mode: ScheduleMode::Parallel,
+        is_lightweight: false,
+        cores: 8,
+        predicted_gib: 12,
+        live_gib: 10,
+        ram_gib: 10,
+        elapsed_sec: 1.0,
+        is_mem_heavy: true,
+    });
+    preempting_job.slack_sec = 500.0;
+    preempting_job.preempting = true;
+
+    let victim = select_preemption_victim(
+        &[
+            cp_bottleneck.clone(),
+            side_branch.clone(),
+            excl,
+            lw,
+            preempting_job,
+        ],
+        GIB,
+    );
+    assert_eq!(victim, Some(side_branch.drv_path.clone()));
+
+    // 2. When two candidates both clamp to 0.0 effective makespan cost (slack >= elapsed),
+    //    tie-breaker prefers smaller elapsed_sec (least wasted work), then larger live_commit_bytes,
+    //    then ascending drv_path.
+    let mut excess_slack_long = active_job(ActiveJobSpec {
+        name: "alpha",
+        mode: ScheduleMode::Parallel,
+        is_lightweight: false,
+        cores: 8,
+        predicted_gib: 10,
+        live_gib: 10,
+        ram_gib: 10,
+        elapsed_sec: 60.0,
+        is_mem_heavy: false,
+    });
+    excess_slack_long.slack_sec = 90.0;
+
+    let mut excess_slack_short_small = active_job(ActiveJobSpec {
+        name: "zeta",
+        mode: ScheduleMode::Parallel,
+        is_lightweight: false,
+        cores: 8,
+        predicted_gib: 10,
+        live_gib: 4,
+        ram_gib: 4,
+        elapsed_sec: 20.0,
+        is_mem_heavy: false,
+    });
+    excess_slack_short_small.slack_sec = 40.0;
+
+    let mut excess_slack_short_big = active_job(ActiveJobSpec {
+        name: "mid",
+        mode: ScheduleMode::Parallel,
+        is_lightweight: false,
+        cores: 8,
+        predicted_gib: 10,
+        live_gib: 8,
+        ram_gib: 8,
+        elapsed_sec: 20.0,
+        is_mem_heavy: false,
+    });
+    excess_slack_short_big.slack_sec = 30.0;
+
+    let mut excess_slack_short_big_tie = active_job(ActiveJobSpec {
+        name: "beta",
+        mode: ScheduleMode::Parallel,
+        is_lightweight: false,
+        cores: 8,
+        predicted_gib: 10,
+        live_gib: 8,
+        ram_gib: 8,
+        elapsed_sec: 20.0,
+        is_mem_heavy: false,
+    });
+    excess_slack_short_big_tie.slack_sec = 30.0;
+
+    let tie_victim = select_preemption_victim(
+        &[
+            excess_slack_long,
+            excess_slack_short_small,
+            excess_slack_short_big,
+            excess_slack_short_big_tie.clone(),
+        ],
+        GIB,
+    );
+    assert_eq!(tie_victim, Some(excess_slack_short_big_tie.drv_path));
+}
