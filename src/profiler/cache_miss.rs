@@ -1,6 +1,6 @@
 //! Closure cache-miss root-cause attribution for `nix-pacer plan`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::time::Duration;
@@ -9,6 +9,7 @@ use tokio::process::Command;
 
 use crate::config::heuristics::detect_fod;
 use crate::nix::cli::apply_env_sanitized_nix_config;
+use crate::profiler::ReverseBuildDag;
 use crate::profiler::identity::pkg_key;
 use crate::supervisor::child::{DEFAULT_GRACE_PERIOD, TerminationKind, run_piped_command};
 use crate::types::{BuildCancel, DrvMeta, DrvPath, DryRunPlan, PkgKey, StorePath};
@@ -109,92 +110,18 @@ pub fn attribute_cache_misses(
     dry_run: &DryRunPlan,
     metas: &BTreeMap<DrvPath, DrvMeta>,
 ) -> CacheMissSummary {
-    let build_set: BTreeSet<&DrvPath> = dry_run.to_build.iter().collect();
-    if build_set.is_empty() {
+    if dry_run.to_build.is_empty() {
         return CacheMissSummary::default();
     }
 
-    let ordered: Vec<&DrvPath> = build_set.iter().copied().collect();
-    let idx_of: HashMap<&DrvPath, usize> =
-        ordered.iter().enumerate().map(|(i, &d)| (d, i)).collect();
-    let n = ordered.len();
-
-    let mut in_deg = vec![0usize; n];
-    let mut deps_in_build: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
-
-    for (i, &drv) in ordered.iter().enumerate() {
-        if let Some(meta) = metas.get(drv) {
-            for dep in meta.input_drvs.keys() {
-                if let Some(&dep_idx) = idx_of.get(dep) {
-                    deps_in_build[i].push(dep_idx);
-                    dependents[dep_idx].push(i);
-                    in_deg[i] += 1;
-                }
-            }
-        }
-    }
-
-    let leaf_indices: Vec<usize> = (0..n).filter(|&i| in_deg[i] == 0).collect();
-    let leaf_count = leaf_indices.len();
-    let words = leaf_count.div_ceil(64).max(1);
-
-    let mut leaf_slot: Vec<Option<usize>> = vec![None; n];
-    let mut reach_bits: Vec<Vec<u64>> = vec![vec![0u64; words]; n];
-    for (slot, &node_idx) in leaf_indices.iter().enumerate() {
-        leaf_slot[node_idx] = Some(slot);
-        reach_bits[node_idx][slot / 64] |= 1u64 << (slot % 64);
-    }
-
-    // Kahn topological sweep propagating root-cause reachability down to transitive dependents.
-    let mut queue: Vec<usize> = leaf_indices.clone();
-    let mut cursor = 0usize;
-    while cursor < queue.len() {
-        let u = queue[cursor];
-        cursor += 1;
-        for &v in &dependents[u] {
-            let (left, right) = if u < v {
-                let (a, b) = reach_bits.split_at_mut(v);
-                (&a[u], &mut b[0])
-            } else {
-                let (a, b) = reach_bits.split_at_mut(u);
-                (&b[0], &mut a[v])
-            };
-            for (dst, &src) in right.iter_mut().zip(left.iter()) {
-                *dst |= src;
-            }
-            in_deg[v] -= 1;
-            if in_deg[v] == 0 {
-                queue.push(v);
-            }
-        }
-    }
-
-    let mut leaf_downstream_counts = vec![0usize; leaf_count];
-    for (node_idx, bits) in reach_bits.iter().enumerate() {
-        if leaf_slot[node_idx].is_some() {
-            continue;
-        }
-        for (word_idx, &word) in bits.iter().enumerate() {
-            let mut w = word;
-            let base = word_idx * 64;
-            while w != 0 {
-                let tz = w.trailing_zeros() as usize;
-                let slot = base + tz;
-                if slot < leaf_count {
-                    leaf_downstream_counts[slot] += 1;
-                }
-                w &= w - 1;
-            }
-        }
-    }
-
-    let mut root_causes = Vec::with_capacity(leaf_count);
+    let rev = ReverseBuildDag::build(&dry_run.to_build, metas);
+    let leaf_counts = rev.leaf_downstream_counts();
+    let total_to_build = rev.nodes.len();
+    let mut root_causes = Vec::with_capacity(leaf_counts.len());
     let mut breakdown_map: BTreeMap<CacheMissReason, (usize, usize)> = BTreeMap::new();
 
-    for (slot, &node_idx) in leaf_indices.iter().enumerate() {
-        let drv = ordered[node_idx];
-        let downstream = leaf_downstream_counts[slot];
+    for (node_idx, downstream) in leaf_counts {
+        let drv = rev.nodes[node_idx];
         let (key, reason, detail, out_path) = match metas.get(drv) {
             Some(meta) => {
                 let (reason, detail) = classify_leaf_reason(meta);
@@ -253,9 +180,9 @@ pub fn attribute_cache_misses(
     });
 
     CacheMissSummary {
-        total_to_build: n,
+        total_to_build,
         root_miss_count: root_causes.len(),
-        transitive_rebuild_count: n.saturating_sub(root_causes.len()),
+        transitive_rebuild_count: total_to_build.saturating_sub(root_causes.len()),
         reason_breakdown,
         root_causes,
         probe: None,
@@ -271,13 +198,12 @@ fn classify_leaf_reason(meta: &DrvMeta) -> (CacheMissReason, String) {
         let t = v.trim();
         t.is_empty() || t == "0" || t.eq_ignore_ascii_case("false")
     });
-    if prefer_local || allow_subs_false {
-        let detail = match (prefer_local, allow_subs_false) {
-            (true, true) => "preferLocalBuild=1, allowSubstitutes=false",
-            (true, false) => "preferLocalBuild=1",
-            (false, true) => "allowSubstitutes=false",
-            (false, false) => unreachable!(),
-        };
+    if let Some(detail) = match (prefer_local, allow_subs_false) {
+        (true, true) => Some("preferLocalBuild=1, allowSubstitutes=false"),
+        (true, false) => Some("preferLocalBuild=1"),
+        (false, true) => Some("allowSubstitutes=false"),
+        (false, false) => None,
+    } {
         return (
             CacheMissReason::PreferLocalOrNoSubstitute,
             detail.to_owned(),

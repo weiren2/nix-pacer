@@ -7,28 +7,28 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::matcher::{PolicyMatcher, profile_disqualifies_lightweight};
+use crate::config::matcher::PolicyMatcher;
 use crate::config::policy::PolicyConfig;
-use crate::control::admission::{
-    AdmissionController, DispatchInput, LaunchCandidate, PlannedLaunch,
-};
+use crate::control::admission::{AdmissionController, PlannedLaunch};
 use crate::control::drain::DrainController;
-use crate::control::sizer::{
-    SizerCandidate, effective_admit_mem_bytes, min_parallel_cores, pool_min_parallel_cores,
-    resolve_core_bounds,
-};
-use crate::dag::graph::{BuildDag, DagNode};
+use crate::dag::graph::BuildDag;
 use crate::nix::aterm::parse_drv_file;
 use crate::profiler::aggregator::{estimate_sample_timing, predict_mem_bytes};
 use crate::profiler::identity::pkg_key;
+use crate::profiler::representative_samples_by_drv;
 use crate::profiler::run_diff::{RunSummary, summarize_run};
 use crate::scheduler::classify::{classify_to_dag_spec, resolve_node_timing};
+use crate::scheduler::dispatch_common::{
+    ActiveBuildInit, DrainBarrierInput, EffectiveCores, build_active_build_record,
+    collect_ready_dispatch_candidates, compute_effective_cores, resolve_host_mem_total,
+    update_drain_barrier_for,
+};
 use crate::store::{Store, run_dag_sidecar_path};
 use crate::types::{
     Accelerator, ActiveBuild, BuildKind, BuildMetrics, BuildSample, BuildTiming, DeferReason,
-    DetectedFlags, DrainTarget, DrvMeta, DrvPath, DryRunPlan, GIB, HostCapabilities, MemInfo,
-    ModeSource, NodeState, PkgKey, PkgProfile, PressureBand, PsiMetric, RunRecord,
-    RunTelemetrySample, SAFE_TAIL_MIN_HELD_RAM_BYTES, ScheduleMode, SwapInfo, SystemSnapshot,
+    DetectedFlags, DrvMeta, DrvPath, DryRunPlan, GIB, HostCapabilities, MemInfo, ModeSource,
+    NodeState, PkgKey, PkgProfile, PressureBand, PsiMetric, RunRecord, RunTelemetrySample,
+    SAFE_TAIL_MIN_HELD_RAM_BYTES, ScheduleMode, SwapInfo, SystemSnapshot,
 };
 use crate::ui::{format_bytes, format_duration};
 
@@ -143,35 +143,55 @@ pub fn reconstruct_replay_scenario(
         .collect();
     let sample_overrides = build_sample_overrides(&samples, &profiles);
 
-    if let Some(dir) = state_dir
-        && let Ok(Some(sidecar)) = load_run_dag_sidecar(dir, run.run_id)
-        && sidecar.run_id == run.run_id
-        && sidecar
-            .dry_run
-            .to_build
-            .iter()
-            .all(|d| sidecar.metas.contains_key(d))
-    {
-        return Ok(ReplayScenario {
-            run,
-            samples,
-            telemetry,
-            profiles,
-            top_drv: sidecar.top_drv,
-            dry_run: sidecar.dry_run,
-            metas: sidecar.metas,
-            sample_overrides,
-            fidelity: ReplayFidelity::ExactSidecar,
-            fidelity_note: "exact DAG edges and derivation metadata loaded from run sidecar"
-                .to_owned(),
-        });
+    let mut sidecar_warning: Option<String> = None;
+    if let Some(dir) = state_dir {
+        match load_run_dag_sidecar(dir, run.run_id) {
+            Ok(Some(sidecar)) => {
+                if sidecar.run_id == run.run_id
+                    && sidecar
+                        .dry_run
+                        .to_build
+                        .iter()
+                        .all(|d| sidecar.metas.contains_key(d))
+                {
+                    return Ok(ReplayScenario {
+                        run,
+                        samples,
+                        telemetry,
+                        profiles,
+                        top_drv: sidecar.top_drv,
+                        dry_run: sidecar.dry_run,
+                        metas: sidecar.metas,
+                        sample_overrides,
+                        fidelity: ReplayFidelity::ExactSidecar,
+                        fidelity_note:
+                            "exact DAG edges and derivation metadata loaded from run sidecar"
+                                .to_owned(),
+                    });
+                }
+                sidecar_warning = Some(format!(
+                    "DAG sidecar for run #{} was incomplete or mismatched; falling back",
+                    run.run_id
+                ));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                sidecar_warning = Some(format!("sidecar warning: {err:#}; falling back"));
+            }
+        }
     }
 
     if samples.is_empty() {
-        bail!(
-            "cannot replay run #{}: no DAG sidecar and no recorded build samples",
-            run.run_id
-        );
+        match sidecar_warning {
+            Some(warn) => bail!(
+                "cannot replay run #{}: {warn}, and no recorded build samples",
+                run.run_id
+            ),
+            None => bail!(
+                "cannot replay run #{}: no DAG sidecar and no recorded build samples",
+                run.run_id
+            ),
+        }
     }
 
     let rep_samples = representative_samples_by_drv(&samples);
@@ -191,25 +211,27 @@ pub fn reconstruct_replay_scenario(
         }
     }
 
+    let sidecar_note = sidecar_warning.as_deref().unwrap_or("sidecar unavailable");
     let (fidelity, fidelity_note) = if synthesized_count == 0 {
         (
             ReplayFidelity::StoreDrvParsed,
             format!(
-                "reconstructed DAG from {parsed_count} /nix/store/*.drv file(s) (sidecar unavailable)"
+                "reconstructed DAG from {parsed_count} /nix/store/*.drv file(s) ({sidecar_note})"
             ),
         )
     } else if parsed_count > 0 {
         (
             ReplayFidelity::FlatSamples,
             format!(
-                "partial DAG: {parsed_count} .drv file(s) parsed from /nix/store, {synthesized_count} synthesized from build_samples (dependencies missing on GC'd nodes)"
+                "partial DAG: {parsed_count} .drv file(s) parsed from /nix/store, {synthesized_count} synthesized from build_samples (dependencies missing on GC'd nodes; {sidecar_note})"
             ),
         )
     } else {
+        let missing_note = sidecar_warning.as_deref().unwrap_or("sidecar missing");
         (
             ReplayFidelity::FlatSamples,
             format!(
-                "flat dependency-less DAG reconstructed from {synthesized_count} build_samples (sidecar missing and .drv files GC'd)"
+                "flat dependency-less DAG reconstructed from {synthesized_count} build_samples ({missing_note} and .drv files GC'd)"
             ),
         )
     };
@@ -241,27 +263,6 @@ fn ordered_unique_sample_drvs(samples: &[BuildSample]) -> Vec<DrvPath> {
     for s in samples {
         if seen.insert(s.drv_path.clone()) {
             out.push(s.drv_path.clone());
-        }
-    }
-    out
-}
-
-fn representative_samples_by_drv(samples: &[BuildSample]) -> BTreeMap<DrvPath, &BuildSample> {
-    let mut grouped: BTreeMap<&DrvPath, Vec<&BuildSample>> = BTreeMap::new();
-    for s in samples {
-        grouped.entry(&s.drv_path).or_default().push(s);
-    }
-    let mut out = BTreeMap::new();
-    for (drv, list) in grouped {
-        let chosen = list
-            .iter()
-            .copied()
-            .rev()
-            .find(|s| s.succeeded && !s.preempted)
-            .or_else(|| list.iter().copied().rev().find(|s| !s.preempted))
-            .or_else(|| list.last().copied());
-        if let Some(rep) = chosen {
-            out.insert(drv.clone(), rep);
         }
     }
     out
@@ -441,6 +442,38 @@ impl SimActiveJob {
     }
 }
 
+struct SimState<'a> {
+    dag: BuildDag,
+    admission: AdmissionController,
+    drain: DrainController,
+    caps: &'a HostCapabilities,
+    profiles: &'a BTreeMap<PkgKey, PkgProfile>,
+    sample_overrides: &'a BTreeMap<DrvPath, SampleReplayModel>,
+    auto_apply_profiles: bool,
+    host_threads: u16,
+    green_cores: u16,
+    solo_cores: u16,
+    max_jobs: u16,
+    critical_path_sec: f64,
+    total_work_sec: f64,
+    idle_snap: SystemSnapshot,
+    idle_avail_bytes: u64,
+    reserve_bytes: u64,
+    snapshot: SystemSnapshot,
+    active_sim: BTreeMap<DrvPath, SimActiveJob>,
+    preempt_counts: BTreeMap<DrvPath, u8>,
+    pressure_transitions: Vec<PressureTransition>,
+    t: f64,
+    total_job_sec: f64,
+    total_core_sec: f64,
+    total_budget_core_sec: f64,
+    peak_jobs: u16,
+    peak_cores_used: u16,
+    peak_ram_bytes: u64,
+    preemptions: usize,
+    idle_wait_steps: usize,
+}
+
 pub fn simulate_dag(input: SimulationInput<'_>) -> Result<SimulationResult> {
     let threads = input.caps.host_threads.max(1);
     input
@@ -453,27 +486,55 @@ pub fn simulate_dag(input: SimulationInput<'_>) -> Result<SimulationResult> {
     let max_jobs = input.policy.budgets.resolved_max_jobs(input.caps);
 
     if input.dry_run.to_build.is_empty() {
-        return Ok(SimulationResult {
-            makespan_sec: 0.0,
-            critical_path_sec: 0.0,
-            total_work_sec: 0.0,
-            total_nodes: 0,
-            realized_nodes: 0,
-            green_cores,
-            solo_cores,
-            max_jobs,
-            mean_concurrency: 0.0,
-            peak_jobs: 0,
-            mean_cores_used: 0.0,
-            peak_cores_used: 0,
-            core_utilization: 0.0,
-            peak_ram_bytes: 0,
-            preemptions: 0,
-            pressure_transitions: Vec::new(),
-            final_pressure_band: PressureBand::Green,
-        });
+        return Ok(empty_simulation_result(green_cores, solo_cores, max_jobs));
     }
 
+    let mut sim = init_sim_state(&input, threads, green_cores, solo_cores, max_jobs)?;
+    loop {
+        step_finished_jobs(&mut sim)?;
+        refresh_pressure_and_preempt(&mut sim);
+        let last_defer = if !sim.dag.is_complete() {
+            dispatch_sim_step(&mut sim)?
+        } else {
+            None
+        };
+        if !advance_sim_clock(&mut sim, last_defer)? {
+            break;
+        }
+    }
+
+    Ok(finalize_sim_result(sim))
+}
+
+fn empty_simulation_result(green_cores: u16, solo_cores: u16, max_jobs: u16) -> SimulationResult {
+    SimulationResult {
+        makespan_sec: 0.0,
+        critical_path_sec: 0.0,
+        total_work_sec: 0.0,
+        total_nodes: 0,
+        realized_nodes: 0,
+        green_cores,
+        solo_cores,
+        max_jobs,
+        mean_concurrency: 0.0,
+        peak_jobs: 0,
+        mean_cores_used: 0.0,
+        peak_cores_used: 0,
+        core_utilization: 0.0,
+        peak_ram_bytes: 0,
+        preemptions: 0,
+        pressure_transitions: Vec::new(),
+        final_pressure_band: PressureBand::Green,
+    }
+}
+
+fn init_sim_state<'a>(
+    input: &'a SimulationInput<'a>,
+    host_threads: u16,
+    green_cores: u16,
+    solo_cores: u16,
+    max_jobs: u16,
+) -> Result<SimState<'a>> {
     let matcher =
         PolicyMatcher::new(input.policy).context("failed to compile policy matcher for replay")?;
     let mut specs = BTreeMap::new();
@@ -502,7 +563,7 @@ pub fn simulate_dag(input: SimulationInput<'_>) -> Result<SimulationResult> {
         specs.insert(drv.clone(), spec);
     }
 
-    let mut dag = BuildDag::new(
+    let dag = BuildDag::new(
         &input.dry_run.to_build,
         input.metas,
         specs,
@@ -526,9 +587,9 @@ pub fn simulate_dag(input: SimulationInput<'_>) -> Result<SimulationResult> {
         .filter(|v| v.is_finite() && *v > 0.0)
         .sum();
 
-    let mut admission = AdmissionController::new(input.policy.budgets.clone(), input.caps.clone())
+    let admission = AdmissionController::new(input.policy.budgets.clone(), input.caps.clone())
         .with_online_threads(input.caps.effective_online_threads());
-    let mut drain = DrainController::new(input.policy.quiet_gate.clone());
+    let drain = DrainController::new(input.policy.quiet_gate.clone());
 
     let mem_total = if input.caps.mem_total_bytes > 0 {
         input.caps.mem_total_bytes
@@ -542,38 +603,61 @@ pub fn simulate_dag(input: SimulationInput<'_>) -> Result<SimulationResult> {
         ..Default::default()
     }
     .reserve_bytes();
+    let snapshot = idle_snap.clone();
 
-    let mut snapshot = idle_snap.clone();
-    let mut active_sim: BTreeMap<DrvPath, SimActiveJob> = BTreeMap::new();
-    let mut preempt_counts: BTreeMap<DrvPath, u8> = BTreeMap::new();
-    let mut pressure_transitions: Vec<PressureTransition> = Vec::new();
-    let mut t = 0.0_f64;
-    let mut total_job_sec = 0.0_f64;
-    let mut total_core_sec = 0.0_f64;
-    let mut total_budget_core_sec = 0.0_f64;
-    let mut peak_jobs = 0_u16;
-    let mut peak_cores_used = 0_u16;
-    let mut peak_ram_bytes = 0_u64;
-    let mut preemptions = 0_usize;
-    let mut idle_wait_steps = 0_usize;
+    Ok(SimState {
+        dag,
+        admission,
+        drain,
+        caps: input.caps,
+        profiles: input.profiles,
+        sample_overrides: input.sample_overrides,
+        auto_apply_profiles: input.policy.auto_apply_profiles,
+        host_threads,
+        green_cores,
+        solo_cores,
+        max_jobs,
+        critical_path_sec,
+        total_work_sec,
+        idle_snap,
+        idle_avail_bytes,
+        reserve_bytes,
+        snapshot,
+        active_sim: BTreeMap::new(),
+        preempt_counts: BTreeMap::new(),
+        pressure_transitions: Vec::new(),
+        t: 0.0,
+        total_job_sec: 0.0,
+        total_core_sec: 0.0,
+        total_budget_core_sec: 0.0,
+        peak_jobs: 0,
+        peak_cores_used: 0,
+        peak_ram_bytes: 0,
+        preemptions: 0,
+        idle_wait_steps: 0,
+    })
+}
 
-    loop {
-        let finished_drvs: Vec<DrvPath> = active_sim
-            .iter()
-            .filter(|(_, job)| job.finish_sec <= t + 1e-9)
-            .map(|(drv, _)| drv.clone())
-            .collect();
-        for drv in finished_drvs {
-            if let Some(job) = active_sim.remove(&drv) {
-                let cores = dag
-                    .node(&drv)
-                    .and_then(|n| match &n.state {
-                        NodeState::Running(a) => Some(a.assigned_cores),
-                        _ => None,
-                    })
-                    .unwrap_or(1);
-                let attempts = dag.node(&drv).map_or(1, |n| n.next_attempt());
-                dag.mark_realized(
+fn step_finished_jobs(sim: &mut SimState<'_>) -> Result<()> {
+    let finished_drvs: Vec<DrvPath> = sim
+        .active_sim
+        .iter()
+        .filter(|(_, job)| job.finish_sec <= sim.t + 1e-9)
+        .map(|(drv, _)| drv.clone())
+        .collect();
+    for drv in finished_drvs {
+        if let Some(job) = sim.active_sim.remove(&drv) {
+            let cores = sim
+                .dag
+                .node(&drv)
+                .and_then(|n| match &n.state {
+                    NodeState::Running(a) => Some(a.assigned_cores),
+                    _ => None,
+                })
+                .unwrap_or(1);
+            let attempts = sim.dag.node(&drv).map_or(1, |n| n.next_attempt());
+            sim.dag
+                .mark_realized(
                     &drv,
                     BuildMetrics {
                         wall_sec: job.dur_sec,
@@ -584,198 +668,177 @@ pub fn simulate_dag(input: SimulationInput<'_>) -> Result<SimulationResult> {
                     },
                 )
                 .context("failed to realize simulated DAG node")?;
-            }
         }
+    }
+    Ok(())
+}
 
-        sync_active_telemetry(&mut dag, &active_sim, &snapshot, t);
-        let used_ram = update_sim_snapshot(
-            &mut snapshot,
-            &idle_snap,
-            &active_sim,
-            idle_avail_bytes,
-            reserve_bytes,
-            input.caps.psi_mem_io_available,
-            t,
-        );
-        peak_ram_bytes = peak_ram_bytes.max(used_ram);
+fn refresh_sim_snapshot_and_pressure(sim: &mut SimState<'_>) {
+    let used_ram = update_sim_snapshot(
+        &mut sim.snapshot,
+        &sim.idle_snap,
+        &sim.active_sim,
+        sim.idle_avail_bytes,
+        sim.reserve_bytes,
+        sim.caps.psi_mem_io_available,
+        sim.t,
+    );
+    sim.peak_ram_bytes = sim.peak_ram_bytes.max(used_ram);
+    if let Some((from, to)) = sim.admission.update_pressure(&sim.snapshot, sim.t) {
+        sim.pressure_transitions.push(PressureTransition {
+            time_sec: sim.t,
+            from,
+            to,
+        });
+    }
+}
 
-        if let Some((from, to)) = admission.update_pressure(&snapshot, t) {
-            pressure_transitions.push(PressureTransition {
-                time_sec: t,
-                from,
-                to,
-            });
-        }
+fn refresh_pressure_and_preempt(sim: &mut SimState<'_>) {
+    sync_active_telemetry(&mut sim.dag, &sim.active_sim, &sim.snapshot, sim.t);
+    refresh_sim_snapshot_and_pressure(sim);
 
-        dag.update_active_slacks();
-        let active_vec: Vec<ActiveBuild> = dag.active_builds().into_iter().cloned().collect();
-        if let Some(victim_drv) = admission.check_preemption(&active_vec, t)
-            && preempt_counts.get(&victim_drv).copied().unwrap_or(0) < SIM_MAX_PREEMPTIONS_PER_DRV
-        {
-            *preempt_counts.entry(victim_drv.clone()).or_insert(0) += 1;
-            let _ = dag.mark_preempted(&victim_drv);
-            admission.on_preemption_complete(&victim_drv, t);
-            active_sim.remove(&victim_drv);
-            preemptions += 1;
+    sim.dag.update_active_slacks();
+    let active_vec: Vec<ActiveBuild> = sim.dag.active_builds().into_iter().cloned().collect();
+    if let Some(victim_drv) = sim.admission.check_preemption(&active_vec, sim.t)
+        && sim.preempt_counts.get(&victim_drv).copied().unwrap_or(0) < SIM_MAX_PREEMPTIONS_PER_DRV
+    {
+        *sim.preempt_counts.entry(victim_drv.clone()).or_insert(0) += 1;
+        let _ = sim.dag.mark_preempted(&victim_drv);
+        sim.admission.on_preemption_complete(&victim_drv, sim.t);
+        sim.active_sim.remove(&victim_drv);
+        sim.preemptions += 1;
+        refresh_sim_snapshot_and_pressure(sim);
+    }
+}
 
-            let used_after = update_sim_snapshot(
-                &mut snapshot,
-                &idle_snap,
-                &active_sim,
-                idle_avail_bytes,
-                reserve_bytes,
-                input.caps.psi_mem_io_available,
-                t,
-            );
-            peak_ram_bytes = peak_ram_bytes.max(used_after);
-            if let Some((from, to)) = admission.update_pressure(&snapshot, t) {
-                pressure_transitions.push(PressureTransition {
-                    time_sec: t,
-                    from,
-                    to,
-                });
-            }
-        }
+fn advance_sim_clock(sim: &mut SimState<'_>, last_defer: Option<DeferReason>) -> Result<bool> {
+    let used_after_launch = update_sim_snapshot(
+        &mut sim.snapshot,
+        &sim.idle_snap,
+        &sim.active_sim,
+        sim.idle_avail_bytes,
+        sim.reserve_bytes,
+        sim.caps.psi_mem_io_available,
+        sim.t,
+    );
+    sim.peak_ram_bytes = sim.peak_ram_bytes.max(used_after_launch);
 
-        let last_defer = if !dag.is_complete() {
-            sim_dispatch_step(SimDispatchArgs {
-                dag: &mut dag,
-                admission: &mut admission,
-                drain: &mut drain,
-                active_sim: &mut active_sim,
-                profiles: input.profiles,
-                sample_overrides: input.sample_overrides,
-                caps: input.caps,
-                snapshot: &snapshot,
-                auto_apply_profiles: input.policy.auto_apply_profiles,
-                host_threads: threads,
-                mem_total,
-                now_sec: t,
-            })?
-        } else {
-            None
-        };
+    let active_refs = sim.dag.active_builds();
+    let active_total = active_refs.len().min(usize::from(u16::MAX)) as u16;
+    let EffectiveCores {
+        cores_used,
+        core_budget: effective_budget,
+    } = compute_effective_cores(active_refs, &sim.admission, sim.host_threads);
 
-        let used_after_launch = update_sim_snapshot(
-            &mut snapshot,
-            &idle_snap,
-            &active_sim,
-            idle_avail_bytes,
-            reserve_bytes,
-            input.caps.psi_mem_io_available,
-            t,
-        );
-        peak_ram_bytes = peak_ram_bytes.max(used_after_launch);
+    sim.peak_jobs = sim.peak_jobs.max(active_total);
+    sim.peak_cores_used = sim.peak_cores_used.max(cores_used);
 
-        let active_after: Vec<ActiveBuild> = dag.active_builds().into_iter().cloned().collect();
-        let active_total = active_after.len().min(usize::from(u16::MAX)) as u16;
-        let cores_used: u16 = active_after
-            .iter()
-            .map(|a| u32::from(a.active_core_footprint()))
-            .sum::<u32>()
-            .min(u32::from(u16::MAX)) as u16;
-        let active_compute = active_after.iter().filter(|a| !a.is_fast_lane()).count();
-        let green_budget = admission.core_budget(threads);
-        let solo_budget = admission.solo_core_budget(threads);
-        let effective_budget = if active_compute == 1 && cores_used > green_budget {
-            solo_budget
-        } else {
-            green_budget
-        };
-
-        peak_jobs = peak_jobs.max(active_total);
-        peak_cores_used = peak_cores_used.max(cores_used);
-
-        if dag.is_complete() {
-            break;
-        }
-
-        let min_finish = active_sim
-            .values()
-            .map(|j| j.finish_sec)
-            .fold(f64::INFINITY, f64::min);
-
-        let next_warmup = active_sim
-            .values()
-            .filter_map(|j| {
-                let ramp = (j.dur_sec * 0.5).clamp(0.05, SIM_WARMUP_SEC);
-                let boundary = j.started_sec + ramp;
-                (boundary > t + 1e-6).then_some(boundary)
-            })
-            .fold(f64::INFINITY, f64::min);
-
-        let potential_peak_ram: u64 = active_sim
-            .values()
-            .map(|j| j.actual_peak_bytes)
-            .fold(0u64, u64::saturating_add);
-        let under_mem_pressure = admission.band() != PressureBand::Green
-            || (input.caps.psi_mem_io_available
-                && idle_avail_bytes.saturating_sub(potential_peak_ram) < reserve_bytes);
-
-        let timer_driven_defer = matches!(
-            last_defer,
-            Some(
-                DeferReason::YellowPacing
-                    | DeferReason::ArcRampPacing
-                    | DeferReason::PressureRed
-                    | DeferReason::PressureCritical
-                    | DeferReason::QuietHostBusy
-                    | DeferReason::MemHeadroomInsufficient
-                    | DeferReason::ReservedGiantDraining
-            )
-        );
-
-        let next_t = if active_sim.is_empty() {
-            if idle_wait_steps >= SIM_MAX_IDLE_WAIT_STEPS {
-                bail!("simulation stalled at {t:.1}s with defer_reason={last_defer:?}");
-            }
-            idle_wait_steps += 1;
-            t + 1.0
-        } else {
-            idle_wait_steps = 0;
-            let mut candidate = min_finish.min(next_warmup);
-            if timer_driven_defer || under_mem_pressure {
-                candidate = candidate.min(t + 1.0);
-            }
-            candidate
-        }
-        .max(t + 1e-6);
-
-        let dt = next_t - t;
-        total_job_sec += dt * f64::from(active_total);
-        total_core_sec += dt * f64::from(cores_used);
-        total_budget_core_sec += dt * f64::from(effective_budget.max(1));
-        t = next_t;
+    if sim.dag.is_complete() {
+        return Ok(false);
     }
 
-    let stats = dag.stats();
-    let mean_concurrency = if t > 0.0 { total_job_sec / t } else { 0.0 };
-    let mean_cores_used = if t > 0.0 { total_core_sec / t } else { 0.0 };
-    let core_utilization = if total_budget_core_sec > 0.0 {
-        total_core_sec / total_budget_core_sec
+    let min_finish = sim
+        .active_sim
+        .values()
+        .map(|j| j.finish_sec)
+        .fold(f64::INFINITY, f64::min);
+
+    let next_warmup = sim
+        .active_sim
+        .values()
+        .filter_map(|j| {
+            let ramp = (j.dur_sec * 0.5).clamp(0.05, SIM_WARMUP_SEC);
+            let boundary = j.started_sec + ramp;
+            (boundary > sim.t + 1e-6).then_some(boundary)
+        })
+        .fold(f64::INFINITY, f64::min);
+
+    let potential_peak_ram: u64 = sim
+        .active_sim
+        .values()
+        .map(|j| j.actual_peak_bytes)
+        .fold(0u64, u64::saturating_add);
+    let under_mem_pressure = sim.admission.band() != PressureBand::Green
+        || (sim.caps.psi_mem_io_available
+            && sim.idle_avail_bytes.saturating_sub(potential_peak_ram) < sim.reserve_bytes);
+
+    let timer_driven_defer = matches!(
+        last_defer,
+        Some(
+            DeferReason::YellowPacing
+                | DeferReason::ArcRampPacing
+                | DeferReason::PressureRed
+                | DeferReason::PressureCritical
+                | DeferReason::QuietHostBusy
+                | DeferReason::MemHeadroomInsufficient
+                | DeferReason::ReservedGiantDraining
+        )
+    );
+
+    let next_t = if sim.active_sim.is_empty() {
+        if sim.idle_wait_steps >= SIM_MAX_IDLE_WAIT_STEPS {
+            bail!(
+                "simulation stalled at {:.1}s with defer_reason={last_defer:?}",
+                sim.t
+            );
+        }
+        sim.idle_wait_steps += 1;
+        sim.t + 1.0
+    } else {
+        sim.idle_wait_steps = 0;
+        let mut candidate = min_finish.min(next_warmup);
+        if timer_driven_defer || under_mem_pressure {
+            candidate = candidate.min(sim.t + 1.0);
+        }
+        candidate
+    }
+    .max(sim.t + 1e-6);
+
+    let dt = next_t - sim.t;
+    sim.total_job_sec += dt * f64::from(active_total);
+    sim.total_core_sec += dt * f64::from(cores_used);
+    sim.total_budget_core_sec += dt * f64::from(effective_budget.max(1));
+    sim.t = next_t;
+    Ok(true)
+}
+
+fn finalize_sim_result(sim: SimState<'_>) -> SimulationResult {
+    let stats = sim.dag.stats();
+    let mean_concurrency = if sim.t > 0.0 {
+        sim.total_job_sec / sim.t
+    } else {
+        0.0
+    };
+    let mean_cores_used = if sim.t > 0.0 {
+        sim.total_core_sec / sim.t
+    } else {
+        0.0
+    };
+    let core_utilization = if sim.total_budget_core_sec > 0.0 {
+        sim.total_core_sec / sim.total_budget_core_sec
     } else {
         0.0
     };
 
-    Ok(SimulationResult {
-        makespan_sec: t,
-        critical_path_sec,
-        total_work_sec,
+    SimulationResult {
+        makespan_sec: sim.t,
+        critical_path_sec: sim.critical_path_sec,
+        total_work_sec: sim.total_work_sec,
         total_nodes: stats.total,
         realized_nodes: stats.realized,
-        green_cores,
-        solo_cores,
-        max_jobs,
+        green_cores: sim.green_cores,
+        solo_cores: sim.solo_cores,
+        max_jobs: sim.max_jobs,
         mean_concurrency,
-        peak_jobs,
+        peak_jobs: sim.peak_jobs,
         mean_cores_used,
-        peak_cores_used,
+        peak_cores_used: sim.peak_cores_used,
         core_utilization,
-        peak_ram_bytes,
-        preemptions,
-        pressure_transitions,
-        final_pressure_band: admission.band(),
-    })
+        peak_ram_bytes: sim.peak_ram_bytes,
+        preemptions: sim.preemptions,
+        pressure_transitions: sim.pressure_transitions,
+        final_pressure_band: sim.admission.band(),
+    }
 }
 
 fn build_idle_snapshot(
@@ -900,128 +963,44 @@ fn update_sim_snapshot(
     used_ram
 }
 
-struct SimDispatchArgs<'a> {
-    dag: &'a mut BuildDag,
-    admission: &'a mut AdmissionController,
-    drain: &'a mut DrainController,
-    active_sim: &'a mut BTreeMap<DrvPath, SimActiveJob>,
-    profiles: &'a BTreeMap<PkgKey, PkgProfile>,
-    sample_overrides: &'a BTreeMap<DrvPath, SampleReplayModel>,
-    caps: &'a HostCapabilities,
-    snapshot: &'a SystemSnapshot,
-    auto_apply_profiles: bool,
-    host_threads: u16,
-    mem_total: u64,
-    now_sec: f64,
-}
+fn dispatch_sim_step(sim: &mut SimState<'_>) -> Result<Option<DeferReason>> {
+    let active_vec: Vec<ActiveBuild> = sim.dag.active_builds().into_iter().cloned().collect();
+    let host_mem_total = resolve_host_mem_total(&sim.snapshot, sim.caps);
+    update_drain_barrier_for(
+        &mut sim.drain,
+        &DrainBarrierInput {
+            dag: &sim.dag,
+            admission: &sim.admission,
+            profiles: sim.profiles,
+            reprobe_keys: None,
+            active_builds: &active_vec,
+            snapshot: &sim.snapshot,
+            host_threads: sim.host_threads,
+            host_mem_total,
+            auto_apply_profiles: sim.auto_apply_profiles,
+            now_sec: sim.t,
+        },
+    );
 
-fn sim_dispatch_step(mut args: SimDispatchArgs<'_>) -> Result<Option<DeferReason>> {
-    let active_vec: Vec<ActiveBuild> = args.dag.active_builds().into_iter().cloned().collect();
-    sim_update_drain_barrier(&mut args, &active_vec);
-
-    let pool_cores = args.admission.core_budget(args.host_threads).max(1);
+    let pool_cores = sim.admission.core_budget(sim.host_threads).max(1);
     let plan = {
-        let ready_fetch_nodes = args.dag.ready_fetch_candidates();
-        let ready_lw_nodes = args.dag.ready_lightweight_candidates();
-        let ready_compute_nodes = args.dag.ready_compute_candidates_for(pool_cores);
-        if ready_fetch_nodes.is_empty()
-            && ready_lw_nodes.is_empty()
-            && ready_compute_nodes.is_empty()
-        {
+        let Some(candidates) = collect_ready_dispatch_candidates(
+            &sim.dag,
+            sim.profiles,
+            None,
+            sim.auto_apply_profiles,
+            pool_cores,
+        ) else {
             return Ok(None);
-        }
-
-        let ready_fetch: Vec<LaunchCandidate<'_>> = ready_fetch_nodes
-            .iter()
-            .map(|n| {
-                sim_launch_candidate(
-                    n,
-                    args.profiles.get(&n.pkg_key),
-                    args.auto_apply_profiles,
-                    false,
-                )
-            })
-            .collect();
-
-        let mut ready_lightweight = Vec::with_capacity(ready_lw_nodes.len());
-        let mut ready_compute = Vec::with_capacity(ready_compute_nodes.len());
-        let mut demoted_any = false;
-        for n in ready_lw_nodes {
-            let prof = args.profiles.get(&n.pkg_key);
-            let still_lw = n.is_active_lightweight()
-                && n.mode == ScheduleMode::Parallel
-                && !profile_disqualifies_lightweight(prof);
-            if still_lw {
-                ready_lightweight.push(sim_launch_candidate(
-                    n,
-                    prof,
-                    args.auto_apply_profiles,
-                    true,
-                ));
-            } else {
-                ready_compute.push(sim_launch_candidate(
-                    n,
-                    prof,
-                    args.auto_apply_profiles,
-                    false,
-                ));
-                demoted_any = true;
-            }
-        }
-        for n in ready_compute_nodes {
-            ready_compute.push(sim_launch_candidate(
-                n,
-                args.profiles.get(&n.pkg_key),
-                args.auto_apply_profiles,
-                false,
-            ));
-        }
-
-        if demoted_any {
-            let nominal_c = pool_min_parallel_cores(pool_cores);
-            ready_compute.sort_by(|a, b| {
-                let pa = a.sizer.effective_priority_sec(
-                    pool_cores,
-                    if a.sizer.mode.is_single_core() {
-                        1
-                    } else {
-                        nominal_c
-                    },
-                );
-                let pb = b.sizer.effective_priority_sec(
-                    pool_cores,
-                    if b.sizer.mode.is_single_core() {
-                        1
-                    } else {
-                        nominal_c
-                    },
-                );
-                pb.total_cmp(&pa)
-                    .then_with(|| a.sizer.drv_path.cmp(b.sizer.drv_path))
-            });
-        }
-
-        let unstarted_compute: Vec<SizerCandidate<'_>> = args
-            .dag
-            .unstarted_compute_nodes_for(pool_cores)
-            .into_iter()
-            .map(|n| {
-                sim_sizer_candidate(n, args.profiles.get(&n.pkg_key), args.auto_apply_profiles)
-            })
-            .collect();
-
-        args.admission.plan_next_launches(
-            DispatchInput {
-                ready_fetch: &ready_fetch,
-                ready_lightweight: &ready_lightweight,
-                ready_compute: &ready_compute,
-                unstarted_compute: &unstarted_compute,
-                active: &active_vec,
-                snapshot: args.snapshot,
-                auto_apply_profiles: args.auto_apply_profiles,
-                now_sec: args.now_sec,
-            },
-            args.drain,
+        };
+        sim.admission.plan_next_launches(
+            candidates.as_dispatch_input(
+                &active_vec,
+                &sim.snapshot,
+                sim.auto_apply_profiles,
+                sim.t,
+            ),
+            &mut sim.drain,
         )
     };
 
@@ -1029,92 +1008,22 @@ fn sim_dispatch_step(mut args: SimDispatchArgs<'_>) -> Result<Option<DeferReason
     let base_active = active_vec.len();
     for (idx, launch) in plan.launches.into_iter().enumerate() {
         let concurrency = (base_active + idx + 1).min(usize::from(u16::MAX)) as u16;
-        launch_sim_build(&mut args, concurrency, launch)?;
+        launch_sim_job(sim, concurrency, launch)?;
     }
     Ok(defer_reason)
 }
 
-fn sim_update_drain_barrier(args: &mut SimDispatchArgs<'_>, active_vec: &[ActiveBuild]) {
-    let core_budget = args.admission.core_budget(args.host_threads);
-    let ready_exclusives: Vec<DrvPath> = args
-        .dag
-        .ready_compute_candidates_for(core_budget)
-        .into_iter()
-        .filter(|n| n.mode.is_exclusive())
-        .map(|n| n.drv_path.clone())
-        .collect();
-
-    if let Some(first_excl) = ready_exclusives.first() {
-        let target_still_ready = matches!(
-            args.drain.target(),
-            DrainTarget::Exclusive(cur) if ready_exclusives.contains(cur)
-        );
-        if !target_still_ready {
-            args.drain.request_exclusive(first_excl.clone());
-        }
-        return;
-    }
-
-    if matches!(args.drain.target(), DrainTarget::Exclusive(_)) {
-        args.drain.clear();
-    }
-
-    let headroom = args.admission.compute_headroom(args.snapshot, active_vec);
-    let top_compute = args
-        .dag
-        .ready_compute_candidates_for(core_budget)
-        .into_iter()
-        .next()
-        .map(|n| {
-            let prof = args.profiles.get(&n.pkg_key);
-            let sc = sim_sizer_candidate(n, prof, args.auto_apply_profiles);
-            let bounds = resolve_core_bounds(
-                &sc,
-                core_budget,
-                args.host_threads,
-                args.mem_total,
-                args.auto_apply_profiles,
-            );
-            let min_c = min_parallel_cores(&sc, bounds, core_budget, headroom.effective_ram_bytes);
-            let min_mem = effective_admit_mem_bytes(&sc, min_c);
-            (n.drv_path.clone(), min_mem, n.force_solo())
-        });
-    let top_job = top_compute
-        .as_ref()
-        .map(
-            |(drv_path, min_mem_bytes, force_solo)| crate::control::drain::TopReadyJob {
-                drv_path,
-                min_mem_bytes: *min_mem_bytes,
-                force_solo: *force_solo,
-            },
-        );
-    args.drain.update_reservation(
-        top_job,
-        headroom.effective_ram_bytes,
-        headroom.admit_budget_bytes,
-        active_vec.len(),
-        args.now_sec,
-    );
-}
-
-fn launch_sim_build(
-    args: &mut SimDispatchArgs<'_>,
+fn launch_sim_job(
+    sim: &mut SimState<'_>,
     new_concurrency: u16,
     launch: PlannedLaunch,
 ) -> Result<()> {
     let drv = launch.drv_path.clone();
     let (active, dur_sec, actual_peak_bytes) = {
-        let node = args.dag.node(&drv).context("simulated ready drv exists")?;
-        let profile = args.profiles.get(&node.pkg_key);
-        let live_timing = resolve_node_timing(node.build_kind, profile, args.auto_apply_profiles);
-        let est_wall_sec = live_timing.wall_sec_at(launch.cores);
-        let is_mem_heavy = !launch.is_lightweight
-            && node.mode != ScheduleMode::Fetch
-            && args
-                .caps
-                .is_mem_heavy(launch.estimated_commit_bytes, profile);
-
-        let dur_sec = args
+        let node = sim.dag.node(&drv).context("simulated ready drv exists")?;
+        let profile = sim.profiles.get(&node.pkg_key);
+        let live_timing = resolve_node_timing(node.build_kind, profile, sim.auto_apply_profiles);
+        let dur_sec = sim
             .sample_overrides
             .get(&drv)
             .map_or_else(
@@ -1122,103 +1031,44 @@ fn launch_sim_build(
                 |ov| ov.timing.wall_sec_at(launch.cores),
             )
             .max(0.01);
-        let actual_peak_bytes = args.sample_overrides.get(&drv).map_or_else(
+        let actual_peak_bytes = sim.sample_overrides.get(&drv).map_or_else(
             || predict_mem_bytes(profile, node.build_kind, launch.cores),
             |ov| ov.peak_mem_at(launch.cores, node.build_kind, profile),
         );
-
-        let active = ActiveBuild {
-            drv_path: node.drv_path.clone(),
-            pkg_key: node.pkg_key.clone(),
-            mode: node.mode,
-            mode_source: node.mode_source,
-            accelerator: node.accelerator,
-            quiet_host: node.quiet_host,
-            force_solo: node.force_solo(),
-            is_mem_heavy,
-            is_lightweight: launch.is_lightweight,
-            assigned_cores: launch.cores,
-            effective_core_footprint: launch.effective_core_footprint,
-            predicted_peak_bytes: launch.estimated_commit_bytes,
-            live_commit_bytes: 0,
-            ram_commit_bytes: 0,
-            est_wall_sec,
-            slack_sec: 0.0,
-            phase_profile: None,
-            phase_started_elapsed_sec: 0.0,
-            started_unix: args.now_sec.round() as i64,
-            elapsed_sec: 0.0,
-            current_phase: None,
-            in_safe_tail: false,
-            attempt: node.next_attempt(),
+        let active = build_active_build_record(ActiveBuildInit {
+            node,
+            launch: &launch,
+            profile,
+            caps: sim.caps,
+            pressure_band: sim.admission.band(),
             concurrent_jobs_max: new_concurrency,
-            pressure_band_at_start: args.admission.band(),
-            preempting: false,
-        };
+            started_unix: sim.t.round() as i64,
+            auto_apply_profiles: sim.auto_apply_profiles,
+        });
         (active, dur_sec, actual_peak_bytes)
     };
 
-    args.drain.on_launched(&drv);
-    args.admission.record_planned_launch(&launch, args.now_sec);
-    let running_keys: Vec<DrvPath> = args.active_sim.keys().cloned().collect();
+    sim.drain.on_launched(&drv);
+    sim.admission.record_planned_launch(&launch, sim.t);
+    let running_keys: Vec<DrvPath> = sim.active_sim.keys().cloned().collect();
     for running in running_keys {
-        let _ = args.dag.update_active_build(&running, |a| {
+        let _ = sim.dag.update_active_build(&running, |a| {
             a.concurrent_jobs_max = a.concurrent_jobs_max.max(new_concurrency);
         });
     }
-    args.dag
+    sim.dag
         .mark_started(&drv, active)
         .context("failed to transition simulated DAG node to Running")?;
-    args.active_sim.insert(
+    sim.active_sim.insert(
         drv,
         SimActiveJob {
-            started_sec: args.now_sec,
-            finish_sec: args.now_sec + dur_sec,
+            started_sec: sim.t,
+            finish_sec: sim.t + dur_sec,
             dur_sec,
             actual_peak_bytes,
         },
     );
     Ok(())
-}
-
-fn sim_sizer_candidate<'a>(
-    node: &'a DagNode,
-    profile: Option<&'a PkgProfile>,
-    auto_apply_profiles: bool,
-) -> SizerCandidate<'a> {
-    let timing = resolve_node_timing(node.build_kind, profile, auto_apply_profiles);
-    SizerCandidate {
-        drv_path: &node.drv_path,
-        mode: node.mode,
-        mode_source: node.mode_source,
-        build_kind: node.build_kind,
-        profile,
-        timing,
-        manual_min_cores: node.manual_min_cores,
-        manual_max_cores: node.manual_max_cores,
-        retry_cores_cap: node.retry_constraint.as_ref().map(|c| c.cores),
-        retry_mem_multiplier: node.retry_mem_multiplier(),
-        critical_path_sec: node.critical_path_sec,
-        downstream_critical_path_sec: node.downstream_critical_path_sec(),
-        downstream_compute_count: node.downstream_compute_count,
-        downstream_compute_work_sec: node.downstream_compute_work_sec,
-        should_reprobe: false,
-        is_mem_heavy: node.is_mem_heavy,
-    }
-}
-
-fn sim_launch_candidate<'a>(
-    node: &'a DagNode,
-    profile: Option<&'a PkgProfile>,
-    auto_apply_profiles: bool,
-    is_lightweight: bool,
-) -> LaunchCandidate<'a> {
-    LaunchCandidate {
-        sizer: sim_sizer_candidate(node, profile, auto_apply_profiles),
-        is_lightweight,
-        quiet_host: node.quiet_host,
-        force_solo: node.force_solo(),
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1592,6 +1442,44 @@ mod tests {
         let exact = reconstruct_replay_scenario(&store, Some(dir.path()), None).unwrap();
         assert_eq!(exact.fidelity, ReplayFidelity::ExactSidecar);
         assert_eq!(exact.metas[&top].input_drvs.len(), 1);
+    }
+
+    #[test]
+    fn corrupt_sidecar_falls_back_with_warning_in_fidelity_note() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("state.db");
+        let store = Store::open(&db_path).unwrap();
+        let top = drv("top");
+
+        let r1 = store
+            .create_run(".#host", None, ActivateAction::Build, &top, 1000)
+            .unwrap();
+        store.finish_run(r1, RunOutcome::Succeeded, 1060).unwrap();
+        store
+            .insert_build_sample(&sample(r1, "leaf", 8, 20.0, 2))
+            .unwrap();
+        store
+            .insert_build_sample(&sample(r1, "top", 8, 30.0, 4))
+            .unwrap();
+
+        let sidecar_path = run_dag_sidecar_path(dir.path(), r1);
+        std::fs::create_dir_all(sidecar_path.parent().unwrap()).unwrap();
+        std::fs::write(&sidecar_path, "{corrupt json").unwrap();
+
+        let scenario = reconstruct_replay_scenario(&store, Some(dir.path()), Some(r1)).unwrap();
+        assert_eq!(scenario.fidelity, ReplayFidelity::FlatSamples);
+        assert!(
+            scenario.fidelity_note.contains("sidecar warning:"),
+            "unexpected fidelity_note: {}",
+            scenario.fidelity_note
+        );
+        assert!(
+            scenario
+                .fidelity_note
+                .contains("failed to parse DAG sidecar"),
+            "unexpected fidelity_note: {}",
+            scenario.fidelity_note
+        );
     }
 
     #[test]

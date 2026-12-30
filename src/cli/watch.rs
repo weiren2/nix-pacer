@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -9,6 +8,7 @@ use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::resolve_db_and_state_dir;
+use crate::profiler::summarize_run_samples;
 use crate::store::{Store, live_state_path};
 use crate::supervisor::live::LiveStateFile;
 use crate::supervisor::lock::{LockInfo, LockProbe, RunLock};
@@ -27,8 +27,6 @@ enum LiveReadOutcome {
 
 pub(crate) async fn cmd_watch(args: WatchArgs) -> Result<ExitCode> {
     let resolved_mode = args.ui_mode().resolve(std::io::stderr().is_terminal());
-    let is_ansi = resolved_mode == UiMode::Ansi;
-    let is_json = resolved_mode == UiMode::Json;
     let mut sink = create_ui(resolved_mode);
 
     let cancel = CancellationToken::new();
@@ -40,7 +38,7 @@ pub(crate) async fn cmd_watch(args: WatchArgs) -> Result<ExitCode> {
     });
 
     let mut stdout = std::io::stdout();
-    let res = run_watch_loop(&args, sink.as_mut(), is_ansi, is_json, &mut stdout, cancel).await;
+    let res = run_watch_loop(&args, sink.as_mut(), resolved_mode, &mut stdout, cancel).await;
 
     sig_task.abort();
     res
@@ -49,8 +47,7 @@ pub(crate) async fn cmd_watch(args: WatchArgs) -> Result<ExitCode> {
 async fn run_watch_loop(
     args: &WatchArgs,
     sink: &mut dyn UiSink,
-    is_ansi: bool,
-    is_json: bool,
+    resolved_mode: UiMode,
     status_out: &mut (dyn Write + Send),
     cancel: CancellationToken,
 ) -> Result<ExitCode> {
@@ -62,10 +59,10 @@ async fn run_watch_loop(
         LockProbe::Active(info) => info,
         LockProbe::Idle => {
             if !args.wait {
-                write_idle_status(&state_dir, is_json, status_out)?;
+                write_idle_status(&state_dir, resolved_mode == UiMode::Json, status_out)?;
                 return Ok(ExitCode::SUCCESS);
             }
-            if !is_json {
+            if resolved_mode != UiMode::Json {
                 writeln!(
                     status_out,
                     "nix-pacer watch: waiting for an active run in {}...",
@@ -115,8 +112,8 @@ async fn run_watch_loop(
                     observed_run_id = Some(id);
                 }
                 let changed = last_snapshot.as_ref() != Some(&live.snapshot);
-                let ansi_refresh =
-                    is_ansi && last_render.is_none_or(|t| t.elapsed() >= ANSI_REFRESH_INTERVAL);
+                let ansi_refresh = resolved_mode == UiMode::Ansi
+                    && last_render.is_none_or(|t| t.elapsed() >= ANSI_REFRESH_INTERVAL);
                 if changed || ansi_refresh {
                     sink.on_snapshot(&live.snapshot);
                     last_snapshot = Some(live.snapshot);
@@ -250,30 +247,19 @@ fn emit_run_finished_from_store(
     };
 
     let samples = store.list_samples_for_run(run.run_id)?;
-    let mut succeeded_drvs = BTreeSet::new();
-    let mut failed_drvs = BTreeSet::new();
-    for sample in &samples {
-        if sample.succeeded {
-            succeeded_drvs.insert(sample.drv_path.clone());
-        } else if !sample.preempted {
-            failed_drvs.insert(sample.drv_path.clone());
-        }
-    }
-    failed_drvs.retain(|drv| !succeeded_drvs.contains(drv));
+    let tally = summarize_run_samples(&samples);
+    let realized_count = tally.realized_drvs.len();
+    let failed_count = tally.failed_drvs.len();
 
     let realized = if outcome == RunOutcome::Succeeded {
-        last_snapshot.map_or(succeeded_drvs.len(), |s| {
-            s.total_nodes.max(succeeded_drvs.len())
-        })
+        last_snapshot.map_or(realized_count, |s| s.total_nodes.max(realized_count))
     } else {
-        last_snapshot.map_or(succeeded_drvs.len(), |s| {
-            s.realized.max(succeeded_drvs.len())
-        })
+        last_snapshot.map_or(realized_count, |s| s.realized.max(realized_count))
     };
     let failed = if outcome == RunOutcome::Succeeded {
         0
     } else {
-        last_snapshot.map_or(failed_drvs.len(), |s| s.failed.max(failed_drvs.len()))
+        last_snapshot.map_or(failed_count, |s| s.failed.max(failed_count))
     };
     let pruned = if outcome == RunOutcome::Succeeded {
         0
@@ -402,8 +388,7 @@ mod tests {
         let code = run_watch_loop(
             &base_args(&db_path),
             &mut sink,
-            false,
-            false,
+            UiMode::Plain,
             &mut status_out,
             CancellationToken::new(),
         )
@@ -418,8 +403,7 @@ mod tests {
         let code = run_watch_loop(
             &base_args(&db_path),
             &mut sink,
-            false,
-            true,
+            UiMode::Json,
             &mut json_status,
             CancellationToken::new(),
         )
@@ -443,8 +427,7 @@ mod tests {
         let code = run_watch_loop(
             &wait_args,
             &mut sink,
-            false,
-            false,
+            UiMode::Plain,
             &mut wait_status,
             cancel,
         )
@@ -519,8 +502,7 @@ mod tests {
         let code = run_watch_loop(
             &args,
             &mut sink,
-            false,
-            false,
+            UiMode::Plain,
             &mut status_out,
             CancellationToken::new(),
         )
@@ -597,8 +579,7 @@ mod tests {
         let code = run_watch_loop(
             &args,
             &mut sink,
-            false,
-            true,
+            UiMode::Json,
             &mut status_out,
             CancellationToken::new(),
         )
@@ -713,8 +694,7 @@ mod tests {
         let code = run_watch_loop(
             &args,
             &mut sink,
-            false,
-            false,
+            UiMode::Plain,
             &mut status_out,
             CancellationToken::new(),
         )

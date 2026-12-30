@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::Result;
 use serde::Serialize;
 
 use crate::config::policy::PolicyConfig;
-use crate::control::sizer::{SizerCandidate, pool_min_parallel_cores, resolve_core_bounds};
+use crate::control::sizer::{pool_min_parallel_cores, resolve_core_bounds};
 use crate::dag::graph::DagNode;
 use crate::nix::backend::RealNixBackend;
 use crate::nix::cli::parse_nix_passthrough_args;
@@ -16,16 +17,20 @@ use crate::profiler::cache_miss::{
     probe_leaf_cache_status,
 };
 use crate::profiler::replay::{SimulationInput, simulate_dag};
+use crate::scheduler::dispatch_common::node_to_sizer_candidate;
 use crate::scheduler::engine::{
-    PlannedDagInput, build_planned_dag, build_planned_dag_with_profiles,
+    PlannedDag, PlannedDagInput, build_planned_dag, build_planned_dag_with_profiles,
 };
 use crate::store::Store;
-use crate::supervisor::signal::spawn_signal_listener;
-use crate::types::{BuildCancel, NixBackend, NodeState, PkgProfile, ScheduleMode, unix_now_secs};
+use crate::supervisor::signal::{SignalHandle, spawn_signal_listener};
+use crate::types::{
+    BuildCancel, DrvMeta, DrvPath, DryRunPlan, HostCapabilities, NixBackend, NodeState, PkgProfile,
+    ScheduleMode, unix_now_secs,
+};
 use crate::ui::{UiMode, collect_plan_badges, format_bytes, format_duration, truncate_chars};
 
 use super::args::PlanArgs;
-use super::{probe_host_capabilities, resolve_db_and_state_dir};
+use super::{interrupted_exit_code, probe_host_capabilities, resolve_db_and_state_dir};
 
 #[derive(Serialize)]
 struct PlanNodeJson {
@@ -69,9 +74,57 @@ struct PlanJson {
     nodes: Vec<PlanNodeJson>,
 }
 
+struct PlanContext {
+    flake_ref: String,
+    ui_mode: UiMode,
+    top_drv: DrvPath,
+    dry_run: DryRunPlan,
+    planned: PlannedDag,
+    policy: PolicyConfig,
+    caps: HostCapabilities,
+    threads: u16,
+    green_cores: u16,
+    solo_cores: u16,
+    min_parallel_cores: u16,
+    max_jobs: u16,
+    cp_sec: f64,
+    total_work_sec: f64,
+    closure_eta_sec: f64,
+    cache_miss_summary: CacheMissSummary,
+}
+
+enum PlanStep<T> {
+    Ready(T),
+    Interrupted(ExitCode),
+}
+
+fn unwrap_or_interrupted<T>(
+    res: Result<T>,
+    signal_handle: &SignalHandle,
+    cancel: &BuildCancel,
+) -> Result<PlanStep<T>> {
+    match res {
+        Ok(value) => Ok(PlanStep::Ready(value)),
+        Err(err) => match interrupted_exit_code(signal_handle, cancel) {
+            Some(code) => Ok(PlanStep::Interrupted(code)),
+            None => Err(err),
+        },
+    }
+}
+
 pub(crate) async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
+    let ctx = match load_plan_context(args).await? {
+        PlanStep::Ready(ctx) => ctx,
+        PlanStep::Interrupted(code) => return Ok(code),
+    };
+    render_plan_output(ctx)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn load_plan_context(args: PlanArgs) -> Result<PlanStep<PlanContext>> {
     let check_cache = args.check_cache;
     let target = args.target;
+    let ui_mode = target.ui_mode();
     let extra_args = parse_nix_passthrough_args(&target.nix_args)?;
     let policy = PolicyConfig::load(&target.policy_overrides())?;
     let (db_path, state_dir) = resolve_db_and_state_dir(target.paths.state_db.as_deref());
@@ -85,53 +138,38 @@ pub(crate) async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
     let caps = probe_host_capabilities(probe.as_ref(), &backend, cancel.child_token()).await;
     policy.validate_for_host(caps.host_threads.max(1))?;
 
-    let top_drv = ok_or_interrupted!(
+    let top_drv = match unwrap_or_interrupted(
         backend
             .eval_toplevel(&target.flake_ref, &extra_args, cancel.clone())
             .await,
         &signal_handle,
-        &cancel
-    );
-    let dry_run = ok_or_interrupted!(
+        &cancel,
+    )? {
+        PlanStep::Ready(drv) => drv,
+        PlanStep::Interrupted(code) => return Ok(PlanStep::Interrupted(code)),
+    };
+    let dry_run = match unwrap_or_interrupted(
         backend
             .dry_run_plan(&top_drv, &extra_args, cancel.clone())
             .await,
         &signal_handle,
-        &cancel
-    );
-    let metas = backend.load_derivations(&dry_run.to_build).await?;
-    let planned = if policy.seed_profiles.is_empty() {
-        build_planned_dag(
-            &dry_run,
-            metas,
-            &top_drv,
-            &policy,
-            &caps,
-            store.as_ref(),
-            target.retry_failed,
-        )?
-    } else {
-        let (merged_profiles, warnings) = load_policy_seed_profiles_in_memory(
-            store.as_ref(),
-            &state_dir,
-            &policy.seed_profiles,
-            &caps,
-            unix_now_secs(),
-        )?;
-        for warning in &warnings {
-            eprintln!("nix-pacer: warning: {warning}");
-        }
-        build_planned_dag_with_profiles(PlannedDagInput {
-            plan: &dry_run,
-            metas,
-            top_drv: &top_drv,
-            policy: &policy,
-            caps: &caps,
-            profiles: merged_profiles,
-            store: store.as_ref(),
-            retry_failed: target.retry_failed,
-        })?
+        &cancel,
+    )? {
+        PlanStep::Ready(plan) => plan,
+        PlanStep::Interrupted(code) => return Ok(PlanStep::Interrupted(code)),
     };
+
+    let metas = backend.load_derivations(&dry_run.to_build).await?;
+    let planned = build_plan_dag(PlanDagBuildArgs {
+        dry_run: &dry_run,
+        metas,
+        top_drv: &top_drv,
+        policy: &policy,
+        caps: &caps,
+        store: store.as_ref(),
+        state_dir: &state_dir,
+        retry_failed: target.retry_failed,
+    })?;
 
     let threads = caps.host_threads.max(1);
     let green_cores = policy.budgets.resolved_green_cores(threads);
@@ -179,97 +217,178 @@ pub(crate) async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
         .await;
     }
 
-    let ordered = planned.dag.critical_path_order();
+    Ok(PlanStep::Ready(PlanContext {
+        flake_ref: target.flake_ref,
+        ui_mode,
+        top_drv,
+        dry_run,
+        planned,
+        policy,
+        caps,
+        threads,
+        green_cores,
+        solo_cores,
+        min_parallel_cores,
+        max_jobs,
+        cp_sec,
+        total_work_sec,
+        closure_eta_sec,
+        cache_miss_summary,
+    }))
+}
+
+struct PlanDagBuildArgs<'a> {
+    dry_run: &'a DryRunPlan,
+    metas: BTreeMap<DrvPath, DrvMeta>,
+    top_drv: &'a DrvPath,
+    policy: &'a PolicyConfig,
+    caps: &'a HostCapabilities,
+    store: Option<&'a Store>,
+    state_dir: &'a Path,
+    retry_failed: bool,
+}
+
+fn build_plan_dag(args: PlanDagBuildArgs<'_>) -> Result<PlannedDag> {
+    if args.policy.seed_profiles.is_empty() {
+        return build_planned_dag(
+            args.dry_run,
+            args.metas,
+            args.top_drv,
+            args.policy,
+            args.caps,
+            args.store,
+            args.retry_failed,
+        );
+    }
+    let (merged_profiles, warnings) = load_policy_seed_profiles_in_memory(
+        args.store,
+        args.state_dir,
+        &args.policy.seed_profiles,
+        args.caps,
+        unix_now_secs(),
+    )?;
+    for warning in &warnings {
+        eprintln!("nix-pacer: warning: {warning}");
+    }
+    build_planned_dag_with_profiles(PlannedDagInput {
+        plan: args.dry_run,
+        metas: args.metas,
+        top_drv: args.top_drv,
+        policy: args.policy,
+        caps: args.caps,
+        profiles: merged_profiles,
+        store: args.store,
+        retry_failed: args.retry_failed,
+    })
+}
+
+fn render_plan_output(ctx: PlanContext) -> Result<()> {
+    let ordered = ctx.planned.dag.critical_path_order();
     let exclusive_nodes: Vec<String> = ordered
         .iter()
         .filter(|n| n.is_exclusive())
         .map(|n| n.pkg_key.as_str().to_owned())
         .collect();
 
-    if target.ui_mode() == UiMode::Json {
-        let nodes = ordered
-            .iter()
-            .map(|n| {
-                let effective_max_cores = plan_effective_core_cap(
-                    n,
-                    planned.profiles.get(&n.pkg_key),
-                    green_cores,
-                    solo_cores,
-                    threads,
-                    caps.mem_total_bytes,
-                    policy.auto_apply_profiles,
-                );
-                PlanNodeJson {
-                    drv_path: n.drv_path.as_str().to_owned(),
-                    pkg_key: n.pkg_key.as_str().to_owned(),
-                    build_kind: n.build_kind.as_str().to_owned(),
-                    is_lightweight: n.is_lightweight,
-                    mode: n.mode.as_str().to_owned(),
-                    mode_source: n.mode_source.as_str().to_owned(),
-                    accelerator: n.accelerator.as_str().to_owned(),
-                    quiet_host: n.quiet_host,
-                    is_mem_heavy: n.is_mem_heavy,
-                    manual_min_cores: n.manual_min_cores,
-                    manual_max_cores: n.manual_max_cores,
-                    max_useful_cores: n.timing.max_useful_cores,
-                    effective_max_cores,
-                    serial_sec: n.timing.serial_sec,
-                    parallel_work_sec: n.timing.parallel_work_sec,
-                    est_wall_sec: n.est_wall_sec,
-                    cp_sec: n.critical_path_sec,
-                    state: plan_state_label(&n.state).to_owned(),
-                }
-            })
-            .collect();
-        let out = PlanJson {
-            flake_ref: target.flake_ref,
-            top_drv: top_drv.as_str().to_owned(),
-            host_threads: threads,
-            mem_total_bytes: caps.mem_total_bytes,
-            green_cores,
-            solo_cores,
-            min_parallel_cores,
-            max_jobs,
-            to_fetch: dry_run.to_fetch.len(),
-            to_build: dry_run.to_build.len(),
-            cp_sec,
-            total_work_sec,
-            closure_eta_sec,
-            cache_miss_summary,
-            exclusive_nodes,
-            nodes,
-        };
-        println!("{}", serde_json::to_string_pretty(&out)?);
-        return Ok(ExitCode::SUCCESS);
+    if ctx.ui_mode == UiMode::Json {
+        return render_plan_json(&ctx, &ordered, exclusive_nodes);
     }
+    render_plan_human(&ctx, &ordered, &exclusive_nodes);
+    Ok(())
+}
 
-    let stats = planned.dag.stats();
-    println!("Target      : {} ({})", target.flake_ref, top_drv);
+fn render_plan_json(
+    ctx: &PlanContext,
+    ordered: &[&DagNode],
+    exclusive_nodes: Vec<String>,
+) -> Result<()> {
+    let nodes = ordered
+        .iter()
+        .map(|n| {
+            let effective_max_cores = plan_effective_core_cap(
+                n,
+                ctx.planned.profiles.get(&n.pkg_key),
+                ctx.green_cores,
+                ctx.solo_cores,
+                ctx.threads,
+                ctx.caps.mem_total_bytes,
+                ctx.policy.auto_apply_profiles,
+            );
+            PlanNodeJson {
+                drv_path: n.drv_path.as_str().to_owned(),
+                pkg_key: n.pkg_key.as_str().to_owned(),
+                build_kind: n.build_kind.as_str().to_owned(),
+                is_lightweight: n.is_lightweight,
+                mode: n.mode.as_str().to_owned(),
+                mode_source: n.mode_source.as_str().to_owned(),
+                accelerator: n.accelerator.as_str().to_owned(),
+                quiet_host: n.quiet_host,
+                is_mem_heavy: n.is_mem_heavy,
+                manual_min_cores: n.manual_min_cores,
+                manual_max_cores: n.manual_max_cores,
+                max_useful_cores: n.timing.max_useful_cores,
+                effective_max_cores,
+                serial_sec: n.timing.serial_sec,
+                parallel_work_sec: n.timing.parallel_work_sec,
+                est_wall_sec: n.est_wall_sec,
+                cp_sec: n.critical_path_sec,
+                state: plan_state_label(&n.state).to_owned(),
+            }
+        })
+        .collect();
+    let out = PlanJson {
+        flake_ref: ctx.flake_ref.clone(),
+        top_drv: ctx.top_drv.as_str().to_owned(),
+        host_threads: ctx.threads,
+        mem_total_bytes: ctx.caps.mem_total_bytes,
+        green_cores: ctx.green_cores,
+        solo_cores: ctx.solo_cores,
+        min_parallel_cores: ctx.min_parallel_cores,
+        max_jobs: ctx.max_jobs,
+        to_fetch: ctx.dry_run.to_fetch.len(),
+        to_build: ctx.dry_run.to_build.len(),
+        cp_sec: ctx.cp_sec,
+        total_work_sec: ctx.total_work_sec,
+        closure_eta_sec: ctx.closure_eta_sec,
+        cache_miss_summary: ctx.cache_miss_summary.clone(),
+        exclusive_nodes,
+        nodes,
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+fn render_plan_human(ctx: &PlanContext, ordered: &[&DagNode], exclusive_nodes: &[String]) {
+    let stats = ctx.planned.dag.stats();
+    println!("Target      : {} ({})", ctx.flake_ref, ctx.top_drv);
     println!(
         "Host        : {}T / {} RAM | budgets green={}c solo={}c min_par={}c max_jobs={} | heavy >= {}",
-        threads,
-        format_bytes(caps.mem_total_bytes),
-        green_cores,
-        solo_cores,
-        min_parallel_cores,
-        max_jobs,
-        format_bytes(caps.heavy_mem_threshold_bytes()),
+        ctx.threads,
+        format_bytes(ctx.caps.mem_total_bytes),
+        ctx.green_cores,
+        ctx.solo_cores,
+        ctx.min_parallel_cores,
+        ctx.max_jobs,
+        format_bytes(ctx.caps.heavy_mem_threshold_bytes()),
     );
     println!(
         "Dry-run     : {} to fetch, {} to build (pre-failed: {}, pruned: {})",
-        dry_run.to_fetch.len(),
-        dry_run.to_build.len(),
+        ctx.dry_run.to_fetch.len(),
+        ctx.dry_run.to_build.len(),
         stats.failed,
         stats.pruned,
     );
-    if !dry_run.to_build.is_empty() {
+    if !ctx.dry_run.to_build.is_empty() {
         println!(
             "Closure ETA : {} (critical path: {}, total 1c work: {})",
-            format_duration(closure_eta_sec),
-            format_duration(cp_sec),
-            format_duration(total_work_sec),
+            format_duration(ctx.closure_eta_sec),
+            format_duration(ctx.cp_sec),
+            format_duration(ctx.total_work_sec),
         );
-        print!("{}", format_cache_miss_summary_human(&cache_miss_summary));
+        print!(
+            "{}",
+            format_cache_miss_summary_human(&ctx.cache_miss_summary)
+        );
     }
     if !exclusive_nodes.is_empty() {
         println!("Exclusive   : {}", exclusive_nodes.join(", "));
@@ -277,7 +396,7 @@ pub(crate) async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
 
     if ordered.is_empty() {
         println!("Nothing to build locally; target is already realized or substitutable.");
-        return Ok(ExitCode::SUCCESS);
+        return;
     }
 
     println!();
@@ -300,12 +419,12 @@ pub(crate) async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
         let mode_col = format!("{}({}){badge_suffix}", node.mode, node.mode_source);
         let effective_max = plan_effective_core_cap(
             node,
-            planned.profiles.get(&node.pkg_key),
-            green_cores,
-            solo_cores,
-            threads,
-            caps.mem_total_bytes,
-            policy.auto_apply_profiles,
+            ctx.planned.profiles.get(&node.pkg_key),
+            ctx.green_cores,
+            ctx.solo_cores,
+            ctx.threads,
+            ctx.caps.mem_total_bytes,
+            ctx.policy.auto_apply_profiles,
         );
         let cores_col = format_plan_core_cap(
             node.mode,
@@ -325,8 +444,6 @@ pub(crate) async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
             node.drv_path.drv_name(),
         );
     }
-
-    Ok(ExitCode::SUCCESS)
 }
 
 fn plan_effective_core_cap(
@@ -346,24 +463,7 @@ fn plan_effective_core_cap(
     } else {
         green_cores.max(1)
     };
-    let sc = SizerCandidate {
-        drv_path: &node.drv_path,
-        mode: node.mode,
-        mode_source: node.mode_source,
-        build_kind: node.build_kind,
-        profile,
-        timing: node.timing,
-        manual_min_cores: node.manual_min_cores,
-        manual_max_cores: node.manual_max_cores,
-        retry_cores_cap: None,
-        retry_mem_multiplier: 1.0,
-        critical_path_sec: node.critical_path_sec,
-        downstream_critical_path_sec: node.downstream_critical_path_sec(),
-        downstream_compute_count: node.downstream_compute_count,
-        downstream_compute_work_sec: node.downstream_compute_work_sec,
-        should_reprobe: false,
-        is_mem_heavy: node.is_mem_heavy,
-    };
+    let sc = node_to_sizer_candidate(node, profile, None, auto_apply_profiles);
     resolve_core_bounds(
         &sc,
         pool_cores,

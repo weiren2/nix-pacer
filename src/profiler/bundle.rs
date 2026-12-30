@@ -1,3 +1,4 @@
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::profiler::aggregator::{ROLLING_WINDOW, aggregate_profile};
 use crate::store::{Store, seeded_state_path};
+use crate::supervisor::live::write_json_pretty_atomic;
 use crate::types::{BuildSample, EnumParseError, HostCapabilities, PkgKey, PkgProfile};
 
 pub const PROFILE_BUNDLE_SCHEMA_VERSION: &str = "nix-pacer-profile-bundle/v1";
@@ -776,16 +778,16 @@ pub fn load_policy_seed_profiles_in_memory(
 
         let grouped = group_bundle_by_pkg(&bundle);
         for (pkg_key, incoming) in grouped {
-            if !in_memory_samples.contains_key(&pkg_key) {
-                let db_samples = match store {
-                    Some(db) => db.list_all_samples_for_pkg(&pkg_key)?,
-                    None => Vec::new(),
-                };
-                in_memory_samples.insert(pkg_key.clone(), db_samples);
-            }
-            let existing_samples = in_memory_samples
-                .get_mut(&pkg_key)
-                .expect("inserted sample buffer");
+            let existing_samples = match in_memory_samples.entry(pkg_key.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let db_samples = match store {
+                        Some(db) => db.list_all_samples_for_pkg(&pkg_key)?,
+                        None => Vec::new(),
+                    };
+                    entry.insert(db_samples)
+                }
+            };
             let existing_profile = profiles.get(&pkg_key).cloned();
             let plan = plan_package_import(
                 ImportStrategy::Merge,
@@ -912,7 +914,8 @@ fn run_policy_seed_profiles(
     }
 
     if !is_dry_run && state_dirty {
-        write_seeded_state_atomic(&state_path, &state)?;
+        write_json_pretty_atomic(&state_path, &state)
+            .with_context(|| format!("failed to persist seed state {}", state_path.display()))?;
     }
 
     Ok(summary)
@@ -947,33 +950,6 @@ fn upsert_seeded_record(state: &mut SeededState, record: SeededBundleRecord) {
     } else {
         state.seeded.push(record);
     }
-}
-
-fn write_seeded_state_atomic(path: &Path, state: &SeededState) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create state directory {}", parent.display()))?;
-    }
-    let tmp_name = format!(
-        "{}.tmp.{}",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("seeded.json"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    let payload = serde_json::to_string_pretty(state)?;
-    std::fs::write(&tmp_path, format!("{payload}\n")).with_context(|| {
-        format!(
-            "failed to write temporary seed state {}",
-            tmp_path.display()
-        )
-    })?;
-    std::fs::rename(&tmp_path, path)
-        .with_context(|| format!("failed to persist seed state {}", path.display()))?;
-    Ok(())
 }
 
 pub fn format_seed_summary(summary: &SeedSummary) -> String {

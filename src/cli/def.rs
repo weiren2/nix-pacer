@@ -163,13 +163,7 @@ pub struct CommonPaths {
 }
 
 #[derive(Debug, Args)]
-pub struct TargetArgs {
-    /// Flake reference (e.g. `.#my-host`) or direct `/nix/store/*.drv` path.
-    pub flake_ref: String,
-
-    #[command(flatten)]
-    pub paths: CommonPaths,
-
+pub struct BudgetOverrideArgs {
     /// Override concurrent green core budget (integer or percentage like `75%`).
     #[arg(long, value_parser = validate_core_spec, value_name = "CORES")]
     pub cores: Option<String>,
@@ -181,6 +175,18 @@ pub struct TargetArgs {
     /// Override maximum concurrent nix build jobs.
     #[arg(short = 'j', long)]
     pub max_jobs: Option<u16>,
+}
+
+#[derive(Debug, Args)]
+pub struct TargetArgs {
+    /// Flake reference (e.g. `.#my-host`) or direct `/nix/store/*.drv` path.
+    pub flake_ref: String,
+
+    #[command(flatten)]
+    pub paths: CommonPaths,
+
+    #[command(flatten)]
+    pub budgets: BudgetOverrideArgs,
 
     /// Disable automatic application of empirical package profiles for this run.
     #[arg(long)]
@@ -445,17 +451,8 @@ pub struct ReplayArgs {
     #[arg(long, conflicts_with = "run_id")]
     pub latest: bool,
 
-    /// Override concurrent green core budget (integer or percentage like `75%`).
-    #[arg(long, value_parser = validate_core_spec, value_name = "CORES")]
-    pub cores: Option<String>,
-
-    /// Override solo/exclusive core budget (integer or percentage like `100%`).
-    #[arg(long, value_parser = validate_core_spec, value_name = "CORES")]
-    pub solo_cores: Option<String>,
-
-    /// Override maximum concurrent nix build jobs.
-    #[arg(short = 'j', long)]
-    pub max_jobs: Option<u16>,
+    #[command(flatten)]
+    pub budgets: BudgetOverrideArgs,
 
     /// Override simulated host RAM capacity in GiB for what-if replay.
     #[arg(long, value_parser = validate_positive_f64, value_name = "GIB")]

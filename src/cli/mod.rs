@@ -1,19 +1,3 @@
-/// Unwraps a cancellable step's `Result`; when the failure was caused by SIGINT/SIGTERM, returns
-/// the signal-derived exit code instead so interrupts never surface as spurious step errors.
-macro_rules! ok_or_interrupted {
-    ($result:expr, $signal_handle:expr, $cancel:expr $(,)?) => {
-        match $result {
-            Ok(value) => value,
-            Err(err) => {
-                if let Some(code) = $crate::cli::interrupted_exit_code($signal_handle, $cancel) {
-                    return Ok(code);
-                }
-                return Err(err);
-            }
-        }
-    };
-}
-
 mod args;
 mod def;
 mod doctor;
@@ -53,9 +37,10 @@ use crate::types::{
 use crate::ui::truncate_chars;
 
 pub use args::{
-    ActivateArgs, BuildArgs, Cli, Commands, CommonPaths, DoctorArgs, ImportStrategyArg, LogsArgs,
-    NIX_PACER_VERSION, PlanArgs, ProfileCommands, ReplayArgs, ReportSortArg, RunCommands,
-    RunDiffArgs, StatusArgs, SuggestFormatArg, TargetArgs, TraceArgs, UiModeArg, WatchArgs,
+    ActivateArgs, BudgetOverrideArgs, BuildArgs, Cli, Commands, CommonPaths, DoctorArgs,
+    ImportStrategyArg, LogsArgs, NIX_PACER_VERSION, PlanArgs, ProfileCommands, ReplayArgs,
+    ReportSortArg, RunCommands, RunDiffArgs, StatusArgs, SuggestFormatArg, TargetArgs, TraceArgs,
+    UiModeArg, WatchArgs,
 };
 pub use doctor::parse_nix_major_minor;
 pub use execute::format_run_summary;

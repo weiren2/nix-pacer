@@ -28,24 +28,8 @@ pub(crate) async fn cmd_replay(args: ReplayArgs) -> Result<ExitCode> {
     let scenario = reconstruct_replay_scenario(&store, Some(&state_dir), target_run_id)?;
 
     let mut caps = default_probe().host_capabilities().await;
-    if caps.host_threads == 0 {
-        caps.host_threads = scenario
-            .samples
-            .iter()
-            .filter_map(|s| s.host_threads)
-            .max()
-            .unwrap_or(1);
-        caps.online_threads = caps.host_threads;
-    }
     if let Some(mem_gib) = args.mem_gib {
         caps.mem_total_bytes = (mem_gib * (GIB as f64)).round().max(1.0) as u64;
-    } else if caps.mem_total_bytes == 0 {
-        caps.mem_total_bytes = scenario
-            .samples
-            .iter()
-            .filter_map(|s| s.host_mem_total_bytes)
-            .max()
-            .unwrap_or(64 * GIB);
     }
 
     let report = build_replay_report(&scenario, Some(&state_dir), &policy, &caps)?;
@@ -71,6 +55,7 @@ mod tests {
         TelemetryCompleteness,
     };
 
+    use super::super::args::BudgetOverrideArgs;
     use super::*;
 
     #[tokio::test]
@@ -170,9 +155,11 @@ mod tests {
         let code = cmd_replay(ReplayArgs {
             run_id: Some(run_id),
             latest: false,
-            cores: Some("8".to_owned()),
-            solo_cores: Some("100%".to_owned()),
-            max_jobs: Some(4),
+            budgets: BudgetOverrideArgs {
+                cores: Some("8".to_owned()),
+                solo_cores: Some("100%".to_owned()),
+                max_jobs: Some(4),
+            },
             mem_gib: Some(32.0),
             policy: None,
             json: true,

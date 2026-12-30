@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use crate::config::policy::PolicyOverrides;
@@ -55,7 +56,7 @@ pub fn parse_core_spec_opt(raw: Option<&str>) -> Option<CoreSpec> {
     raw.and_then(|s| CoreSpec::from_str(s).ok())
 }
 
-impl TargetArgs {
+impl BudgetOverrideArgs {
     pub fn parsed_cores(&self) -> Option<CoreSpec> {
         parse_core_spec_opt(self.cores.as_deref())
     }
@@ -64,19 +65,40 @@ impl TargetArgs {
         parse_core_spec_opt(self.solo_cores.as_deref())
     }
 
+    pub fn policy_overrides(
+        &self,
+        config_path: Option<PathBuf>,
+        auto_apply_profiles: Option<bool>,
+    ) -> PolicyOverrides {
+        PolicyOverrides {
+            config_path,
+            cores: self.parsed_cores(),
+            solo_cores: self.parsed_solo_cores(),
+            max_jobs: self.max_jobs,
+            auto_apply_profiles,
+            ..Default::default()
+        }
+    }
+}
+
+impl TargetArgs {
+    pub fn parsed_cores(&self) -> Option<CoreSpec> {
+        self.budgets.parsed_cores()
+    }
+
+    pub fn parsed_solo_cores(&self) -> Option<CoreSpec> {
+        self.budgets.parsed_solo_cores()
+    }
+
     pub fn ui_mode(&self) -> UiMode {
         self.ui.into()
     }
 
     pub fn policy_overrides(&self) -> PolicyOverrides {
-        PolicyOverrides {
-            config_path: self.paths.policy.clone(),
-            cores: self.parsed_cores(),
-            solo_cores: self.parsed_solo_cores(),
-            max_jobs: self.max_jobs,
-            auto_apply_profiles: self.no_auto_profile.then_some(false),
-            ..Default::default()
-        }
+        self.budgets.policy_overrides(
+            self.paths.policy.clone(),
+            self.no_auto_profile.then_some(false),
+        )
     }
 }
 
@@ -88,21 +110,15 @@ impl WatchArgs {
 
 impl ReplayArgs {
     pub fn parsed_cores(&self) -> Option<CoreSpec> {
-        parse_core_spec_opt(self.cores.as_deref())
+        self.budgets.parsed_cores()
     }
 
     pub fn parsed_solo_cores(&self) -> Option<CoreSpec> {
-        parse_core_spec_opt(self.solo_cores.as_deref())
+        self.budgets.parsed_solo_cores()
     }
 
     pub fn policy_overrides(&self) -> PolicyOverrides {
-        PolicyOverrides {
-            config_path: self.policy.clone(),
-            cores: self.parsed_cores(),
-            solo_cores: self.parsed_solo_cores(),
-            max_jobs: self.max_jobs,
-            ..Default::default()
-        }
+        self.budgets.policy_overrides(self.policy.clone(), None)
     }
 }
 
@@ -165,7 +181,7 @@ mod tests {
                     s.build.target.parsed_solo_cores(),
                     Some(CoreSpec::Percent(100.0))
                 );
-                assert_eq!(s.build.target.max_jobs, Some(4));
+                assert_eq!(s.build.target.budgets.max_jobs, Some(4));
                 assert!(s.build.target.no_auto_profile);
                 assert_eq!(s.build.target.nix_args, vec!["--offline"]);
             }
@@ -214,7 +230,7 @@ mod tests {
                 assert!(!p.check_cache);
                 assert_eq!(p.target.parsed_cores(), Some(CoreSpec::Percent(50.0)));
                 assert_eq!(p.target.parsed_solo_cores(), Some(CoreSpec::Percent(100.0)));
-                assert_eq!(p.target.max_jobs, Some(4));
+                assert_eq!(p.target.budgets.max_jobs, Some(4));
                 assert!(p.target.no_auto_profile);
             }
             _ => panic!("expected plan"),
@@ -388,7 +404,7 @@ mod tests {
                 assert_eq!(r.run_id, Some(9));
                 assert_eq!(r.parsed_cores(), Some(CoreSpec::Absolute(16)));
                 assert_eq!(r.parsed_solo_cores(), Some(CoreSpec::Percent(100.0)));
-                assert_eq!(r.max_jobs, Some(4));
+                assert_eq!(r.budgets.max_jobs, Some(4));
                 assert_eq!(r.mem_gib, Some(64.5));
                 assert!(r.json);
                 let overrides = r.policy_overrides();

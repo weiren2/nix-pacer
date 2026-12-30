@@ -1,6 +1,7 @@
 //! Run-to-run diff comparison over recorded `runs`, `build_samples`, and `run_telemetry`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -8,11 +9,37 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::profiler::replay::load_run_dag_sidecar;
+use crate::profiler::{ReverseBuildDag, representative_samples_by_drv};
 use crate::store::Store;
 use crate::types::{
     ActivateAction, BuildSample, DrvPath, PkgKey, RunOutcome, RunRecord, RunTelemetrySample,
 };
 use crate::ui::{format_bytes, format_duration, truncate_chars};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunSampleOutcomeTally {
+    pub realized_drvs: BTreeSet<DrvPath>,
+    pub failed_drvs: BTreeSet<DrvPath>,
+}
+
+/// Tallies uniquely realized and non-recovered failed derivations from a run's build samples,
+/// ignoring intermediate preempted attempts.
+pub fn summarize_run_samples(samples: &[BuildSample]) -> RunSampleOutcomeTally {
+    let mut realized_drvs = BTreeSet::new();
+    let mut failed_drvs = BTreeSet::new();
+    for s in samples {
+        if s.succeeded {
+            realized_drvs.insert(s.drv_path.clone());
+        } else if !s.preempted {
+            failed_drvs.insert(s.drv_path.clone());
+        }
+    }
+    failed_drvs.retain(|drv| !realized_drvs.contains(drv));
+    RunSampleOutcomeTally {
+        realized_drvs,
+        failed_drvs,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MetricAvgPeak {
@@ -127,89 +154,50 @@ pub fn compute_run_diff(
 
     let pkg_a = aggregate_run_packages(&samples_a);
     let pkg_b = aggregate_run_packages(&samples_b);
+    let (common_rows, only_in_a, only_in_b) = build_common_pkg_diffs(&pkg_a, &pkg_b);
 
-    let mut common_rows = Vec::new();
-    let mut only_in_a = 0usize;
-    for (key, a) in &pkg_a {
-        if let Some(b) = pkg_b.get(key) {
-            let wall_delta_sec = b.wall_sec - a.wall_sec;
-            let wall_delta_pct = pct_delta_f64(a.wall_sec, b.wall_sec);
-            let mem_delta_bytes = match (a.peak_mem_bytes, b.peak_mem_bytes) {
-                (Some(ma), Some(mb)) => i64::try_from(mb as i128 - ma as i128).ok(),
-                _ => None,
-            };
-            let mem_delta_pct = match (a.peak_mem_bytes, b.peak_mem_bytes) {
-                (Some(ma), Some(mb)) if ma > 0 => Some((mb as f64 - ma as f64) / ma as f64 * 100.0),
-                _ => None,
-            };
-            common_rows.push(PkgDiffRow {
-                pkg_key: key.clone(),
-                wall_a_sec: a.wall_sec,
-                wall_b_sec: b.wall_sec,
-                wall_delta_sec,
-                wall_delta_pct,
-                cores_a: a.assigned_cores,
-                cores_b: b.assigned_cores,
-                mem_a_bytes: a.peak_mem_bytes,
-                mem_b_bytes: b.peak_mem_bytes,
-                mem_delta_bytes,
-                mem_delta_pct,
-            });
-        } else {
-            only_in_a += 1;
-        }
-    }
-    let only_in_b = pkg_b.keys().filter(|k| !pkg_a.contains_key(*k)).count();
-
-    let mut duration_regressions: Vec<PkgDiffRow> = common_rows
-        .iter()
-        .filter(|r| r.wall_delta_sec > 0.0)
-        .cloned()
-        .collect();
-    duration_regressions.sort_by(|a, b| {
-        b.wall_delta_sec
-            .total_cmp(&a.wall_delta_sec)
-            .then_with(|| a.pkg_key.cmp(&b.pkg_key))
-    });
-    duration_regressions.truncate(top);
-
-    let mut duration_improvements: Vec<PkgDiffRow> = common_rows
-        .iter()
-        .filter(|r| r.wall_delta_sec < 0.0)
-        .cloned()
-        .collect();
-    duration_improvements.sort_by(|a, b| {
-        a.wall_delta_sec
-            .total_cmp(&b.wall_delta_sec)
-            .then_with(|| a.pkg_key.cmp(&b.pkg_key))
-    });
-    duration_improvements.truncate(top);
-
-    let mut memory_regressions: Vec<PkgDiffRow> = common_rows
-        .iter()
-        .filter(|r| r.mem_delta_bytes.is_some_and(|d| d > 0))
-        .cloned()
-        .collect();
-    memory_regressions.sort_by(|a, b| {
-        b.mem_delta_bytes
-            .unwrap_or(0)
-            .cmp(&a.mem_delta_bytes.unwrap_or(0))
-            .then_with(|| a.pkg_key.cmp(&b.pkg_key))
-    });
-    memory_regressions.truncate(top);
-
-    let mut memory_improvements: Vec<PkgDiffRow> = common_rows
-        .iter()
-        .filter(|r| r.mem_delta_bytes.is_some_and(|d| d < 0))
-        .cloned()
-        .collect();
-    memory_improvements.sort_by(|a, b| {
-        a.mem_delta_bytes
-            .unwrap_or(0)
-            .cmp(&b.mem_delta_bytes.unwrap_or(0))
-            .then_with(|| a.pkg_key.cmp(&b.pkg_key))
-    });
-    memory_improvements.truncate(top);
+    let duration_regressions = select_top_rows(
+        &common_rows,
+        top,
+        |r| r.wall_delta_sec > 0.0,
+        |a, b| {
+            b.wall_delta_sec
+                .total_cmp(&a.wall_delta_sec)
+                .then_with(|| a.pkg_key.cmp(&b.pkg_key))
+        },
+    );
+    let duration_improvements = select_top_rows(
+        &common_rows,
+        top,
+        |r| r.wall_delta_sec < 0.0,
+        |a, b| {
+            a.wall_delta_sec
+                .total_cmp(&b.wall_delta_sec)
+                .then_with(|| a.pkg_key.cmp(&b.pkg_key))
+        },
+    );
+    let memory_regressions = select_top_rows(
+        &common_rows,
+        top,
+        |r| r.mem_delta_bytes.is_some_and(|d| d > 0),
+        |a, b| {
+            b.mem_delta_bytes
+                .unwrap_or(0)
+                .cmp(&a.mem_delta_bytes.unwrap_or(0))
+                .then_with(|| a.pkg_key.cmp(&b.pkg_key))
+        },
+    );
+    let memory_improvements = select_top_rows(
+        &common_rows,
+        top,
+        |r| r.mem_delta_bytes.is_some_and(|d| d < 0),
+        |a, b| {
+            a.mem_delta_bytes
+                .unwrap_or(0)
+                .cmp(&b.mem_delta_bytes.unwrap_or(0))
+                .then_with(|| a.pkg_key.cmp(&b.pkg_key))
+        },
+    );
 
     Ok(RunDiffReport {
         run_a: summary_a,
@@ -226,6 +214,65 @@ pub fn compute_run_diff(
     })
 }
 
+fn build_common_pkg_diffs(
+    pkg_a: &BTreeMap<PkgKey, RunPkgAgg>,
+    pkg_b: &BTreeMap<PkgKey, RunPkgAgg>,
+) -> (Vec<PkgDiffRow>, usize, usize) {
+    let mut common_rows = Vec::new();
+    let mut only_in_a = 0usize;
+    for (key, a) in pkg_a {
+        if let Some(b) = pkg_b.get(key) {
+            common_rows.push(build_pkg_diff_row(key, a, b));
+        } else {
+            only_in_a += 1;
+        }
+    }
+    let only_in_b = pkg_b.keys().filter(|k| !pkg_a.contains_key(*k)).count();
+    (common_rows, only_in_a, only_in_b)
+}
+
+fn build_pkg_diff_row(key: &PkgKey, a: &RunPkgAgg, b: &RunPkgAgg) -> PkgDiffRow {
+    let wall_delta_sec = b.wall_sec - a.wall_sec;
+    let wall_delta_pct = pct_delta_f64(a.wall_sec, b.wall_sec);
+    let mem_delta_bytes = match (a.peak_mem_bytes, b.peak_mem_bytes) {
+        (Some(ma), Some(mb)) => i64::try_from(mb as i128 - ma as i128).ok(),
+        _ => None,
+    };
+    let mem_delta_pct = match (a.peak_mem_bytes, b.peak_mem_bytes) {
+        (Some(ma), Some(mb)) if ma > 0 => Some((mb as f64 - ma as f64) / ma as f64 * 100.0),
+        _ => None,
+    };
+    PkgDiffRow {
+        pkg_key: key.clone(),
+        wall_a_sec: a.wall_sec,
+        wall_b_sec: b.wall_sec,
+        wall_delta_sec,
+        wall_delta_pct,
+        cores_a: a.assigned_cores,
+        cores_b: b.assigned_cores,
+        mem_a_bytes: a.peak_mem_bytes,
+        mem_b_bytes: b.peak_mem_bytes,
+        mem_delta_bytes,
+        mem_delta_pct,
+    }
+}
+
+fn select_top_rows<P, C>(
+    rows: &[PkgDiffRow],
+    top: usize,
+    predicate: P,
+    mut cmp: C,
+) -> Vec<PkgDiffRow>
+where
+    P: Fn(&PkgDiffRow) -> bool,
+    C: FnMut(&PkgDiffRow, &PkgDiffRow) -> Ordering,
+{
+    let mut selected: Vec<PkgDiffRow> = rows.iter().filter(|r| predicate(r)).cloned().collect();
+    selected.sort_by(&mut cmp);
+    selected.truncate(top);
+    selected
+}
+
 pub fn summarize_run(
     run: &RunRecord,
     samples: &[BuildSample],
@@ -233,87 +280,23 @@ pub fn summarize_run(
     state_dir: Option<&Path>,
 ) -> RunSummary {
     let elapsed_sec = compute_elapsed_sec(run, samples, telemetry);
+    let tally = summarize_run_samples(samples);
 
-    let mut realized_drvs: BTreeSet<&DrvPath> = BTreeSet::new();
-    let mut non_preempted_fail_drvs: BTreeSet<&DrvPath> = BTreeSet::new();
-    for s in samples {
-        if s.succeeded {
-            realized_drvs.insert(&s.drv_path);
-        } else if !s.preempted {
-            non_preempted_fail_drvs.insert(&s.drv_path);
-        }
-    }
-    let failed_drvs: BTreeSet<DrvPath> = non_preempted_fail_drvs
-        .into_iter()
-        .filter(|d| !realized_drvs.contains(d))
-        .cloned()
-        .collect();
-    let realized_owned: BTreeSet<DrvPath> = realized_drvs.into_iter().cloned().collect();
-
-    let (cached, pruned) = match state_dir
-        .and_then(|dir| load_run_dag_sidecar(dir, run.run_id).ok().flatten())
-    {
-        Some(sidecar) => {
-            let pruned_count = count_pruned_from_sidecar(&sidecar, &realized_owned, &failed_drvs);
-            (Some(sidecar.dry_run.to_fetch.len()), Some(pruned_count))
-        }
-        None => (None, None),
-    };
+    let (cached, pruned) =
+        match state_dir.and_then(|dir| load_run_dag_sidecar(dir, run.run_id).ok().flatten()) {
+            Some(sidecar) => {
+                let pruned_count =
+                    count_pruned_from_sidecar(&sidecar, &tally.realized_drvs, &tally.failed_drvs);
+                (Some(sidecar.dry_run.to_fetch.len()), Some(pruned_count))
+            }
+            None => (None, None),
+        };
 
     let sweep = sweep_samples(samples);
     let (mean_concurrency, peak_concurrency, mean_active_cores, peak_active_cores) =
-        if !telemetry.is_empty() {
-            let n = telemetry.len() as f64;
-            let mean_jobs = telemetry
-                .iter()
-                .map(|t| f64::from(t.active_jobs))
-                .sum::<f64>()
-                / n;
-            let peak_jobs = telemetry
-                .iter()
-                .map(|t| t.active_jobs)
-                .max()
-                .unwrap_or(0)
-                .max(sweep.peak_jobs);
-            let mean_cores = telemetry
-                .iter()
-                .map(|t| f64::from(t.cores_used))
-                .sum::<f64>()
-                / n;
-            let peak_cores = telemetry
-                .iter()
-                .map(|t| f64::from(t.cores_used))
-                .fold(0.0_f64, f64::max)
-                .max(f64::from(sweep.peak_cores));
-            (
-                Some(mean_jobs),
-                Some(peak_jobs),
-                Some(mean_cores),
-                Some(peak_cores),
-            )
-        } else if sweep.has_data {
-            (
-                Some(sweep.mean_jobs),
-                Some(sweep.peak_jobs),
-                Some(sweep.mean_cores),
-                Some(f64::from(sweep.peak_cores)),
-            )
-        } else {
-            (None, None, None, None)
-        };
-
+        summarize_concurrency(telemetry, &sweep);
     let peak_ram_bytes = samples.iter().filter_map(|s| s.peak_total_mem_bytes).max();
-    let sample_swap = samples.iter().filter_map(|s| s.peak_swap_bytes).max();
-    let tel_swap = telemetry
-        .iter()
-        .map(|t| t.disk_swap_used_bytes.saturating_add(t.zram_used_bytes))
-        .max();
-    let peak_swap_bytes = match (sample_swap, tel_swap) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
+    let peak_swap_bytes = resolve_peak_swap_bytes(samples, telemetry);
     let min_mem_avail_bytes = telemetry.iter().map(|t| t.mem_avail_bytes).min();
 
     RunSummary {
@@ -324,9 +307,9 @@ pub fn summarize_run(
         started_at: run.started_at,
         finished_at: run.finished_at,
         elapsed_sec,
-        realized: realized_owned.len(),
+        realized: tally.realized_drvs.len(),
         cached,
-        failed: failed_drvs.len(),
+        failed: tally.failed_drvs.len(),
         pruned,
         sample_count: samples.len(),
         retry_samples: samples.iter().filter(|s| s.retry_count > 0).count(),
@@ -345,6 +328,68 @@ pub fn summarize_run(
         psi_cpu_some10: avg_peak(telemetry.iter().filter_map(|t| t.psi_cpu_some10)),
         user_psi_cpu_some10: avg_peak(telemetry.iter().filter_map(|t| t.user_psi_cpu_some10)),
         non_build_busy_cores: avg_peak(telemetry.iter().filter_map(|t| t.non_build_busy_cores)),
+    }
+}
+
+fn summarize_concurrency(
+    telemetry: &[RunTelemetrySample],
+    sweep: &SampleSweep,
+) -> (Option<f64>, Option<u16>, Option<f64>, Option<f64>) {
+    if !telemetry.is_empty() {
+        let n = telemetry.len() as f64;
+        let mean_jobs = telemetry
+            .iter()
+            .map(|t| f64::from(t.active_jobs))
+            .sum::<f64>()
+            / n;
+        let peak_jobs = telemetry
+            .iter()
+            .map(|t| t.active_jobs)
+            .max()
+            .unwrap_or(0)
+            .max(sweep.peak_jobs);
+        let mean_cores = telemetry
+            .iter()
+            .map(|t| f64::from(t.cores_used))
+            .sum::<f64>()
+            / n;
+        let peak_cores = telemetry
+            .iter()
+            .map(|t| f64::from(t.cores_used))
+            .fold(0.0_f64, f64::max)
+            .max(f64::from(sweep.peak_cores));
+        return (
+            Some(mean_jobs),
+            Some(peak_jobs),
+            Some(mean_cores),
+            Some(peak_cores),
+        );
+    }
+    if sweep.has_data {
+        return (
+            Some(sweep.mean_jobs),
+            Some(sweep.peak_jobs),
+            Some(sweep.mean_cores),
+            Some(f64::from(sweep.peak_cores)),
+        );
+    }
+    (None, None, None, None)
+}
+
+fn resolve_peak_swap_bytes(
+    samples: &[BuildSample],
+    telemetry: &[RunTelemetrySample],
+) -> Option<u64> {
+    let sample_swap = samples.iter().filter_map(|s| s.peak_swap_bytes).max();
+    let tel_swap = telemetry
+        .iter()
+        .map(|t| t.disk_swap_used_bytes.saturating_add(t.zram_used_bytes))
+        .max();
+    match (sample_swap, tel_swap) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     }
 }
 
@@ -386,33 +431,11 @@ fn count_pruned_from_sidecar(
     if failed.is_empty() {
         return 0;
     }
-    let build_set: BTreeSet<&DrvPath> = sidecar.dry_run.to_build.iter().collect();
-    let mut dependents: BTreeMap<&DrvPath, Vec<&DrvPath>> = BTreeMap::new();
-    for drv in &sidecar.dry_run.to_build {
-        if let Some(meta) = sidecar.metas.get(drv) {
-            for dep in meta.input_drvs.keys() {
-                if build_set.contains(dep) {
-                    dependents.entry(dep).or_default().push(drv);
-                }
-            }
-        }
-    }
-    let mut queue: VecDeque<&DrvPath> = failed.iter().collect();
-    let mut visited: BTreeSet<&DrvPath> = failed.iter().collect();
-    let mut pruned = 0usize;
-    while let Some(curr) = queue.pop_front() {
-        if let Some(children) = dependents.get(curr) {
-            for &child in children {
-                if visited.insert(child) {
-                    if !realized.contains(child) && !failed.contains(child) {
-                        pruned += 1;
-                    }
-                    queue.push_back(child);
-                }
-            }
-        }
-    }
-    pruned
+    ReverseBuildDag::build(&sidecar.dry_run.to_build, &sidecar.metas)
+        .reachable_descendants(failed)
+        .into_iter()
+        .filter(|drv| !realized.contains(*drv) && !failed.contains(*drv))
+        .count()
 }
 
 struct SampleSweep {
@@ -491,35 +514,19 @@ struct RunPkgAgg {
 }
 
 fn aggregate_run_packages(samples: &[BuildSample]) -> BTreeMap<PkgKey, RunPkgAgg> {
-    let mut by_pkg_drv: BTreeMap<(&PkgKey, &DrvPath), Vec<&BuildSample>> = BTreeMap::new();
+    let mut max_mem_per_pkg: BTreeMap<PkgKey, u64> = BTreeMap::new();
     for s in samples {
-        by_pkg_drv
-            .entry((&s.pkg_key, &s.drv_path))
-            .or_default()
-            .push(s);
+        if let Some(mem) = s.peak_total_mem_bytes {
+            max_mem_per_pkg
+                .entry(s.pkg_key.clone())
+                .and_modify(|cur| *cur = (*cur).max(mem))
+                .or_insert(mem);
+        }
     }
 
     let mut per_pkg: BTreeMap<PkgKey, Vec<&BuildSample>> = BTreeMap::new();
-    let mut max_mem_per_pkg: BTreeMap<PkgKey, u64> = BTreeMap::new();
-    for ((pkg, _), group) in by_pkg_drv {
-        for s in &group {
-            if let Some(mem) = s.peak_total_mem_bytes {
-                max_mem_per_pkg
-                    .entry(pkg.clone())
-                    .and_modify(|cur| *cur = (*cur).max(mem))
-                    .or_insert(mem);
-            }
-        }
-        let chosen = group
-            .iter()
-            .copied()
-            .rev()
-            .find(|s| s.succeeded && !s.preempted)
-            .or_else(|| group.iter().copied().rev().find(|s| !s.preempted))
-            .or_else(|| group.last().copied());
-        if let Some(rep) = chosen {
-            per_pkg.entry(pkg.clone()).or_default().push(rep);
-        }
+    for rep in representative_samples_by_drv(samples).into_values() {
+        per_pkg.entry(rep.pkg_key.clone()).or_default().push(rep);
     }
 
     let mut out = BTreeMap::new();
@@ -584,10 +591,36 @@ pub fn format_run_diff_json(report: &RunDiffReport) -> Result<String> {
 }
 
 pub fn format_run_diff_human(report: &RunDiffReport) -> String {
+    let mut out = String::new();
+    append_diff_header(&mut out, report);
+    append_summary_table(&mut out, report);
+    append_psi_summary_rows(&mut out, &report.run_a, &report.run_b);
+    append_duration_section(
+        &mut out,
+        "Top Duration Regressions",
+        &report.duration_regressions,
+    );
+    append_duration_section(
+        &mut out,
+        "Top Duration Improvements",
+        &report.duration_improvements,
+    );
+    append_memory_section(
+        &mut out,
+        "Top Peak-Memory Regressions",
+        &report.memory_regressions,
+    );
+    append_memory_section(
+        &mut out,
+        "Top Peak-Memory Improvements",
+        &report.memory_improvements,
+    );
+    out
+}
+
+fn append_diff_header(out: &mut String, report: &RunDiffReport) {
     let a = &report.run_a;
     let b = &report.run_b;
-    let mut out = String::new();
-
     let _ = writeln!(
         out,
         "Run #{} ({}, {}) vs Run #{} ({}, {})",
@@ -607,80 +640,73 @@ pub fn format_run_diff_human(report: &RunDiffReport) -> String {
         format!("RUN #{}", b.run_id),
         "DELTA",
     );
+}
 
-    let _ = writeln!(
-        out,
-        "{:<24}  {:>16}  {:>16}  {:>20}",
-        "Makespan",
-        format_duration(a.elapsed_sec),
-        format_duration(b.elapsed_sec),
-        format_signed_duration_pct(report.elapsed_delta_sec, report.elapsed_delta_pct),
-    );
-    let _ = writeln!(
-        out,
-        "{:<24}  {:>16}  {:>16}  {:>20}",
-        "Realized",
-        a.realized,
-        b.realized,
-        format_signed_isize(b.realized as isize - a.realized as isize),
-    );
-    let _ = writeln!(
-        out,
-        "{:<24}  {:>16}  {:>16}  {:>20}",
-        "Cached",
-        format_opt_usize(a.cached),
-        format_opt_usize(b.cached),
-        format_opt_usize_delta(a.cached, b.cached),
-    );
-    let _ = writeln!(
-        out,
-        "{:<24}  {:>16}  {:>16}  {:>20}",
-        "Failed",
-        a.failed,
-        b.failed,
-        format_signed_isize(b.failed as isize - a.failed as isize),
-    );
-    let _ = writeln!(
-        out,
-        "{:<24}  {:>16}  {:>16}  {:>20}",
-        "Pruned",
-        format_opt_usize(a.pruned),
-        format_opt_usize(b.pruned),
-        format_opt_usize_delta(a.pruned, b.pruned),
-    );
-    let _ = writeln!(
-        out,
-        "{:<24}  {:>16}  {:>16}  {:>20}",
-        "Concurrency (mean/peak)",
-        format_conc_pair(a.mean_concurrency, a.peak_concurrency),
-        format_conc_pair(b.mean_concurrency, b.peak_concurrency),
-        format_opt_f64_delta(a.mean_concurrency, b.mean_concurrency, "j"),
-    );
-    let _ = writeln!(
-        out,
-        "{:<24}  {:>16}  {:>16}  {:>20}",
-        "Active cores (mean/peak)",
-        format_core_pair(a.mean_active_cores, a.peak_active_cores),
-        format_core_pair(b.mean_active_cores, b.peak_active_cores),
-        format_opt_f64_delta(a.mean_active_cores, b.mean_active_cores, "c"),
-    );
-    let _ = writeln!(
-        out,
-        "{:<24}  {:>16}  {:>16}  {:>20}",
-        "Peak build RAM",
-        format_opt_bytes(a.peak_ram_bytes),
-        format_opt_bytes(b.peak_ram_bytes),
-        format_opt_bytes_delta(a.peak_ram_bytes, b.peak_ram_bytes),
-    );
-    let _ = writeln!(
-        out,
-        "{:<24}  {:>16}  {:>16}  {:>20}",
-        "Peak swap",
-        format_opt_bytes(a.peak_swap_bytes),
-        format_opt_bytes(b.peak_swap_bytes),
-        format_opt_bytes_delta(a.peak_swap_bytes, b.peak_swap_bytes),
-    );
+fn append_summary_table(out: &mut String, report: &RunDiffReport) {
+    let a = &report.run_a;
+    let b = &report.run_b;
+    let rows = [
+        (
+            "Makespan",
+            format_duration(a.elapsed_sec),
+            format_duration(b.elapsed_sec),
+            format_signed_duration_pct(report.elapsed_delta_sec, report.elapsed_delta_pct),
+        ),
+        (
+            "Realized",
+            a.realized.to_string(),
+            b.realized.to_string(),
+            format_signed_isize(b.realized as isize - a.realized as isize),
+        ),
+        (
+            "Cached",
+            format_opt_usize(a.cached),
+            format_opt_usize(b.cached),
+            format_opt_usize_delta(a.cached, b.cached),
+        ),
+        (
+            "Failed",
+            a.failed.to_string(),
+            b.failed.to_string(),
+            format_signed_isize(b.failed as isize - a.failed as isize),
+        ),
+        (
+            "Pruned",
+            format_opt_usize(a.pruned),
+            format_opt_usize(b.pruned),
+            format_opt_usize_delta(a.pruned, b.pruned),
+        ),
+        (
+            "Concurrency (mean/peak)",
+            format_conc_pair(a.mean_concurrency, a.peak_concurrency),
+            format_conc_pair(b.mean_concurrency, b.peak_concurrency),
+            format_opt_f64_delta(a.mean_concurrency, b.mean_concurrency, "j"),
+        ),
+        (
+            "Active cores (mean/peak)",
+            format_core_pair(a.mean_active_cores, a.peak_active_cores),
+            format_core_pair(b.mean_active_cores, b.peak_active_cores),
+            format_opt_f64_delta(a.mean_active_cores, b.mean_active_cores, "c"),
+        ),
+        (
+            "Peak build RAM",
+            format_opt_bytes(a.peak_ram_bytes),
+            format_opt_bytes(b.peak_ram_bytes),
+            format_opt_bytes_delta(a.peak_ram_bytes, b.peak_ram_bytes),
+        ),
+        (
+            "Peak swap",
+            format_opt_bytes(a.peak_swap_bytes),
+            format_opt_bytes(b.peak_swap_bytes),
+            format_opt_bytes_delta(a.peak_swap_bytes, b.peak_swap_bytes),
+        ),
+    ];
+    for (label, col_a, col_b, delta) in rows {
+        let _ = writeln!(out, "{label:<24}  {col_a:>16}  {col_b:>16}  {delta:>20}");
+    }
+}
 
+fn append_psi_summary_rows(out: &mut String, a: &RunSummary, b: &RunSummary) {
     if a.telemetry_samples == 0 || b.telemetry_samples == 0 {
         let _ = writeln!(
             out,
@@ -739,29 +765,6 @@ pub fn format_run_diff_human(report: &RunDiffReport) -> String {
             );
         }
     }
-
-    append_duration_section(
-        &mut out,
-        "Top Duration Regressions",
-        &report.duration_regressions,
-    );
-    append_duration_section(
-        &mut out,
-        "Top Duration Improvements",
-        &report.duration_improvements,
-    );
-    append_memory_section(
-        &mut out,
-        "Top Peak-Memory Regressions",
-        &report.memory_regressions,
-    );
-    append_memory_section(
-        &mut out,
-        "Top Peak-Memory Improvements",
-        &report.memory_improvements,
-    );
-
-    out
 }
 
 fn append_duration_section(out: &mut String, title: &str, rows: &[PkgDiffRow]) {
