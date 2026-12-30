@@ -15,9 +15,15 @@ macro_rules! ok_or_interrupted {
 }
 
 mod args;
+mod def;
 mod doctor;
 mod execute;
+mod logs;
 mod plan;
+mod profile_ops;
+mod replay;
+mod run_cmd;
+mod watch;
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -47,16 +53,12 @@ use crate::types::{
 use crate::ui::truncate_chars;
 
 pub use args::{
-    ActivateArgs, BuildArgs, Cli, Commands, CommonPaths, DoctorArgs, PlanArgs, ProfileCommands,
-    StatusArgs, TargetArgs, TraceArgs,
+    ActivateArgs, BuildArgs, Cli, Commands, CommonPaths, DoctorArgs, ImportStrategyArg, LogsArgs,
+    NIX_PACER_VERSION, PlanArgs, ProfileCommands, ReplayArgs, ReportSortArg, RunCommands,
+    RunDiffArgs, StatusArgs, SuggestFormatArg, TargetArgs, TraceArgs, UiModeArg, WatchArgs,
 };
 pub use doctor::parse_nix_major_minor;
 pub use execute::format_run_summary;
-
-pub const NIX_PACER_VERSION: &str = match option_env!("NIX_PACER_VERSION") {
-    Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
-};
 
 pub async fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
@@ -78,6 +80,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Profile { command } => cmd_profile(command),
         Commands::Trace(args) => cmd_trace(args),
+        Commands::Logs(args) => logs::cmd_logs(args),
+        Commands::Watch(args) => watch::cmd_watch(args).await,
+        Commands::Run { command } => run_cmd::cmd_run(command),
+        Commands::Replay(args) => replay::cmd_replay(args).await,
         Commands::Status(args) => cmd_status(args),
         Commands::Doctor(args) => doctor::cmd_doctor(args).await,
     }
@@ -160,7 +166,7 @@ fn cmd_profile(command: ProfileCommands) -> Result<ExitCode> {
                 Some(store) => store.list_all_pkg_profiles()?,
                 None => Vec::new(),
             };
-            let rendered = format_report(&profiles, &policy, sort, top, json)?;
+            let rendered = format_report(&profiles, &policy, sort.into(), top, json)?;
             print!("{rendered}");
             Ok(ExitCode::SUCCESS)
         }
@@ -200,7 +206,7 @@ fn cmd_profile(command: ProfileCommands) -> Result<ExitCode> {
                 None => Vec::new(),
             };
             let result = compute_suggestions(&profiles, &policy, min_confidence);
-            print!("{}", format_suggest(&result, format)?);
+            print!("{}", format_suggest(&result, format.into())?);
             Ok(ExitCode::SUCCESS)
         }
         ProfileCommands::Reset {
@@ -293,6 +299,7 @@ fn cmd_profile(command: ProfileCommands) -> Result<ExitCode> {
                 )
             })?;
             let (db_path, _) = resolve_db_and_state_dir(state_db.as_deref());
+            let strategy = strategy.into();
             let opts = ImportOptions::for_current_host(
                 strategy,
                 allow_cross_arch,
@@ -310,6 +317,14 @@ fn cmd_profile(command: ProfileCommands) -> Result<ExitCode> {
             print!("{}", format_import_summary(&summary, strategy));
             Ok(ExitCode::SUCCESS)
         }
+        ProfileCommands::Rebuild { pkg_key, state_db } => {
+            profile_ops::cmd_profile_rebuild(pkg_key, state_db)
+        }
+        ProfileCommands::Seed {
+            paths,
+            dry_run,
+            common,
+        } => profile_ops::cmd_profile_seed(paths, dry_run, common),
     }
 }
 

@@ -4,16 +4,18 @@ use std::time::UNIX_EPOCH;
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::store::rows::{
     BUILD_SAMPLE_COLS, INSERT_RUN_TELEMETRY_SQL, PKG_PROFILE_COLS, RUN_TELEMETRY_COLS,
-    RawBuildSampleRow, RawDrvStateRow, RawPkgProfileRow, RawRunRow, RawRunTelemetryRow,
-    bool_to_int, execute_insert_run_telemetry, sanitize_f64, sanitize_opt_f64, try_int,
-    try_opt_int,
+    RawBuildSampleRow, RawDrvStateRow, RawFailedSampleRow, RawPkgProfileRow, RawRunRow,
+    RawRunTelemetryRow, bool_to_int, execute_insert_run_telemetry, sanitize_f64, sanitize_opt_f64,
+    try_int, try_opt_int,
 };
 use crate::types::{
     ActivateAction, BuildSample, DrvPath, DrvStateRecord, DrvStateStatus, EnumParseError,
-    FailureClass, PkgKey, PkgProfile, RunOutcome, RunRecord, RunTelemetrySample, ScheduleMode,
+    FailureClass, OomAttributionSource, PkgKey, PkgProfile, RunOutcome, RunRecord,
+    RunTelemetrySample, ScheduleMode,
 };
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
@@ -25,6 +27,8 @@ pub const DEFAULT_TELEMETRY_RETENTION_DAYS: u64 = 30;
 pub const DEFAULT_TELEMETRY_KEEP_RUNS: usize = 20;
 pub const DEFAULT_LOG_RETENTION_DAYS: u64 = 30;
 pub const DEFAULT_LOG_KEEP_FILES: usize = 100;
+pub const DEFAULT_DAG_SIDECAR_RETENTION_DAYS: u64 = DEFAULT_TELEMETRY_RETENTION_DAYS;
+pub const DEFAULT_DAG_SIDECAR_KEEP_RUNS: usize = DEFAULT_TELEMETRY_KEEP_RUNS;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -54,6 +58,22 @@ pub struct MaintenanceReport {
     pub pruned_samples: usize,
     pub pruned_telemetry_rows: usize,
     pub pruned_log_files: usize,
+    pub pruned_dag_sidecars: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedSampleRecord {
+    pub run_id: Option<i64>,
+    pub pkg_key: PkgKey,
+    pub drv_path: DrvPath,
+    pub attempt: u8,
+    pub assigned_cores: u16,
+    pub failure_class: Option<FailureClass>,
+    pub failed_phase: Option<String>,
+    pub exit_code: i32,
+    pub oom_source: OomAttributionSource,
+    pub log_path: Option<String>,
+    pub finished_at: i64,
 }
 
 pub fn cutoff_unix_days_ago(now_unix: i64, days: u64) -> i64 {
@@ -82,9 +102,24 @@ pub fn default_db_path() -> PathBuf {
     default_state_dir().join("state.db")
 }
 
+pub fn live_state_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("live.json")
+}
+
+pub fn run_dag_sidecar_path(state_dir: &Path, run_id: i64) -> PathBuf {
+    state_dir
+        .join("runs")
+        .join(format!("run-{run_id}-dag.json"))
+}
+
+pub fn seeded_state_path(state_dir: &Path) -> PathBuf {
+    state_dir.join("seeded.json")
+}
+
 pub struct Store {
     conn: Connection,
     logs_dir: Option<PathBuf>,
+    runs_dir: Option<PathBuf>,
 }
 
 /// Active SQLite write transaction for atomic multi-step store mutations (such as profile imports).
@@ -144,9 +179,10 @@ impl Store {
                 source,
             })?;
         }
-        let logs_dir = Some(sibling_logs_dir(path));
+        let logs_dir = Some(sibling_subdir(path, "logs"));
+        let runs_dir = Some(sibling_subdir(path, "runs"));
         let conn = Connection::open(path)?;
-        Self::init(conn, true, logs_dir)
+        Self::init(conn, true, logs_dir, runs_dir)
     }
 
     /// Opens an existing SQLite store read-only without creating missing directories, DB files,
@@ -167,6 +203,7 @@ impl Store {
             CURRENT_SCHEMA_VERSION => Ok(Some(Self {
                 conn,
                 logs_dir: None,
+                runs_dir: None,
             })),
             0 => Err(StoreError::UninitializedSchema),
             found => Err(StoreError::IncompatibleSchemaVersion {
@@ -178,13 +215,14 @@ impl Store {
 
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        Self::init(conn, false, None)
+        Self::init(conn, false, None, None)
     }
 
     fn init(
         mut conn: Connection,
         enable_wal: bool,
         logs_dir: Option<PathBuf>,
+        runs_dir: Option<PathBuf>,
     ) -> Result<Self, StoreError> {
         conn.pragma_update(None, "busy_timeout", 5000i64)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -195,7 +233,11 @@ impl Store {
                 row.get::<_, String>(0)
             })?;
         }
-        Ok(Self { conn, logs_dir })
+        Ok(Self {
+            conn,
+            logs_dir,
+            runs_dir,
+        })
     }
 
     pub fn begin_tx(&mut self) -> Result<StoreTx<'_>, StoreError> {
@@ -209,19 +251,34 @@ impl Store {
 
     /// Marks stale in-progress runs from prior crashes, prunes old build samples (>180 days while
     /// keeping >=24 per `pkg_key`), prunes old `run_telemetry` (>30 days or beyond newest 20 runs),
-    /// and prunes saved failure logs in `<state_dir>/logs/` (>30 days or beyond newest 100 files).
+    /// prunes saved failure logs in `<state_dir>/logs/` (>30 days or beyond newest 100 files), and
+    /// prunes stale `run-*-dag.json` sidecars in `<state_dir>/runs/` (>30 days or beyond newest 20).
     pub fn run_startup_maintenance(
         &mut self,
         now_unix: i64,
     ) -> Result<MaintenanceReport, StoreError> {
         let default_logs = self.logs_dir.clone();
-        self.run_startup_maintenance_with_logs(now_unix, default_logs.as_deref())
+        let default_runs = self.runs_dir.clone();
+        self.run_startup_maintenance_with_dirs(
+            now_unix,
+            default_logs.as_deref(),
+            default_runs.as_deref(),
+        )
     }
 
     pub fn run_startup_maintenance_with_logs(
         &mut self,
         now_unix: i64,
         logs_dir: Option<&Path>,
+    ) -> Result<MaintenanceReport, StoreError> {
+        self.run_startup_maintenance_with_dirs(now_unix, logs_dir, None)
+    }
+
+    pub fn run_startup_maintenance_with_dirs(
+        &mut self,
+        now_unix: i64,
+        logs_dir: Option<&Path>,
+        runs_dir: Option<&Path>,
     ) -> Result<MaintenanceReport, StoreError> {
         let tx = self.conn.transaction()?;
         let crashed_runs = mark_stale_runs_crashed_on(&tx, now_unix)?;
@@ -253,11 +310,26 @@ impl Store {
             None => 0,
         };
 
+        let pruned_dag_sidecars = match runs_dir {
+            Some(dir) => prune_run_dag_sidecars(
+                dir,
+                now_unix,
+                DEFAULT_DAG_SIDECAR_RETENTION_DAYS,
+                DEFAULT_DAG_SIDECAR_KEEP_RUNS,
+            )
+            .map_err(|source| StoreError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?,
+            None => 0,
+        };
+
         Ok(MaintenanceReport {
             crashed_runs,
             pruned_samples,
             pruned_telemetry_rows,
             pruned_log_files,
+            pruned_dag_sidecars,
         })
     }
 
@@ -472,7 +544,7 @@ impl Store {
             "SELECT {BUILD_SAMPLE_COLS}
              FROM build_samples
              WHERE run_id = ?1
-             ORDER BY finished_at ASC, sample_id ASC"
+             ORDER BY started_ms ASC, sample_id ASC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
@@ -480,6 +552,111 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         rows.into_iter()
             .map(RawBuildSampleRow::into_sample)
+            .collect()
+    }
+
+    pub fn list_failed_samples(
+        &self,
+        run_id: Option<i64>,
+        pkg_or_drv: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<FailedSampleRecord>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        if matches!(pkg_or_drv, Some(s) if s.trim().is_empty()) {
+            return Ok(Vec::new());
+        }
+        let needle = pkg_or_drv.map(str::trim);
+        let mut stmt = self.conn.prepare(
+            "SELECT run_id, pkg_key, drv_path, retry_count, assigned_cores,
+                    failure_class, failed_phase, exit_code, oom_attribution_source,
+                    log_path, finished_at
+             FROM build_samples
+             WHERE succeeded = 0
+               AND preempted = 0
+               AND (?1 IS NULL OR run_id = ?1)
+               AND (
+                 ?2 IS NULL
+                 OR pkg_key = ?2
+                 OR drv_path = ?2
+                 OR instr(drv_path, ?2) > 0
+                 OR instr(pkg_key, ?2) > 0
+                 OR (log_path IS NOT NULL AND instr(log_path, ?2) > 0)
+               )
+             ORDER BY finished_at DESC, sample_id DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![run_id, needle, try_int::<_, i64>("limit", limit)?],
+                RawFailedSampleRow::from_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(RawFailedSampleRow::into_record)
+            .collect()
+    }
+
+    pub fn list_distinct_sample_pkg_keys(&self) -> Result<Vec<PkgKey>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT pkg_key FROM build_samples ORDER BY pkg_key ASC")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().map(PkgKey).collect())
+    }
+
+    pub fn list_recent_phase_duration_samples(
+        &self,
+        per_pkg_limit: usize,
+    ) -> Result<Vec<(PkgKey, String, f64, u16)>, StoreError> {
+        if per_pkg_limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT pkg_key, phase_durations_json, wall_sec, assigned_cores
+             FROM (
+                 SELECT
+                     pkg_key,
+                     phase_durations_json,
+                     wall_sec,
+                     assigned_cores,
+                     ROW_NUMBER() OVER (
+                         PARTITION BY pkg_key
+                         ORDER BY finished_at DESC, sample_id DESC
+                     ) AS rn
+                 FROM build_samples
+                 WHERE succeeded = 1
+                   AND preempted = 0
+                   AND (failure_class IS NULL OR failure_class NOT IN ('disk_full', 'store_path_missing'))
+             )
+             WHERE rn <= ?1
+             ORDER BY pkg_key ASC, rn ASC",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![try_int::<_, i64>("per_pkg_limit", per_pkg_limit)?],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, f64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|(pkg, json, wall_sec, cores)| {
+                Ok((
+                    PkgKey(pkg),
+                    json,
+                    wall_sec,
+                    try_int("assigned_cores", cores)?,
+                ))
+            })
             .collect()
     }
 
@@ -530,7 +707,17 @@ impl Store {
         retention_days: u64,
         keep_newest_runs: usize,
     ) -> Result<usize, StoreError> {
-        prune_run_telemetry_on(&self.conn, now_unix, retention_days, keep_newest_runs)
+        let pruned =
+            prune_run_telemetry_on(&self.conn, now_unix, retention_days, keep_newest_runs)?;
+        if let Some(dir) = self.runs_dir.as_deref() {
+            prune_run_dag_sidecars(dir, now_unix, retention_days, keep_newest_runs).map_err(
+                |source| StoreError::Io {
+                    path: dir.to_path_buf(),
+                    source,
+                },
+            )?;
+        }
+        Ok(pruned)
     }
 
     pub fn delete_samples_for_pkg(&self, pkg_key: &PkgKey) -> Result<usize, StoreError> {
@@ -648,12 +835,12 @@ fn init_schema(conn: &mut Connection) -> Result<(), StoreError> {
     }
 }
 
-fn sibling_logs_dir(db_path: &Path) -> PathBuf {
+fn sibling_subdir(db_path: &Path, subdir: &str) -> PathBuf {
     db_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join("logs"))
-        .unwrap_or_else(|| PathBuf::from("logs"))
+        .map(|p| p.join(subdir))
+        .unwrap_or_else(|| PathBuf::from(subdir))
 }
 
 fn open_read_only_connection(path: &Path) -> Result<(Connection, u32), StoreError> {
@@ -1014,23 +1201,60 @@ pub fn prune_failure_logs(
     retention_days: u64,
     max_files: usize,
 ) -> std::io::Result<usize> {
-    if !logs_dir.is_dir() {
+    prune_dated_dir_entries(logs_dir, now_unix, retention_days, max_files, |name| {
+        (Path::new(name).extension().and_then(|e| e.to_str()) == Some("log"))
+            .then(|| name.to_owned())
+    })
+}
+
+/// Prunes regular `run-<id>-dag.json` sidecar files in `runs_dir` older than `retention_days` or
+/// exceeding `max_files` newest files. Symlinks, subdirectories, and unrelated files are ignored.
+pub fn prune_run_dag_sidecars(
+    runs_dir: &Path,
+    now_unix: i64,
+    retention_days: u64,
+    max_files: usize,
+) -> std::io::Result<usize> {
+    prune_dated_dir_entries(runs_dir, now_unix, retention_days, max_files, |name| {
+        parse_run_dag_sidecar_id(name).map(|id| (id, name.to_owned()))
+    })
+}
+
+fn parse_run_dag_sidecar_id(name: &str) -> Option<i64> {
+    let rest = name.strip_prefix("run-")?.strip_suffix("-dag.json")?;
+    let id = rest.parse::<i64>().ok()?;
+    (id.to_string() == rest).then_some(id)
+}
+
+fn prune_dated_dir_entries<K, F>(
+    dir: &Path,
+    now_unix: i64,
+    retention_days: u64,
+    max_files: usize,
+    mut extract_key: F,
+) -> std::io::Result<usize>
+where
+    K: Ord,
+    F: FnMut(&str) -> Option<K>,
+{
+    if !dir.is_dir() {
         return Ok(0);
     }
 
     let cutoff_unix = cutoff_unix_days_ago(now_unix, retention_days);
-    let mut entries: Vec<(i64, String, PathBuf)> = Vec::new();
+    let mut entries: Vec<(i64, K, PathBuf)> = Vec::new();
 
-    for entry in std::fs::read_dir(logs_dir)? {
+    for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
         if !file_type.is_file() {
             continue;
         }
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("log") {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        let Some(sort_key) = extract_key(&name) else {
             continue;
-        }
+        };
         let mtime_unix = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -1038,8 +1262,7 @@ pub fn prune_failure_logs(
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let name = entry.file_name().to_string_lossy().into_owned();
-        entries.push((mtime_unix, name, path));
+        entries.push((mtime_unix, sort_key, entry.path()));
     }
 
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
@@ -1976,5 +2199,155 @@ mod tests {
         // Trace (`list_samples_for_run`) and history (`list_samples_for_pkg`) still retain all 15 rows.
         assert_eq!(store.list_samples_for_run(run_id).unwrap().len(), 15);
         assert_eq!(store.list_samples_for_pkg(&key, 20).unwrap().len(), 15);
+    }
+
+    #[test]
+    fn sidecar_paths_and_dag_sidecar_pruning_respect_retention_and_non_sidecars() {
+        let dir = TempDir::new().unwrap();
+        let state_dir = dir.path();
+        assert_eq!(live_state_path(state_dir), state_dir.join("live.json"));
+        assert_eq!(seeded_state_path(state_dir), state_dir.join("seeded.json"));
+        assert_eq!(
+            run_dag_sidecar_path(state_dir, 42),
+            state_dir.join("runs/run-42-dag.json")
+        );
+
+        let db_path = state_dir.join("state.db");
+        let mut store = Store::open(&db_path).unwrap();
+        let runs_dir = state_dir.join("runs");
+        std::fs::create_dir_all(&runs_dir).unwrap();
+
+        let keep_note = runs_dir.join("notes.json");
+        std::fs::write(&keep_note, "{}").unwrap();
+        let sub_dir = runs_dir.join("run-99-dag.json");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        for id in 1..=25 {
+            std::fs::write(run_dag_sidecar_path(state_dir, id), "{}").unwrap();
+        }
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+
+        let report = store.run_startup_maintenance(now_unix).unwrap();
+        assert_eq!(report.pruned_dag_sidecars, 5);
+        assert!(keep_note.exists());
+        assert!(sub_dir.is_dir());
+        for id in 1..=5 {
+            assert!(!run_dag_sidecar_path(state_dir, id).exists());
+        }
+        for id in 6..=25 {
+            assert!(run_dag_sidecar_path(state_dir, id).exists());
+        }
+
+        // Age cutoff clears remaining sidecars while leaving unrelated files untouched.
+        let pruned_old =
+            prune_run_dag_sidecars(&runs_dir, now_unix + 31 * 86_400, 30, 100).unwrap();
+        assert_eq!(pruned_old, 20);
+        assert!(keep_note.exists());
+        assert!(sub_dir.is_dir());
+    }
+
+    #[test]
+    fn list_failed_samples_distinct_pkg_keys_and_phase_duration_samples() {
+        let store = Store::open_in_memory().unwrap();
+        let top = DrvPath::from("/nix/store/00000000000000000000000000000000-top.drv");
+        let run1 = store
+            .create_run(".#host", None, ActivateAction::Build, &top, 1000)
+            .unwrap();
+        let run2 = store
+            .create_run(".#host", None, ActivateAction::Build, &top, 2000)
+            .unwrap();
+
+        // Succeeded non-preempted samples for phase duration helper (ordered newest first per pkg).
+        for idx in 0..4_i64 {
+            let mut ok = sample_fixture("alpha", Some(run1), 1100 + idx);
+            ok.phase_durations_json = format!(r#"{{"buildPhase":{}}}"#, 10 + idx);
+            ok.wall_sec = (12 + idx) as f64;
+            ok.assigned_cores = 8;
+            store.insert_build_sample(&ok).unwrap();
+        }
+        // Preempted non-succeeded sample must be excluded from BOTH failed samples and phase durations.
+        let mut preempted = sample_fixture("alpha", Some(run1), 1150);
+        preempted.succeeded = false;
+        preempted.preempted = true;
+        preempted.exit_code = 143;
+        store.insert_build_sample(&preempted).unwrap();
+
+        // Environmental abort is excluded from phase durations, included in failed samples.
+        let mut failed_r1 = sample_fixture("beta", Some(run1), 1200);
+        failed_r1.drv_path =
+            DrvPath::from("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-beta-1.0.drv");
+        failed_r1.succeeded = false;
+        failed_r1.exit_code = 2;
+        failed_r1.retry_count = 1;
+        failed_r1.assigned_cores = 4;
+        failed_r1.failure_class = Some(FailureClass::OomOrResource);
+        failed_r1.failed_phase = Some("buildPhase".into());
+        failed_r1.oom_attribution_source = OomAttributionSource::CgroupMemoryEvents;
+        failed_r1.log_path = Some("/var/lib/nix-pacer/logs/run-1-beta-bbbbbbbb-a2.log".into());
+        store.insert_build_sample(&failed_r1).unwrap();
+
+        let mut failed_r2 = sample_fixture("gamma", Some(run2), 2100);
+        failed_r2.drv_path =
+            DrvPath::from("/nix/store/cccccccccccccccccccccccccccccccc-gamma-1.0.drv");
+        failed_r2.succeeded = false;
+        failed_r2.exit_code = 1;
+        failed_r2.failure_class = Some(FailureClass::DeterministicCompile);
+        failed_r2.failed_phase = Some("checkPhase".into());
+        failed_r2.log_path = Some("/var/lib/nix-pacer/logs/run-2-gamma-cccccccc-a1.log".into());
+        store.insert_build_sample(&failed_r2).unwrap();
+
+        // Distinct pkg keys sorted lexicographically.
+        assert_eq!(
+            store.list_distinct_sample_pkg_keys().unwrap(),
+            vec![
+                PkgKey::from("alpha"),
+                PkgKey::from("beta"),
+                PkgKey::from("gamma"),
+            ]
+        );
+
+        // Recent phase duration samples cap per pkg and return newest first within each pkg.
+        let phases = store.list_recent_phase_duration_samples(2).unwrap();
+        assert_eq!(phases.len(), 2);
+        assert_eq!(phases[0].0, PkgKey::from("alpha"));
+        assert_eq!(phases[0].1, r#"{"buildPhase":13}"#);
+        assert_eq!(phases[0].2, 15.0);
+        assert_eq!(phases[0].3, 8);
+        assert_eq!(phases[1].1, r#"{"buildPhase":12}"#);
+
+        // Failed samples query across runs, by run_id, and by pkg/drv/log substring.
+        let all_failed = store.list_failed_samples(None, None, 10).unwrap();
+        assert_eq!(all_failed.len(), 2);
+        assert_eq!(all_failed[0].pkg_key, PkgKey::from("gamma"));
+        assert_eq!(all_failed[0].attempt, 1);
+        assert_eq!(all_failed[1].pkg_key, PkgKey::from("beta"));
+        assert_eq!(all_failed[1].attempt, 2);
+        assert_eq!(all_failed[1].assigned_cores, 4);
+        assert_eq!(
+            all_failed[1].oom_source,
+            OomAttributionSource::CgroupMemoryEvents
+        );
+
+        let by_run1 = store.list_failed_samples(Some(run1), None, 10).unwrap();
+        assert_eq!(by_run1.len(), 1);
+        assert_eq!(by_run1[0].run_id, Some(run1));
+        assert_eq!(by_run1[0].failed_phase.as_deref(), Some("buildPhase"));
+
+        assert_eq!(
+            store
+                .list_failed_samples(None, Some("cccccccc"), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .list_failed_samples(None, Some("   "), 10)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

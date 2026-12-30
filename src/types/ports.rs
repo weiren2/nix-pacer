@@ -8,9 +8,9 @@ use tokio::sync::mpsc;
 
 use super::{
     Accelerator, BuildCancel, BuildOutcome, BuildRequest, CgroupSample, CgroupTarget, DaemonConfig,
-    DrainTarget, DrvMeta, DrvPath, DryRunPlan, FailureReport, HostCapabilities, ModeSource,
-    NixPassthroughArgs, PkgKey, PressureBand, RunOutcome, ScheduleMode, StorePath, SystemSnapshot,
-    WorkerEvent,
+    DeferReason, DrainTarget, DrvMeta, DrvPath, DryRunPlan, FailureReport, HostCapabilities,
+    ModeSource, NixPassthroughArgs, PkgKey, PressureBand, RunOutcome, ScheduleMode, StorePath,
+    SystemSnapshot, WorkerEvent,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +30,8 @@ pub struct ActiveBuildSummary {
     pub cores: u16,
     pub phase: Option<String>,
     pub elapsed_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_sec: Option<f64>,
     pub live_commit_bytes: u64,
     pub predicted_peak_bytes: u64,
     pub attempt: u8,
@@ -45,6 +47,8 @@ pub struct UiSnapshot {
     pub pending: usize,
     pub pressure_band: PressureBand,
     pub drain_target: DrainTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_reason: Option<DeferReason>,
     pub effective_ram_bytes: u64,
     pub admit_budget_bytes: u64,
     pub mem_avail_bytes: u64,
@@ -57,8 +61,18 @@ pub struct UiSnapshot {
     pub psi_io_full10: f64,
     pub cores_used: u16,
     pub core_budget: u16,
+    #[serde(default)]
+    pub base_core_budget: u16,
+    #[serde(default)]
+    pub cpu_contention_trim: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_build_busy_cores: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_psi_cpu_some10: Option<f64>,
     pub active_builds: Vec<ActiveBuildSummary>,
     pub elapsed_sec: f64,
+    #[serde(default)]
+    pub timestamp_unix: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -1,6 +1,4 @@
-use std::path::PathBuf;
-
-use clap::{Args, Parser, Subcommand};
+use std::str::FromStr;
 
 use crate::config::policy::PolicyOverrides;
 use crate::profiler::advisor::{ReportSort, SuggestFormat};
@@ -8,98 +6,73 @@ use crate::profiler::bundle::ImportStrategy;
 use crate::types::CoreSpec;
 use crate::ui::UiMode;
 
-use super::NIX_PACER_VERSION;
+pub use super::def::*;
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "nix-pacer",
-    version = NIX_PACER_VERSION,
-    about = "Adaptive, profiling local NixOS build orchestrator"
-)]
-pub struct Cli {
-    #[command(subcommand)]
-    pub command: Commands,
+impl From<UiModeArg> for UiMode {
+    fn from(value: UiModeArg) -> Self {
+        match value {
+            UiModeArg::Auto => Self::Auto,
+            UiModeArg::Ansi => Self::Ansi,
+            UiModeArg::Plain => Self::Plain,
+            UiModeArg::Json => Self::Json,
+        }
+    }
 }
 
-#[derive(Debug, Subcommand)]
-pub enum Commands {
-    /// Evaluate a flake target and show the unbuilt DAG, orthogonal modes, and critical-path order.
-    Plan(PlanArgs),
-    /// Build a flake target with adaptive memory/PSI pacing and empirical profiling.
-    Build(BuildArgs),
-    /// Build and activate a NixOS configuration (`switch`).
-    Switch(ActivateArgs),
-    /// Build and test a NixOS configuration without updating `/nix/var/nix/profiles/system`.
-    Test(ActivateArgs),
-    /// Build and register a NixOS configuration for next boot (`boot`).
-    Boot(ActivateArgs),
-    /// Inspect, report, suggest, export, import, or reset empirical package build profiles.
-    Profile {
-        #[command(subcommand)]
-        command: ProfileCommands,
-    },
-    /// Export a Perfetto / Chrome Trace JSON timeline for a recorded build run.
-    Trace(TraceArgs),
-    /// Show active run lock, recent runs, permanent failures, and profiled package counts.
-    Status(StatusArgs),
-    /// Verify Nix, trust, cgroup v2 delegation, PSI, build UIDs, swap/ZFS capabilities, policy, and DB.
-    Doctor(DoctorArgs),
+impl From<ReportSortArg> for ReportSort {
+    fn from(value: ReportSortArg) -> Self {
+        match value {
+            ReportSortArg::Mem => Self::Mem,
+            ReportSortArg::Time => Self::Time,
+            ReportSortArg::Oversub => Self::Oversub,
+            ReportSortArg::Flaky => Self::Flaky,
+            ReportSortArg::Efficiency => Self::Efficiency,
+        }
+    }
 }
 
-#[derive(Debug, Args)]
-pub struct CommonPaths {
-    /// Path to policy JSON (defaults to /etc/nix-pacer/policy.json if present).
-    #[arg(long)]
-    pub policy: Option<PathBuf>,
-
-    /// Path to SQLite state database (defaults to $XDG_STATE_HOME/nix-pacer/state.db).
-    #[arg(long)]
-    pub state_db: Option<PathBuf>,
+impl From<SuggestFormatArg> for SuggestFormat {
+    fn from(value: SuggestFormatArg) -> Self {
+        match value {
+            SuggestFormatArg::Nix => Self::Nix,
+            SuggestFormatArg::Diff => Self::Diff,
+            SuggestFormatArg::Json => Self::Json,
+        }
+    }
 }
 
-#[derive(Debug, Args)]
-pub struct TargetArgs {
-    /// Flake reference (e.g. `.#my-host`) or direct `/nix/store/*.drv` path.
-    pub flake_ref: String,
+impl From<ImportStrategyArg> for ImportStrategy {
+    fn from(value: ImportStrategyArg) -> Self {
+        match value {
+            ImportStrategyArg::Merge => Self::Merge,
+            ImportStrategyArg::PreferLocal => Self::PreferLocal,
+            ImportStrategyArg::Replace => Self::Replace,
+        }
+    }
+}
 
-    #[command(flatten)]
-    pub paths: CommonPaths,
-
-    /// Override concurrent green core budget (integer or percentage like `75%`).
-    #[arg(long)]
-    pub cores: Option<CoreSpec>,
-
-    /// Override solo/exclusive core budget (integer or percentage like `100%`).
-    #[arg(long)]
-    pub solo_cores: Option<CoreSpec>,
-
-    /// Override maximum concurrent nix build jobs.
-    #[arg(short = 'j', long)]
-    pub max_jobs: Option<u16>,
-
-    /// Disable automatic application of empirical package profiles for this run.
-    #[arg(long)]
-    pub no_auto_profile: bool,
-
-    /// Ignore cached permanent failure markers from prior runs.
-    #[arg(long)]
-    pub retry_failed: bool,
-
-    /// Output / UI renderer (`auto`, `ansi`, `plain`, `json`).
-    #[arg(long, default_value = "auto")]
-    pub ui: UiMode,
-
-    /// Additional Nix arguments passed after `--` (nix-pacer-managed flags are rejected).
-    #[arg(last = true, value_name = "NIX_ARGS")]
-    pub nix_args: Vec<String>,
+pub fn parse_core_spec_opt(raw: Option<&str>) -> Option<CoreSpec> {
+    raw.and_then(|s| CoreSpec::from_str(s).ok())
 }
 
 impl TargetArgs {
-    pub(crate) fn policy_overrides(&self) -> PolicyOverrides {
+    pub fn parsed_cores(&self) -> Option<CoreSpec> {
+        parse_core_spec_opt(self.cores.as_deref())
+    }
+
+    pub fn parsed_solo_cores(&self) -> Option<CoreSpec> {
+        parse_core_spec_opt(self.solo_cores.as_deref())
+    }
+
+    pub fn ui_mode(&self) -> UiMode {
+        self.ui.into()
+    }
+
+    pub fn policy_overrides(&self) -> PolicyOverrides {
         PolicyOverrides {
             config_path: self.paths.policy.clone(),
-            cores: self.cores,
-            solo_cores: self.solo_cores,
+            cores: self.parsed_cores(),
+            solo_cores: self.parsed_solo_cores(),
             max_jobs: self.max_jobs,
             auto_apply_profiles: self.no_auto_profile.then_some(false),
             ..Default::default()
@@ -107,162 +80,38 @@ impl TargetArgs {
     }
 }
 
-#[derive(Debug, Args)]
-pub struct PlanArgs {
-    #[command(flatten)]
-    pub target: TargetArgs,
+impl WatchArgs {
+    pub fn ui_mode(&self) -> UiMode {
+        self.ui.into()
+    }
 }
 
-#[derive(Debug, Args)]
-pub struct BuildArgs {
-    #[command(flatten)]
-    pub target: TargetArgs,
-}
+impl ReplayArgs {
+    pub fn parsed_cores(&self) -> Option<CoreSpec> {
+        parse_core_spec_opt(self.cores.as_deref())
+    }
 
-#[derive(Debug, Args)]
-pub struct ActivateArgs {
-    #[command(flatten)]
-    pub build: BuildArgs,
+    pub fn parsed_solo_cores(&self) -> Option<CoreSpec> {
+        parse_core_spec_opt(self.solo_cores.as_deref())
+    }
 
-    /// Remote target host (`user@host`) for pin-verified `nix copy` + `ssh -t` activation.
-    #[arg(long)]
-    pub target_host: Option<String>,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum ProfileCommands {
-    /// Show ranked empirical package profiles.
-    Report {
-        #[arg(long, default_value = "mem")]
-        sort: ReportSort,
-
-        #[arg(long, default_value_t = 25)]
-        top: usize,
-
-        #[arg(long)]
-        json: bool,
-
-        #[command(flatten)]
-        paths: CommonPaths,
-    },
-    /// Inspect detailed metrics, phase breakdown, and sample history for one `pkg_key`.
-    Inspect {
-        pkg_key: String,
-
-        #[arg(long)]
-        history: bool,
-
-        #[command(flatten)]
-        paths: CommonPaths,
-    },
-    /// Suggest declarative NixOS rules (`match.pkgKey`) and flag stale manual rules.
-    Suggest {
-        #[arg(long, default_value = "nix")]
-        format: SuggestFormat,
-
-        #[arg(long, default_value_t = 0.5)]
-        min_confidence: f64,
-
-        #[command(flatten)]
-        paths: CommonPaths,
-    },
-    /// Reset recorded profile(s) by package key, age, or all.
-    Reset {
-        /// Specific `pkg_key` to delete.
-        pkg_key: Option<String>,
-
-        /// Delete profiles not updated within the last N days.
-        #[arg(long)]
-        stale_days: Option<u64>,
-
-        /// Delete all profiles and build samples.
-        #[arg(long)]
-        all: bool,
-
-        /// Path to SQLite state database.
-        #[arg(long)]
-        state_db: Option<PathBuf>,
-    },
-    /// Export scrubbed empirical profiles and rolling-window samples as a shareable JSON bundle.
-    Export {
-        /// Write bundle JSON to this file instead of stdout.
-        #[arg(short = 'o', long = "output")]
-        output: Option<PathBuf>,
-
-        /// Glob filter(s) on `pkg_key` (e.g. `python3-*`, `*+cuda`). May be repeated.
-        #[arg(long = "pkg")]
-        pkg: Vec<String>,
-
-        /// Path to SQLite state database.
-        #[arg(long)]
-        state_db: Option<PathBuf>,
-    },
-    /// Import a shared `nix-pacer-profile-bundle/v1` JSON file (or `-` for stdin).
-    Import {
-        /// Path to profile bundle JSON file (or `-` for stdin).
-        path: PathBuf,
-
-        /// Conflict strategy: `merge` (default), `prefer-local`, or `replace`.
-        #[arg(long, default_value = "merge")]
-        strategy: ImportStrategy,
-
-        /// Allow importing a bundle produced on a different CPU architecture or OS.
-        #[arg(long)]
-        allow_cross_arch: bool,
-
-        /// Validate and preview import counts without modifying SQLite.
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Path to SQLite state database.
-        #[arg(long)]
-        state_db: Option<PathBuf>,
-    },
-}
-
-#[derive(Debug, Args)]
-pub struct TraceArgs {
-    /// Run ID to export (defaults to the most recent run when omitted).
-    pub run_id: Option<i64>,
-
-    /// Explicitly select the most recent run.
-    #[arg(long, conflicts_with = "run_id")]
-    pub latest: bool,
-
-    /// Write Chrome Trace / Perfetto JSON to this file instead of stdout.
-    #[arg(short = 'o', long = "output")]
-    pub output: Option<PathBuf>,
-
-    /// Path to SQLite state database.
-    #[arg(long)]
-    pub state_db: Option<PathBuf>,
-}
-
-#[derive(Debug, Args)]
-pub struct StatusArgs {
-    #[arg(long)]
-    pub state_db: Option<PathBuf>,
-
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct DoctorArgs {
-    #[command(flatten)]
-    pub paths: CommonPaths,
-
-    /// Treat Tier 2 recommended checks (cgroups, delegation, PSI, build UIDs) as hard failures.
-    #[arg(long)]
-    pub strict: bool,
-
-    #[arg(long)]
-    pub json: bool,
+    pub fn policy_overrides(&self) -> PolicyOverrides {
+        PolicyOverrides {
+            config_path: self.policy.clone(),
+            cores: self.parsed_cores(),
+            solo_cores: self.parsed_solo_cores(),
+            max_jobs: self.max_jobs,
+            ..Default::default()
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use clap::CommandFactory as _;
+    use clap::Parser as _;
 
     use super::*;
 
@@ -276,6 +125,7 @@ mod tests {
             ".#my-host",
             "--ui",
             "json",
+            "--check-cache",
             "--",
             "--impure",
             "--show-trace",
@@ -283,7 +133,8 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Plan(p) => {
-                assert_eq!(p.target.ui, UiMode::Json);
+                assert_eq!(p.target.ui_mode(), UiMode::Json);
+                assert!(p.check_cache);
                 assert_eq!(p.target.nix_args, vec!["--impure", "--show-trace"]);
             }
             _ => panic!("expected plan"),
@@ -309,8 +160,11 @@ mod tests {
         match cli.command {
             Commands::Switch(s) => {
                 assert_eq!(s.target_host.as_deref(), Some("user@remote-host"));
-                assert_eq!(s.build.target.cores, Some(CoreSpec::Percent(75.0)));
-                assert_eq!(s.build.target.solo_cores, Some(CoreSpec::Percent(100.0)));
+                assert_eq!(s.build.target.parsed_cores(), Some(CoreSpec::Percent(75.0)));
+                assert_eq!(
+                    s.build.target.parsed_solo_cores(),
+                    Some(CoreSpec::Percent(100.0))
+                );
                 assert_eq!(s.build.target.max_jobs, Some(4));
                 assert!(s.build.target.no_auto_profile);
                 assert_eq!(s.build.target.nix_args, vec!["--offline"]);
@@ -357,8 +211,9 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Plan(p) => {
-                assert_eq!(p.target.cores, Some(CoreSpec::Percent(50.0)));
-                assert_eq!(p.target.solo_cores, Some(CoreSpec::Percent(100.0)));
+                assert!(!p.check_cache);
+                assert_eq!(p.target.parsed_cores(), Some(CoreSpec::Percent(50.0)));
+                assert_eq!(p.target.parsed_solo_cores(), Some(CoreSpec::Percent(100.0)));
                 assert_eq!(p.target.max_jobs, Some(4));
                 assert!(p.target.no_auto_profile);
             }
@@ -430,7 +285,7 @@ mod tests {
                     },
             } => {
                 assert_eq!(path, PathBuf::from("fleet.json"));
-                assert_eq!(strategy, ImportStrategy::PreferLocal);
+                assert_eq!(ImportStrategy::from(strategy), ImportStrategy::PreferLocal);
                 assert!(allow_cross_arch);
                 assert!(dry_run);
             }
@@ -438,5 +293,159 @@ mod tests {
         }
 
         assert_eq!(Cli::command().get_version(), Some(NIX_PACER_VERSION));
+    }
+
+    #[test]
+    fn clap_parses_v04_subcommands_and_validators() {
+        let logs = Cli::try_parse_from([
+            "nix-pacer",
+            "logs",
+            "chromium",
+            "--run",
+            "7",
+            "--tail",
+            "120",
+            "--state-db",
+            "/tmp/state.db",
+        ])
+        .unwrap();
+        match logs.command {
+            Commands::Logs(l) => {
+                assert_eq!(l.target.as_deref(), Some("chromium"));
+                assert_eq!(l.run_id, Some(7));
+                assert!(!l.latest);
+                assert!(!l.all);
+                assert_eq!(l.tail, Some(120));
+                assert_eq!(l.state_db, Some(PathBuf::from("/tmp/state.db")));
+            }
+            _ => panic!("expected logs"),
+        }
+        assert!(Cli::try_parse_from(["nix-pacer", "logs", "--run", "1", "--latest"]).is_err());
+        assert!(Cli::try_parse_from(["nix-pacer", "logs", "--latest", "--all"]).is_err());
+
+        let watch = Cli::try_parse_from([
+            "nix-pacer",
+            "watch",
+            "--wait",
+            "--interval-ms",
+            "500",
+            "--ui",
+            "plain",
+        ])
+        .unwrap();
+        match watch.command {
+            Commands::Watch(w) => {
+                assert!(w.wait);
+                assert_eq!(w.interval_ms, 500);
+                assert_eq!(w.ui_mode(), UiMode::Plain);
+            }
+            _ => panic!("expected watch"),
+        }
+        assert!(Cli::try_parse_from(["nix-pacer", "watch", "--interval-ms", "0"]).is_err());
+
+        let run_diff = Cli::try_parse_from([
+            "nix-pacer",
+            "run",
+            "diff",
+            "10",
+            "12",
+            "--top",
+            "5",
+            "--json",
+        ])
+        .unwrap();
+        match run_diff.command {
+            Commands::Run {
+                command: RunCommands::Diff(d),
+            } => {
+                assert_eq!(d.run_a, 10);
+                assert_eq!(d.run_b, Some(12));
+                assert!(!d.latest);
+                assert_eq!(d.top, 5);
+                assert!(d.json);
+            }
+            _ => panic!("expected run diff"),
+        }
+        assert!(Cli::try_parse_from(["nix-pacer", "run", "diff", "10", "12", "--latest"]).is_err());
+
+        let replay = Cli::try_parse_from([
+            "nix-pacer",
+            "replay",
+            "9",
+            "--cores",
+            "16",
+            "--solo-cores",
+            "100%",
+            "-j",
+            "4",
+            "--mem-gib",
+            "64.5",
+            "--json",
+        ])
+        .unwrap();
+        match replay.command {
+            Commands::Replay(r) => {
+                assert_eq!(r.run_id, Some(9));
+                assert_eq!(r.parsed_cores(), Some(CoreSpec::Absolute(16)));
+                assert_eq!(r.parsed_solo_cores(), Some(CoreSpec::Percent(100.0)));
+                assert_eq!(r.max_jobs, Some(4));
+                assert_eq!(r.mem_gib, Some(64.5));
+                assert!(r.json);
+                let overrides = r.policy_overrides();
+                assert_eq!(overrides.cores, Some(CoreSpec::Absolute(16)));
+                assert_eq!(overrides.solo_cores, Some(CoreSpec::Percent(100.0)));
+                assert_eq!(overrides.max_jobs, Some(4));
+            }
+            _ => panic!("expected replay"),
+        }
+        assert!(Cli::try_parse_from(["nix-pacer", "replay", "9", "--latest"]).is_err());
+        assert!(Cli::try_parse_from(["nix-pacer", "replay", "--cores", "0"]).is_err());
+        assert!(Cli::try_parse_from(["nix-pacer", "replay", "--cores", "101%"]).is_err());
+        assert!(Cli::try_parse_from(["nix-pacer", "replay", "--mem-gib", "0"]).is_err());
+        assert!(Cli::try_parse_from(["nix-pacer", "replay", "--mem-gib", "-2"]).is_err());
+
+        let rebuild = Cli::try_parse_from(["nix-pacer", "profile", "rebuild", "firefox"]).unwrap();
+        match rebuild.command {
+            Commands::Profile {
+                command: ProfileCommands::Rebuild { pkg_key, state_db },
+            } => {
+                assert_eq!(pkg_key.as_deref(), Some("firefox"));
+                assert_eq!(state_db, None);
+            }
+            _ => panic!("expected profile rebuild"),
+        }
+
+        let seed = Cli::try_parse_from([
+            "nix-pacer",
+            "profile",
+            "seed",
+            "a.json",
+            "b.json",
+            "--dry-run",
+            "--policy",
+            "/etc/nix-pacer/policy.json",
+        ])
+        .unwrap();
+        match seed.command {
+            Commands::Profile {
+                command:
+                    ProfileCommands::Seed {
+                        paths,
+                        dry_run,
+                        common,
+                    },
+            } => {
+                assert_eq!(
+                    paths,
+                    vec![PathBuf::from("a.json"), PathBuf::from("b.json")]
+                );
+                assert!(dry_run);
+                assert_eq!(
+                    common.policy,
+                    Some(PathBuf::from("/etc/nix-pacer/policy.json"))
+                );
+            }
+            _ => panic!("expected profile seed"),
+        }
     }
 }

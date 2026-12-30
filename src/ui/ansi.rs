@@ -413,6 +413,7 @@ mod tests {
             drain_target: DrainTarget::Exclusive(DrvPath::from(
                 "/nix/store/0123456789abcdef0123456789abcdef-firefox-unwrapped-135.0.drv",
             )),
+            defer_reason: None,
             effective_ram_bytes: 48 * GIB,
             admit_budget_bytes: 32 * GIB,
             mem_avail_bytes: 95 * GIB,
@@ -425,6 +426,10 @@ mod tests {
             psi_io_full10: 5.0,
             cores_used: 16,
             core_budget: 28,
+            base_core_budget: 28,
+            cpu_contention_trim: 0,
+            non_build_busy_cores: None,
+            user_psi_cpu_some10: None,
             active_builds: vec![ActiveBuildSummary {
                 drv_path: DrvPath::from(
                     "/nix/store/0123456789abcdef0123456789abcdef-python3-torch-2.6.drv",
@@ -436,11 +441,13 @@ mod tests {
                 cores: 16,
                 phase: Some("buildPhase".into()),
                 elapsed_sec: 142.0,
+                remaining_sec: None,
                 live_commit_bytes: 18 * GIB,
                 predicted_peak_bytes: 24 * GIB,
                 attempt: 1,
             }],
             elapsed_sec: 210.0,
+            timestamp_unix: 0,
         }
     }
 
@@ -593,6 +600,7 @@ mod tests {
                 cores: 8,
                 phase: Some("buildPhase".into()),
                 elapsed_sec: 65.0,
+                remaining_sec: None,
                 live_commit_bytes: 10 * GIB,
                 predicted_peak_bytes: 16 * GIB,
                 attempt: 1,

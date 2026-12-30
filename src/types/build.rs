@@ -251,6 +251,14 @@ pub struct FailureReport {
     pub log_path: Option<PathBuf>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PhaseProgressProfile {
+    #[serde(default)]
+    pub phase_durations_sec: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub total_profiled_sec: f64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActiveBuild {
     pub drv_path: DrvPath,
@@ -270,6 +278,12 @@ pub struct ActiveBuild {
     pub ram_commit_bytes: u64,
     #[serde(default)]
     pub est_wall_sec: f64,
+    #[serde(default)]
+    pub slack_sec: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_profile: Option<PhaseProgressProfile>,
+    #[serde(default)]
+    pub phase_started_elapsed_sec: f64,
     pub started_unix: i64,
     pub elapsed_sec: f64,
     pub current_phase: Option<String>,
@@ -292,6 +306,14 @@ impl ActiveBuild {
     /// latches `in_safe_tail = true`, custom post-fixup hooks (e.g. `postPatchMkspecs`) preserve
     /// it, and entering an explicit compute/check phase resets it to `false`.
     pub fn update_phase(&mut self, phase: Option<String>) {
+        if self.current_phase != phase {
+            self.phase_started_elapsed_sec =
+                if self.elapsed_sec.is_finite() && self.elapsed_sec >= 0.0 {
+                    self.elapsed_sec
+                } else {
+                    0.0
+                };
+        }
         if phase.is_none() {
             self.in_safe_tail = false;
         } else if is_safe_tail_phase(phase.as_deref()) {
@@ -624,6 +646,9 @@ mod tests {
             live_commit_bytes: 2 * GIB,
             ram_commit_bytes: 2 * GIB,
             est_wall_sec: 100.0,
+            slack_sec: 0.0,
+            phase_profile: None,
+            phase_started_elapsed_sec: 0.0,
             started_unix: 1_700_000_000,
             elapsed_sec: 40.0,
             current_phase: Some("buildPhase".into()),
@@ -717,5 +742,55 @@ mod tests {
             FailureClass::StorePathMissing.to_string(),
             "store_path_missing"
         );
+    }
+
+    #[test]
+    fn active_build_update_phase_tracks_phase_started_elapsed_sec_and_serde_defaults() {
+        let mut build = ActiveBuild {
+            drv_path: DrvPath::from("/nix/store/0123456789abcdef0123456789abcdef-pkg-1.0.drv"),
+            pkg_key: PkgKey::from("pkg"),
+            mode: ScheduleMode::Parallel,
+            mode_source: ModeSource::Default,
+            accelerator: Accelerator::None,
+            quiet_host: false,
+            force_solo: false,
+            is_mem_heavy: false,
+            is_lightweight: false,
+            assigned_cores: 4,
+            effective_core_footprint: 4,
+            predicted_peak_bytes: 2 * GIB,
+            live_commit_bytes: GIB,
+            ram_commit_bytes: GIB,
+            est_wall_sec: 60.0,
+            slack_sec: 12.5,
+            phase_profile: Some(PhaseProgressProfile {
+                phase_durations_sec: BTreeMap::from([
+                    ("configurePhase".to_owned(), 10.0),
+                    ("buildPhase".to_owned(), 50.0),
+                ]),
+                total_profiled_sec: 60.0,
+            }),
+            phase_started_elapsed_sec: 0.0,
+            started_unix: 1_700_000_000,
+            elapsed_sec: 15.0,
+            current_phase: Some("configurePhase".into()),
+            in_safe_tail: false,
+            attempt: 1,
+            concurrent_jobs_max: 1,
+            pressure_band_at_start: PressureBand::Green,
+            preempting: false,
+        };
+
+        // Re-sending the same phase preserves `phase_started_elapsed_sec`.
+        build.update_phase(Some("configurePhase".into()));
+        assert_eq!(build.phase_started_elapsed_sec, 0.0);
+
+        // Transitioning to a new phase latches `self.elapsed_sec`.
+        build.update_phase(Some("buildPhase".into()));
+        assert_eq!(build.phase_started_elapsed_sec, 15.0);
+
+        let json = serde_json::to_string(&build).unwrap();
+        let roundtrip: ActiveBuild = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, build);
     }
 }

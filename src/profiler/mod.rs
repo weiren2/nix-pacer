@@ -1,7 +1,10 @@
 pub mod advisor;
 pub mod aggregator;
 pub mod bundle;
+pub mod cache_miss;
 pub mod identity;
+pub mod replay;
+pub mod run_diff;
 pub mod trace;
 
 pub use advisor::{

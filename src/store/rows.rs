@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use rusqlite::{Row, Statement, params};
 
-use crate::store::db::StoreError;
+use crate::store::db::{FailedSampleRecord, StoreError};
 use crate::types::{
     Accelerator, ActivateAction, AttributionSource, BuildSample, DrvPath, DrvStateRecord,
     DrvStateStatus, FailureClass, ModeSource, OomAttributionSource, PkgKey, PkgProfile,
@@ -531,6 +531,59 @@ impl RawPkgProfileRow {
                 self.builds_since_mode_change,
             )?,
             updated_at: self.updated_at,
+        })
+    }
+}
+
+pub(super) struct RawFailedSampleRow {
+    run_id: Option<i64>,
+    pkg_key: String,
+    drv_path: String,
+    retry_count: i64,
+    assigned_cores: i64,
+    failure_class: Option<String>,
+    failed_phase: Option<String>,
+    exit_code: i32,
+    oom_attribution_source: String,
+    log_path: Option<String>,
+    finished_at: i64,
+}
+
+impl RawFailedSampleRow {
+    pub(super) fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            run_id: row.get(0)?,
+            pkg_key: row.get(1)?,
+            drv_path: row.get(2)?,
+            retry_count: row.get(3)?,
+            assigned_cores: row.get(4)?,
+            failure_class: row.get(5)?,
+            failed_phase: row.get(6)?,
+            exit_code: row.get(7)?,
+            oom_attribution_source: row.get(8)?,
+            log_path: row.get(9)?,
+            finished_at: row.get(10)?,
+        })
+    }
+
+    pub(super) fn into_record(self) -> Result<FailedSampleRecord, StoreError> {
+        let retry_count: u8 = try_int("retry_count", self.retry_count)?;
+        Ok(FailedSampleRecord {
+            run_id: self.run_id,
+            pkg_key: PkgKey(self.pkg_key),
+            drv_path: DrvPath(self.drv_path),
+            attempt: retry_count.saturating_add(1),
+            assigned_cores: try_int("assigned_cores", self.assigned_cores)?,
+            failure_class: self
+                .failure_class
+                .as_deref()
+                .map(FailureClass::from_str)
+                .transpose()?,
+            failed_phase: self.failed_phase,
+            exit_code: self.exit_code,
+            oom_source: OomAttributionSource::from_str(&self.oom_attribution_source)?,
+            log_path: self.log_path,
+            finished_at: self.finished_at,
         })
     }
 }

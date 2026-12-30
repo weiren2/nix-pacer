@@ -109,7 +109,7 @@ pub(crate) async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
         .map(|n| n.pkg_key.as_str().to_owned())
         .collect();
 
-    if target.ui == UiMode::Json {
+    if target.ui_mode() == UiMode::Json {
         let nodes = ordered
             .iter()
             .map(|n| {

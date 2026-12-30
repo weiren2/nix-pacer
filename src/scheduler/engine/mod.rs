@@ -386,18 +386,22 @@ impl RunState {
             compute_effective_cores(&active_vec, &self.admission, self.caps.host_threads);
         let active_builds = active_vec
             .into_iter()
-            .map(|a| ActiveBuildSummary {
-                drv_path: a.drv_path,
-                pkg_key: a.pkg_key,
-                mode: a.mode,
-                accelerator: a.accelerator,
-                is_mem_heavy: a.is_mem_heavy,
-                cores: a.assigned_cores,
-                phase: a.current_phase,
-                elapsed_sec: a.elapsed_sec,
-                live_commit_bytes: a.live_commit_bytes,
-                predicted_peak_bytes: a.predicted_peak_bytes,
-                attempt: a.attempt,
+            .map(|a| {
+                let remaining_sec = Some(a.estimate_remaining_sec());
+                ActiveBuildSummary {
+                    drv_path: a.drv_path,
+                    pkg_key: a.pkg_key,
+                    mode: a.mode,
+                    accelerator: a.accelerator,
+                    is_mem_heavy: a.is_mem_heavy,
+                    cores: a.assigned_cores,
+                    phase: a.current_phase,
+                    elapsed_sec: a.elapsed_sec,
+                    remaining_sec,
+                    live_commit_bytes: a.live_commit_bytes,
+                    predicted_peak_bytes: a.predicted_peak_bytes,
+                    attempt: a.attempt,
+                }
             })
             .collect();
 
@@ -410,6 +414,7 @@ impl RunState {
             pending: stats.pending,
             pressure_band: self.admission.band(),
             drain_target: self.drain.target().clone(),
+            defer_reason: None,
             effective_ram_bytes: headroom.effective_ram_bytes,
             admit_budget_bytes: headroom.admit_budget_bytes,
             mem_avail_bytes: self.snapshot.mem.mem_available_bytes,
@@ -426,8 +431,13 @@ impl RunState {
                 .map_or(self.snapshot.psi_io.full_avg10, |p| p.full_avg10),
             cores_used,
             core_budget,
+            base_core_budget: core_budget,
+            cpu_contention_trim: 0,
+            non_build_busy_cores: self.snapshot.non_build_busy_cores,
+            user_psi_cpu_some10: self.snapshot.user_psi_cpu.as_ref().map(|p| p.some_avg10),
             active_builds,
             elapsed_sec,
+            timestamp_unix: self.now_unix(elapsed_sec),
         }
     }
 }

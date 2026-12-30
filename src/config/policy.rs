@@ -44,6 +44,8 @@ pub struct PolicyConfig {
     pub quiet_gate: QuietGateConfig,
     pub retry: RetryConfig,
     pub rules: Vec<PolicyRule>,
+    #[serde(default)]
+    pub seed_profiles: Vec<PathBuf>,
 }
 
 impl Default for PolicyConfig {
@@ -54,6 +56,7 @@ impl Default for PolicyConfig {
             quiet_gate: QuietGateConfig::default(),
             retry: RetryConfig::default(),
             rules: Vec::new(),
+            seed_profiles: Vec::new(),
         }
     }
 }
@@ -309,6 +312,13 @@ impl PolicyConfig {
         self.validate_quiet_gate()?;
         for (index, rule) in self.rules.iter().enumerate() {
             validate_rule(index, rule)?;
+        }
+        for (index, path) in self.seed_profiles.iter().enumerate() {
+            if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+                return Err(ConfigError::Validation(format!(
+                    "seedProfiles[{index}] must not be empty"
+                )));
+            }
         }
         Ok(())
     }
@@ -708,5 +718,30 @@ mod tests {
                 .unwrap();
         assert!(mixed_budget.validate_for_host(32).is_err());
         assert!(mixed_budget.validate_for_host(16).is_ok());
+    }
+
+    #[test]
+    fn seed_profiles_deserializes_and_rejects_empty_paths() {
+        let cfg = PolicyConfig::from_json_str(
+            r#"{"seedProfiles":["/etc/nix-pacer/seed-1.json","/nix/store/abc-seed.json"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.seed_profiles,
+            vec![
+                PathBuf::from("/etc/nix-pacer/seed-1.json"),
+                PathBuf::from("/nix/store/abc-seed.json"),
+            ]
+        );
+
+        for bad in [r#"{"seedProfiles":[""]}"#, r#"{"seedProfiles":["   "]}"#] {
+            assert!(
+                matches!(
+                    PolicyConfig::from_json_str(bad),
+                    Err(ConfigError::Validation(_))
+                ),
+                "expected validation error for {bad}"
+            );
+        }
     }
 }

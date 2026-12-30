@@ -148,7 +148,7 @@ pub(crate) async fn cmd_execute(
     sched_cfg.preprobed_capabilities = Some(startup_caps);
     sched_cfg.extra_args = extra_args.clone();
 
-    let ui = create_ui(target.ui);
+    let ui = create_ui(target.ui_mode());
     let mut engine = SchedulerEngine::new(sched_cfg, backend.clone(), probe, store, ui);
     let result = engine
         .run(&top_drv, &dry_run, metas, cancel.clone())
@@ -160,7 +160,7 @@ pub(crate) async fn cmd_execute(
         );
     }
 
-    if target.ui != UiMode::Json {
+    if target.ui_mode() != UiMode::Json {
         eprint!("{}", format_run_summary(&result, dry_run.to_fetch.len()));
     } else if matches!(
         result.outcome,
