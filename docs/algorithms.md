@@ -247,7 +247,7 @@ This gives an unprofiled prerequisite half the machine on Run 1 while still allo
 
 ### Stateless Batch Core Allocation (`plan_ready_batch`)
 
-`AdmissionController::plan_next_launches` evaluates solo-gated (`Exclusive` and idle-host top `force_solo`) builds first, then dispatches fast-lane (`Fetch`, `Lightweight`) builds, and then passes eligible ready compute builds to the pure stateless `sizer::plan_ready_batch` function. Keeping `plan_ready_batch` stateless guarantees deterministic decisions with zero timer drift or hidden wait-state deadlocks.
+`AdmissionController::plan_next_launches` evaluates solo-gated (`Exclusive` and idle-host top `force_solo`) builds first, then dispatches fast-lane (`Fetch`, `Lightweight`) builds, and then passes eligible ready compute builds to the pure stateless `sizer::plan_ready_batch` function. Shared helpers in `src/scheduler/dispatch_common.rs` (`collect_ready_dispatch_candidates`, `update_drain_barrier_for`, `compute_effective_cores`, `build_active_build_record`) keep candidate preparation (including demoting profile-disqualified `[lightweight]` nodes and re-sorting), drain-barrier updates, and live active core accounting consistent across live scheduling (`dispatch.rs`), dry-run planning (`cli/plan.rs`), and offline replay (`profiler/replay.rs`). Keeping `plan_ready_batch` stateless guarantees deterministic decisions with zero timer drift or hidden wait-state deadlocks.
 
 #### Strict Solo Bottleneck
 
@@ -261,7 +261,7 @@ When zero compute builds are active and only one compute build is ready (or the 
 
 **Why refine remaining wall time by phase?** A package with a 30-second `configurePhase` followed by a 20-minute `buildPhase` looks identical early on to a 20-minute `configurePhase` + 30-second `buildPhase` build if only total elapsed time is tracked—and once a slow build finishes `buildPhase` and enters `installPhase`, an unphased linear estimate still assumes compile work remains. Averaging historical phase durations from `build_samples` (`PhaseProgressProfile`) and scaling only non-serial phases to the launch core count $c$ tracks real progress across Nix phases while keeping conservative anti-optimism floors.
 
-At run start (and after succeeded phased completions), `build_phase_progress_profiles` averages positive durations $`\bar{d}_p`$ over the latest $W = 12$ succeeded, non-preempted, non-environmental-abort samples per `pkg_key`. When a build launches at $c$ cores with modeled wall estimate $`T(c) = \hat{d}_a`$, `scale_phase_profile` preserves strictly serial Nix phases $`\mathcal{P}_{\mathrm{serial}}`$ (`unpackPhase`, `patchPhase`, `updateAutotoolsGnuConfigScriptsPhase`, `configurePhase`, `fixupPhase`, `distPhase`, `stripPhase`, `pythonOutputDistPhase`) and scales remaining (compile/check/install) phases to match $`\hat{d}_a`$:
+At run start, `build_phase_progress_profiles` averages positive durations $`\bar{d}_p`$ over the latest $W = 12$ succeeded, non-preempted, non-environmental-abort samples per `pkg_key`; during execution, succeeded phased completions refresh only the completed `pkg_key`'s entry incrementally via `build_pkg_phase_progress_profile` (`list_non_preempted_samples_for_pkg`). When a build launches at $c$ cores with modeled wall estimate $`T(c) = \hat{d}_a`$, `scale_phase_profile` preserves strictly serial Nix phases $`\mathcal{P}_{\mathrm{serial}}`$ (`unpackPhase`, `patchPhase`, `updateAutotoolsGnuConfigScriptsPhase`, `configurePhase`, `fixupPhase`, `distPhase`, `stripPhase`, `pythonOutputDistPhase`) and scales remaining (compile/check/install) phases to match $`\hat{d}_a`$:
 
 ```math
 S_{\mathrm{serial}} = \sum_{p \in \mathcal{P}_{\mathrm{serial}}} \bar{d}_p, \qquad
@@ -789,7 +789,7 @@ On each $500\text{ms}$ system poll, `LinuxProbe` updates two synchronized 5-seco
 c_{\mathrm{non\_build\_busy}} = \max\!\Big(0,\; \mathrm{clamp}(r_{\text{host}}, 0, 1)\cdot T_{\text{online}} - \max(0, c_{\text{build\_busy}})\Big).
 ```
 
-To confirm real scheduling contention rather than harmless idle-core utilization, `CpuContentionController` computes spare non-build threads $`c_{\mathrm{spare}}`$ and excess busy cores $`c_{\mathrm{excess}}`$, alongside slice-isolated CPU PSI $`p_{\mathrm{corr}}`$ (`some.avg10` from `user.slice/cpu.pressure` $`p_{\mathrm{user}}`$, `system.slice/cpu.pressure` $`p_{\mathrm{sys}}`$ when `dedicated_build_slice` is true, and global `/proc/pressure/cpu` $`p_{\mathrm{global}}`$ strictly as fallback when slice PSI is absent or `nix-daemon` shares `system.slice`):
+To confirm real scheduling contention rather than harmless idle-core utilization, `CpuContentionController` computes spare non-build threads $`c_{\mathrm{spare}}`$ and excess busy cores $`c_{\mathrm{excess}}`$, alongside slice-isolated CPU PSI $`p_{\mathrm{corr}}`$ (`some.avg10` from `user.slice/cpu.pressure` `user_psi_cpu` $`p_{\mathrm{user}}`$, `system.slice/cpu.pressure` `system_psi_cpu` $`p_{\mathrm{sys}}`$ when `dedicated_build_slice` is true, and global `/proc/pressure/cpu` `psi_cpu` $`p_{\mathrm{global}}`$ strictly as fallback when slice PSI is absent or `nix-daemon` shares `system.slice`):
 
 ```math
 \begin{aligned}
@@ -856,4 +856,4 @@ B_{\mathrm{solo,pool}}(b) = \max\!\big(c_{\mathrm{floor,solo}}(b),\; B_{\mathrm{
 \end{aligned}
 ```
 
-The applied trim (`base_core_budget`, `cpu_contention_trim`) alongside live `non_build_busy_cores` and `user_psi_cpu_some10` are emitted in `UiSnapshot`, `live.json`, and `run_telemetry` for observability across live builds, `nix-pacer watch`, `nix-pacer trace`, and `nix-pacer run diff`.
+`dispatch_common::compute_effective_cores` sums active build footprints (`active_core_footprint()`, which is `0` for fast-lane builds and `min(1, effective_core_footprint)` in safe tail phases) as `cores_used` and reports the effective displayed `core_budget` as $`B_{\mathrm{solo,pool}}(b)`$ when a single active compute build intentionally exceeds $`B_{\mathrm{pool}}(b)`$ (and $`B_{\mathrm{pool}}(b)`$ otherwise). The applied trim (`base_core_budget`, `cpu_contention_trim`) alongside live `non_build_busy_cores`, `user_psi_cpu_some10`, `system_psi_cpu_some10`, `psi_cpu_some10`, and per-build `active_cores` are emitted in `UiSnapshot`, `live.json`, and `run_telemetry` for observability across live builds (`user PSI`, plus `sys PSI` under an isolated build slice or fallback host `cpu PSI`), `nix-pacer watch`, `nix-pacer trace`, and `nix-pacer run diff`.
