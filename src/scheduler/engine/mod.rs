@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
@@ -45,6 +45,7 @@ use self::dispatch::compute_effective_cores;
 use self::tracker::{RunningBuildTracker, virtual_unix, virtual_unix_ms};
 
 pub use self::tracker::{FailureLogMetadata, sanitize_filename_component, write_failure_log};
+pub use crate::types::RunDagSidecar;
 
 pub const DEFAULT_SYSTEM_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub const DEFAULT_CGROUP_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -105,15 +106,6 @@ impl SchedulerConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunDagSidecar {
-    pub run_id: i64,
-    pub flake_ref: String,
-    pub top_drv: DrvPath,
-    pub dry_run: DryRunPlan,
-    pub metas: BTreeMap<DrvPath, DrvMeta>,
-}
-
 #[derive(Serialize)]
 struct RunDagSidecarRef<'a> {
     run_id: i64,
@@ -130,6 +122,17 @@ pub struct PlannedDag {
     pub profiles: BTreeMap<PkgKey, PkgProfile>,
 }
 
+pub struct PlannedDagInput<'a> {
+    pub plan: &'a DryRunPlan,
+    pub metas: BTreeMap<DrvPath, DrvMeta>,
+    pub top_drv: &'a DrvPath,
+    pub policy: &'a PolicyConfig,
+    pub caps: &'a HostCapabilities,
+    pub profiles: BTreeMap<PkgKey, PkgProfile>,
+    pub store: Option<&'a Store>,
+    pub retry_failed: bool,
+}
+
 /// Shared planning pipeline used by both `nix-pacer plan` and `SchedulerEngine` so dry-run plans
 /// and live execution always share identical orthogonal classifications, host-relative
 /// memory-heaviness badges, core bounds, and critical-path ordering.
@@ -142,10 +145,6 @@ pub fn build_planned_dag(
     store: Option<&Store>,
     retry_failed: bool,
 ) -> Result<PlannedDag> {
-    policy
-        .validate_for_host(caps.host_threads.max(1))
-        .context("policy configuration is invalid for this host")?;
-    let matcher = PolicyMatcher::new(policy).context("failed to compile policy matcher")?;
     let profiles: BTreeMap<PkgKey, PkgProfile> = match store {
         Some(db) => db
             .list_all_pkg_profiles()
@@ -155,6 +154,35 @@ pub fn build_planned_dag(
             .collect(),
         None => BTreeMap::new(),
     };
+    build_planned_dag_with_profiles(PlannedDagInput {
+        plan,
+        metas,
+        top_drv,
+        policy,
+        caps,
+        profiles,
+        store,
+        retry_failed,
+    })
+}
+
+/// Planning pipeline variant accepting pre-merged `profiles` (for read-only in-memory policy
+/// seed profile loading in `nix-pacer plan`).
+pub fn build_planned_dag_with_profiles(input: PlannedDagInput<'_>) -> Result<PlannedDag> {
+    let PlannedDagInput {
+        plan,
+        metas,
+        top_drv,
+        policy,
+        caps,
+        profiles,
+        store,
+        retry_failed,
+    } = input;
+    policy
+        .validate_for_host(caps.host_threads.max(1))
+        .context("policy configuration is invalid for this host")?;
+    let matcher = PolicyMatcher::new(policy).context("failed to compile policy matcher")?;
 
     let mut specs = BTreeMap::new();
     for drv in &plan.to_build {
@@ -291,7 +319,8 @@ impl RunState {
             config.policy.budgets.clone(),
             init.caps.clone(),
             config.admission.clone(),
-        );
+        )
+        .with_online_threads(init.caps.effective_online_threads());
         let drain = DrainController::new(config.policy.quiet_gate.clone())
             .with_giant_wait_sec(config.giant_wait_sec);
         let shutting_down =
@@ -442,8 +471,9 @@ impl RunState {
         let stats = self.dag.stats();
         let active_vec: Vec<ActiveBuild> = self.dag.active_builds().into_iter().cloned().collect();
         let headroom = self.admission.compute_headroom(&self.snapshot, &active_vec);
+        let host_threads = self.caps.host_threads.max(1);
         let (cores_used, core_budget) =
-            compute_effective_cores(&active_vec, &self.admission, self.caps.host_threads);
+            compute_effective_cores(&active_vec, &self.admission, host_threads);
         let active_builds = active_vec
             .into_iter()
             .map(|a| {
@@ -491,8 +521,8 @@ impl RunState {
                 .map_or(self.snapshot.psi_io.full_avg10, |p| p.full_avg10),
             cores_used,
             core_budget,
-            base_core_budget: core_budget,
-            cpu_contention_trim: 0,
+            base_core_budget: self.admission.base_core_budget(host_threads),
+            cpu_contention_trim: self.admission.cpu_contention_trim(),
             non_build_busy_cores: self.snapshot.non_build_busy_cores,
             user_psi_cpu_some10: self.snapshot.user_psi_cpu.as_ref().map(|p| p.some_avg10),
             active_builds,

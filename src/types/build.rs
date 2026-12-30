@@ -52,6 +52,15 @@ pub struct DryRunPlan {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunDagSidecar {
+    pub run_id: i64,
+    pub flake_ref: String,
+    pub top_drv: DrvPath,
+    pub dry_run: DryRunPlan,
+    pub metas: BTreeMap<DrvPath, DrvMeta>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildRequest {
     pub drv_path: DrvPath,
     /// Exact required outputs for `drvPath^out,dev`; empty requests `^*`.

@@ -565,4 +565,16 @@ in
     find ${nixSources} -name '*.nix' -exec nixfmt --check {} +
     touch "$out"
   '';
+
+  packaging = pkgs.runCommand "nix-pacer-packaging-check" { } ''
+    test -s ${nixPacerPkg}/bin/nix-pacer
+    test -s ${nixPacerPkg}/share/bash-completion/completions/nix-pacer.bash
+    test -s ${nixPacerPkg}/share/zsh/site-functions/_nix-pacer
+    test -s ${nixPacerPkg}/share/fish/vendor_completions.d/nix-pacer.fish
+    test -s ${nixPacerPkg}/share/man/man1/nix-pacer.1.gz || test -s ${nixPacerPkg}/share/man/man1/nix-pacer.1
+    test -s ${nixPacerPkg}/share/man/man1/nix-pacer-plan.1.gz || test -s ${nixPacerPkg}/share/man/man1/nix-pacer-plan.1
+    test -s ${nixPacerPkg}/share/man/man1/nix-pacer-watch.1.gz || test -s ${nixPacerPkg}/share/man/man1/nix-pacer-watch.1
+    test -s ${nixPacerPkg}/share/man/man1/nix-pacer-profile-seed.1.gz || test -s ${nixPacerPkg}/share/man/man1/nix-pacer-profile-seed.1
+    touch "$out"
+  '';
 }

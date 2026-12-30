@@ -10,15 +10,18 @@ use crate::dag::graph::DagNode;
 use crate::nix::backend::RealNixBackend;
 use crate::nix::cli::parse_nix_passthrough_args;
 use crate::probe::default_probe;
+use crate::profiler::bundle::load_policy_seed_profiles_in_memory;
 use crate::profiler::cache_miss::{
     CacheMissSummary, attribute_cache_misses, format_cache_miss_summary_human,
     probe_leaf_cache_status,
 };
 use crate::profiler::replay::{SimulationInput, simulate_dag};
-use crate::scheduler::engine::build_planned_dag;
+use crate::scheduler::engine::{
+    PlannedDagInput, build_planned_dag, build_planned_dag_with_profiles,
+};
 use crate::store::Store;
 use crate::supervisor::signal::spawn_signal_listener;
-use crate::types::{BuildCancel, NixBackend, NodeState, PkgProfile, ScheduleMode};
+use crate::types::{BuildCancel, NixBackend, NodeState, PkgProfile, ScheduleMode, unix_now_secs};
 use crate::ui::{UiMode, collect_plan_badges, format_bytes, format_duration, truncate_chars};
 
 use super::args::PlanArgs;
@@ -71,7 +74,7 @@ pub(crate) async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
     let target = args.target;
     let extra_args = parse_nix_passthrough_args(&target.nix_args)?;
     let policy = PolicyConfig::load(&target.policy_overrides())?;
-    let (db_path, _) = resolve_db_and_state_dir(target.paths.state_db.as_deref());
+    let (db_path, state_dir) = resolve_db_and_state_dir(target.paths.state_db.as_deref());
     let store = Store::open_read_only(&db_path)?;
 
     let cancel = BuildCancel::new();
@@ -97,15 +100,38 @@ pub(crate) async fn cmd_plan(args: PlanArgs) -> Result<ExitCode> {
         &cancel
     );
     let metas = backend.load_derivations(&dry_run.to_build).await?;
-    let planned = build_planned_dag(
-        &dry_run,
-        metas,
-        &top_drv,
-        &policy,
-        &caps,
-        store.as_ref(),
-        target.retry_failed,
-    )?;
+    let planned = if policy.seed_profiles.is_empty() {
+        build_planned_dag(
+            &dry_run,
+            metas,
+            &top_drv,
+            &policy,
+            &caps,
+            store.as_ref(),
+            target.retry_failed,
+        )?
+    } else {
+        let (merged_profiles, warnings) = load_policy_seed_profiles_in_memory(
+            store.as_ref(),
+            &state_dir,
+            &policy.seed_profiles,
+            &caps,
+            unix_now_secs(),
+        )?;
+        for warning in &warnings {
+            eprintln!("nix-pacer: warning: {warning}");
+        }
+        build_planned_dag_with_profiles(PlannedDagInput {
+            plan: &dry_run,
+            metas,
+            top_drv: &top_drv,
+            policy: &policy,
+            caps: &caps,
+            profiles: merged_profiles,
+            store: store.as_ref(),
+            retry_failed: target.retry_failed,
+        })?
+    };
 
     let threads = caps.host_threads.max(1);
     let green_cores = policy.budgets.resolved_green_cores(threads);

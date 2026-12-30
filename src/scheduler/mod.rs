@@ -9,7 +9,7 @@ pub use classify::{
 };
 pub use engine::{
     CompletedBuildSummary, DEFAULT_TELEMETRY_SAMPLE_INTERVAL, FailureLogMetadata, PlannedDag,
-    SchedulerConfig, SchedulerEngine, SchedulerResult, build_planned_dag,
-    sanitize_filename_component, write_failure_log,
+    PlannedDagInput, SchedulerConfig, SchedulerEngine, SchedulerResult, build_planned_dag,
+    build_planned_dag_with_profiles, sanitize_filename_component, write_failure_log,
 };
 pub use retry::{RetryDecision, RetryDecisionInput, decide_retry};

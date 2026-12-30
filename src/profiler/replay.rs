@@ -37,14 +37,7 @@ const SIM_SAFE_TAIL_WINDOW_SEC: f64 = 5.0;
 const SIM_MAX_IDLE_WAIT_STEPS: usize = 600;
 const SIM_MAX_PREEMPTIONS_PER_DRV: u8 = 2;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunDagSidecar {
-    pub run_id: i64,
-    pub flake_ref: String,
-    pub top_drv: DrvPath,
-    pub dry_run: DryRunPlan,
-    pub metas: BTreeMap<DrvPath, DrvMeta>,
-}
+pub use crate::types::RunDagSidecar;
 
 pub fn load_run_dag_sidecar(state_dir: &Path, run_id: i64) -> Result<Option<RunDagSidecar>> {
     let path = run_dag_sidecar_path(state_dir, run_id);
@@ -533,7 +526,8 @@ pub fn simulate_dag(input: SimulationInput<'_>) -> Result<SimulationResult> {
         .filter(|v| v.is_finite() && *v > 0.0)
         .sum();
 
-    let mut admission = AdmissionController::new(input.policy.budgets.clone(), input.caps.clone());
+    let mut admission = AdmissionController::new(input.policy.budgets.clone(), input.caps.clone())
+        .with_online_threads(input.caps.effective_online_threads());
     let mut drain = DrainController::new(input.policy.quiet_gate.clone());
 
     let mem_total = if input.caps.mem_total_bytes > 0 {
@@ -613,6 +607,7 @@ pub fn simulate_dag(input: SimulationInput<'_>) -> Result<SimulationResult> {
             });
         }
 
+        dag.update_active_slacks();
         let active_vec: Vec<ActiveBuild> = dag.active_builds().into_iter().cloned().collect();
         if let Some(victim_drv) = admission.check_preemption(&active_vec, t)
             && preempt_counts.get(&victim_drv).copied().unwrap_or(0) < SIM_MAX_PREEMPTIONS_PER_DRV
@@ -924,10 +919,11 @@ fn sim_dispatch_step(mut args: SimDispatchArgs<'_>) -> Result<Option<DeferReason
     let active_vec: Vec<ActiveBuild> = args.dag.active_builds().into_iter().cloned().collect();
     sim_update_drain_barrier(&mut args, &active_vec);
 
+    let pool_cores = args.admission.core_budget(args.host_threads).max(1);
     let plan = {
         let ready_fetch_nodes = args.dag.ready_fetch_candidates();
         let ready_lw_nodes = args.dag.ready_lightweight_candidates();
-        let ready_compute_nodes = args.dag.ready_compute_candidates();
+        let ready_compute_nodes = args.dag.ready_compute_candidates_for(pool_cores);
         if ready_fetch_nodes.is_empty()
             && ready_lw_nodes.is_empty()
             && ready_compute_nodes.is_empty()
@@ -982,11 +978,10 @@ fn sim_dispatch_step(mut args: SimDispatchArgs<'_>) -> Result<Option<DeferReason
         }
 
         if demoted_any {
-            let green_pool = args.dag.green_budget();
-            let nominal_c = pool_min_parallel_cores(green_pool);
+            let nominal_c = pool_min_parallel_cores(pool_cores);
             ready_compute.sort_by(|a, b| {
                 let pa = a.sizer.effective_priority_sec(
-                    green_pool,
+                    pool_cores,
                     if a.sizer.mode.is_single_core() {
                         1
                     } else {
@@ -994,7 +989,7 @@ fn sim_dispatch_step(mut args: SimDispatchArgs<'_>) -> Result<Option<DeferReason
                     },
                 );
                 let pb = b.sizer.effective_priority_sec(
-                    green_pool,
+                    pool_cores,
                     if b.sizer.mode.is_single_core() {
                         1
                     } else {
@@ -1008,7 +1003,7 @@ fn sim_dispatch_step(mut args: SimDispatchArgs<'_>) -> Result<Option<DeferReason
 
         let unstarted_compute: Vec<SizerCandidate<'_>> = args
             .dag
-            .unstarted_compute_nodes()
+            .unstarted_compute_nodes_for(pool_cores)
             .into_iter()
             .map(|n| {
                 sim_sizer_candidate(n, args.profiles.get(&n.pkg_key), args.auto_apply_profiles)
@@ -1040,9 +1035,10 @@ fn sim_dispatch_step(mut args: SimDispatchArgs<'_>) -> Result<Option<DeferReason
 }
 
 fn sim_update_drain_barrier(args: &mut SimDispatchArgs<'_>, active_vec: &[ActiveBuild]) {
+    let core_budget = args.admission.core_budget(args.host_threads);
     let ready_exclusives: Vec<DrvPath> = args
         .dag
-        .ready_compute_candidates()
+        .ready_compute_candidates_for(core_budget)
         .into_iter()
         .filter(|n| n.mode.is_exclusive())
         .map(|n| n.drv_path.clone())
@@ -1064,10 +1060,9 @@ fn sim_update_drain_barrier(args: &mut SimDispatchArgs<'_>, active_vec: &[Active
     }
 
     let headroom = args.admission.compute_headroom(args.snapshot, active_vec);
-    let core_budget = args.admission.core_budget(args.host_threads);
     let top_compute = args
         .dag
-        .ready_compute_candidates()
+        .ready_compute_candidates_for(core_budget)
         .into_iter()
         .next()
         .map(|n| {
@@ -1801,5 +1796,144 @@ mod tests {
         let scenario = reconstruct_replay_scenario(&store, Some(dir.path()), Some(run_id)).unwrap();
         assert_eq!(scenario.fidelity, ReplayFidelity::StoreDrvParsed);
         assert!(scenario.metas[&top_drv].input_drvs.contains_key(&dep_drv));
+    }
+
+    #[test]
+    fn simulate_dag_respects_online_threads_under_cpuset_contention() {
+        // Cpuset-isolated 16-core daemon (`host_threads = 16`, `base_green = 15`) on a
+        // 32-thread host (`online_threads = 32` -> 17 spare non-build threads).
+        // `non_build_busy_cores = 12.0` fits inside the 17 spare threads, so `.with_online_threads(32)`
+        // prevents false contention trimming and preserves the full 15c green budget!
+        // Gate `a` and `b` behind a 3s serial build so the 2.5s contention engage dwell fires
+        // before `a` and `b` dispatch.
+        let gate = drv("gate");
+        let a = drv("a");
+        let b = drv("b");
+        let top = drv("top");
+        let dry_run = DryRunPlan {
+            to_build: vec![gate.clone(), a.clone(), b.clone(), top.clone()],
+            to_fetch: Vec::new(),
+            required_outputs: BTreeMap::new(),
+        };
+        let mut gate_meta = meta("gate", vec![]);
+        gate_meta
+            .env
+            .insert("enableParallelBuilding".to_owned(), "0".to_owned());
+        let mut top_meta = meta("top", vec![a.clone(), b.clone()]);
+        top_meta
+            .env
+            .insert("enableParallelBuilding".to_owned(), "0".to_owned());
+        let metas = BTreeMap::from([
+            (gate.clone(), gate_meta),
+            (a.clone(), meta("a", vec![gate.clone()])),
+            (b.clone(), meta("b", vec![gate])),
+            (top.clone(), top_meta),
+        ]);
+        let overrides = BTreeMap::from([
+            (
+                drv("gate"),
+                SampleReplayModel {
+                    timing: BuildTiming {
+                        serial_sec: 3.0,
+                        parallel_work_sec: 0.0,
+                        max_useful_cores: Some(1),
+                    },
+                    assigned_cores: 1,
+                    peak_mem_bytes: Some(GIB),
+                    is_oversubscriber: false,
+                    recorded_mode: ScheduleMode::Serial,
+                },
+            ),
+            (
+                a.clone(),
+                SampleReplayModel {
+                    timing: BuildTiming {
+                        serial_sec: 1.0,
+                        parallel_work_sec: 120.0,
+                        max_useful_cores: None,
+                    },
+                    assigned_cores: 8,
+                    peak_mem_bytes: Some(GIB),
+                    is_oversubscriber: false,
+                    recorded_mode: ScheduleMode::Parallel,
+                },
+            ),
+            (
+                b.clone(),
+                SampleReplayModel {
+                    timing: BuildTiming {
+                        serial_sec: 1.0,
+                        parallel_work_sec: 120.0,
+                        max_useful_cores: None,
+                    },
+                    assigned_cores: 8,
+                    peak_mem_bytes: Some(GIB),
+                    is_oversubscriber: false,
+                    recorded_mode: ScheduleMode::Parallel,
+                },
+            ),
+            (
+                top.clone(),
+                SampleReplayModel {
+                    timing: BuildTiming {
+                        serial_sec: 1.0,
+                        parallel_work_sec: 0.0,
+                        max_useful_cores: Some(1),
+                    },
+                    assigned_cores: 1,
+                    peak_mem_bytes: Some(GIB),
+                    is_oversubscriber: false,
+                    recorded_mode: ScheduleMode::Serial,
+                },
+            ),
+        ]);
+
+        let mut cpuset_caps = caps(16, 64);
+        cpuset_caps.online_threads = 32;
+        cpuset_caps.dedicated_build_slice = true;
+
+        let mut busy_snap = build_idle_snapshot(&cpuset_caps, 64 * GIB, None);
+        busy_snap.non_build_busy_cores = Some(12.0);
+        busy_snap.user_psi_cpu = Some(PsiMetric {
+            some_avg10: 4.0,
+            ..Default::default()
+        });
+        busy_snap.system_psi_cpu = Some(PsiMetric {
+            some_avg10: 0.2,
+            ..Default::default()
+        });
+
+        let sim = simulate_dag(SimulationInput {
+            top_drv: &top,
+            dry_run: &dry_run,
+            metas: &metas,
+            policy: &PolicyConfig::default(),
+            caps: &cpuset_caps,
+            profiles: &BTreeMap::new(),
+            sample_overrides: &overrides,
+            base_snapshot: Some(&busy_snap),
+        })
+        .unwrap();
+        assert_eq!(sim.realized_nodes, 4);
+        assert_eq!(sim.peak_cores_used, 15);
+
+        // With `online_threads = 16` (no spare cpuset threads), the same 12c non-build load
+        // trims the green pool after 2.5s dwell and increases makespan compared to cpuset 32T.
+        let mut unisolated_caps = cpuset_caps;
+        unisolated_caps.online_threads = 16;
+        let sim_trimmed = simulate_dag(SimulationInput {
+            top_drv: &top,
+            dry_run: &dry_run,
+            metas: &metas,
+            policy: &PolicyConfig::default(),
+            caps: &unisolated_caps,
+            profiles: &BTreeMap::new(),
+            sample_overrides: &overrides,
+            base_snapshot: Some(&busy_snap),
+        })
+        .unwrap();
+        assert_eq!(sim_trimmed.realized_nodes, 4);
+        assert!(sim_trimmed.peak_cores_used < 15);
+        assert!(sim_trimmed.makespan_sec > sim.makespan_sec);
     }
 }

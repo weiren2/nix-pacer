@@ -5,12 +5,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 use tokio::time::Instant as TokioInstant;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::resolve_db_and_state_dir;
 use crate::store::{Store, live_state_path};
+use crate::supervisor::live::LiveStateFile;
 use crate::supervisor::lock::{LockInfo, LockProbe, RunLock};
 use crate::types::{RunOutcome, UiEvent, UiSink, UiSnapshot};
 use crate::ui::{UiMode, create_ui};
@@ -18,15 +18,6 @@ use crate::ui::{UiMode, create_ui};
 use super::args::WatchArgs;
 
 const ANSI_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LiveStateFile {
-    pub pid: u32,
-    pub run_id: Option<i64>,
-    pub flake_ref: String,
-    pub started_unix: i64,
-    pub snapshot: UiSnapshot,
-}
 
 enum LiveReadOutcome {
     Ready(Box<LiveStateFile>),

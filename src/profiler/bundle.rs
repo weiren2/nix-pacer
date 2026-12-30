@@ -666,6 +666,174 @@ pub fn preview_policy_seed_profiles(
     )
 }
 
+enum SeedBundleLoad {
+    Loaded {
+        bundle: ProfileBundle,
+        content_hash: String,
+    },
+    AlreadySeeded,
+    Skipped,
+}
+
+fn load_validated_seed_bundle(
+    path: &Path,
+    state: &SeededState,
+    opts: &ImportOptions,
+    warnings: &mut Vec<String>,
+) -> SeedBundleLoad {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(err) => {
+            warnings.push(format!("seed profile {} skipped: {err}", path.display()));
+            return SeedBundleLoad::Skipped;
+        }
+    };
+    let content_hash = sha256_hex(&bytes);
+    if state
+        .seeded
+        .iter()
+        .any(|r| r.path == *path && r.content_hash == content_hash)
+    {
+        return SeedBundleLoad::AlreadySeeded;
+    }
+
+    let bundle: ProfileBundle = match serde_json::from_slice(&bytes) {
+        Ok(b) => b,
+        Err(err) => {
+            warnings.push(format!(
+                "seed profile {} skipped (invalid JSON): {err}",
+                path.display()
+            ));
+            return SeedBundleLoad::Skipped;
+        }
+    };
+    if let Err(err) = validate_bundle(&bundle, opts) {
+        warnings.push(format!("seed profile {} skipped: {err}", path.display()));
+        return SeedBundleLoad::Skipped;
+    }
+
+    SeedBundleLoad::Loaded {
+        bundle,
+        content_hash,
+    }
+}
+
+/// Loads existing profiles from `store` (if any) and merges any unseen `seed_profiles` bundles
+/// strictly in memory without mutating SQLite or `seeded.json`, returning `(profiles, warnings)`
+/// for read-only parity in `nix-pacer plan`.
+pub fn load_policy_seed_profiles_in_memory(
+    store: Option<&Store>,
+    state_dir: &Path,
+    seed_profiles: &[PathBuf],
+    caps: &HostCapabilities,
+    now_unix: i64,
+) -> Result<(BTreeMap<PkgKey, PkgProfile>, Vec<String>)> {
+    let mut profiles: BTreeMap<PkgKey, PkgProfile> = match store {
+        Some(db) => db
+            .list_all_pkg_profiles()
+            .context("failed to load package profiles")?
+            .into_iter()
+            .map(|p| (p.pkg_key.clone(), p))
+            .collect(),
+        None => BTreeMap::new(),
+    };
+    if seed_profiles.is_empty() {
+        return Ok((profiles, Vec::new()));
+    }
+
+    let mut warnings = Vec::new();
+    let state = if store.is_some() {
+        load_seeded_state(&seeded_state_path(state_dir), &mut warnings)
+    } else {
+        SeededState::default()
+    };
+    let mut seen_hashes: HashSet<String> = state
+        .seeded
+        .iter()
+        .map(|r| r.content_hash.clone())
+        .collect();
+    let opts = ImportOptions::for_current_host(
+        ImportStrategy::Merge,
+        false,
+        true,
+        caps.host_threads.max(1),
+        now_unix,
+    );
+    let mut in_memory_samples: BTreeMap<PkgKey, Vec<BuildSample>> = BTreeMap::new();
+
+    for path in seed_profiles {
+        let (bundle, content_hash) =
+            match load_validated_seed_bundle(path, &state, &opts, &mut warnings) {
+                SeedBundleLoad::Loaded {
+                    bundle,
+                    content_hash,
+                } => (bundle, content_hash),
+                SeedBundleLoad::AlreadySeeded | SeedBundleLoad::Skipped => continue,
+            };
+        if !seen_hashes.insert(content_hash) {
+            continue;
+        }
+
+        let grouped = group_bundle_by_pkg(&bundle);
+        for (pkg_key, incoming) in grouped {
+            if !in_memory_samples.contains_key(&pkg_key) {
+                let db_samples = match store {
+                    Some(db) => db.list_all_samples_for_pkg(&pkg_key)?,
+                    None => Vec::new(),
+                };
+                in_memory_samples.insert(pkg_key.clone(), db_samples);
+            }
+            let existing_samples = in_memory_samples
+                .get_mut(&pkg_key)
+                .expect("inserted sample buffer");
+            let existing_profile = profiles.get(&pkg_key).cloned();
+            let plan = plan_package_import(
+                ImportStrategy::Merge,
+                &incoming.samples,
+                existing_profile.as_ref(),
+                existing_samples,
+            );
+            existing_samples.extend(plan.samples_to_insert);
+
+            if plan.recompute_profile {
+                let mut eligible: Vec<(usize, &BuildSample)> = existing_samples
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.is_profile_eligible())
+                    .collect();
+                eligible.sort_by(|(idx_a, a), (idx_b, b)| {
+                    b.finished_at
+                        .cmp(&a.finished_at)
+                        .then_with(|| b.sample_id.is_none().cmp(&a.sample_id.is_none()))
+                        .then_with(|| b.sample_id.cmp(&a.sample_id))
+                        .then_with(|| idx_b.cmp(idx_a))
+                });
+                let window: Vec<BuildSample> = eligible
+                    .into_iter()
+                    .take(ROLLING_WINDOW)
+                    .map(|(_, s)| s.clone())
+                    .collect();
+
+                if !window.is_empty() {
+                    let prev = existing_profile.as_ref().or(incoming.profile);
+                    let updated = aggregate_profile(
+                        &pkg_key,
+                        &window,
+                        prev,
+                        opts.host_threads,
+                        opts.now_unix,
+                    );
+                    profiles.insert(pkg_key, updated);
+                } else if let Some(profile) = incoming.profile {
+                    profiles.insert(pkg_key, profile.clone());
+                }
+            }
+        }
+    }
+
+    Ok((profiles, warnings))
+}
+
 fn run_policy_seed_profiles(
     mut target: SeedTarget<'_>,
     state_dir: &Path,
@@ -700,44 +868,21 @@ fn run_policy_seed_profiles(
     );
 
     for path in seed_profiles {
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
-            Err(err) => {
-                summary
-                    .warnings
-                    .push(format!("seed profile {} skipped: {err}", path.display()));
-                summary.skipped_files += 1;
-                continue;
-            }
-        };
-        let content_hash = sha256_hex(&bytes);
-        if state
-            .seeded
-            .iter()
-            .any(|r| r.path == *path && r.content_hash == content_hash)
-        {
-            summary.already_seeded_files += 1;
-            continue;
-        }
-
-        let bundle: ProfileBundle = match serde_json::from_slice(&bytes) {
-            Ok(b) => b,
-            Err(err) => {
-                summary.warnings.push(format!(
-                    "seed profile {} skipped (invalid JSON): {err}",
-                    path.display()
-                ));
-                summary.skipped_files += 1;
-                continue;
-            }
-        };
-        if let Err(err) = validate_bundle(&bundle, &opts) {
-            summary
-                .warnings
-                .push(format!("seed profile {} skipped: {err}", path.display()));
-            summary.skipped_files += 1;
-            continue;
-        }
+        let (bundle, content_hash) =
+            match load_validated_seed_bundle(path, &state, &opts, &mut summary.warnings) {
+                SeedBundleLoad::Loaded {
+                    bundle,
+                    content_hash,
+                } => (bundle, content_hash),
+                SeedBundleLoad::AlreadySeeded => {
+                    summary.already_seeded_files += 1;
+                    continue;
+                }
+                SeedBundleLoad::Skipped => {
+                    summary.skipped_files += 1;
+                    continue;
+                }
+            };
 
         if !seen_hashes.contains(&content_hash) {
             let import_res = match &mut target {
@@ -1521,5 +1666,66 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn load_policy_seed_profiles_in_memory_merges_without_mutating_db_or_seeded_state() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = Store::open_in_memory().unwrap();
+        let s16 = sample_for("seeded-pkg", 16, 12, 1100, "s16");
+        seed_pkg(&src, "seeded-pkg", &[s16], 1200);
+
+        let bundle = export_profile_bundle_for_target(
+            &src,
+            &[],
+            "0.4.0",
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+            1250,
+        )
+        .unwrap();
+        let bundle_path = dir.path().join("fleet.json");
+        std::fs::write(&bundle_path, serde_json::to_string(&bundle).unwrap()).unwrap();
+        let missing_path = dir.path().join("missing.json");
+
+        let state_dir = dir.path().join("readonly-state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let db_path = state_dir.join("state.db");
+        let caps = HostCapabilities {
+            host_threads: 16,
+            ..Default::default()
+        };
+        let paths = vec![missing_path.clone(), bundle_path.clone()];
+
+        // 1. No DB yet: loads bundle in memory and emits warning without creating DB or seeded.json.
+        let (mem_empty, warnings) =
+            load_policy_seed_profiles_in_memory(None, &state_dir, &paths, &caps, 2000).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(mem_empty.contains_key(&PkgKey::from("seeded-pkg")));
+        assert!(!db_path.exists());
+        assert!(!seeded_state_path(&state_dir).exists());
+
+        // 2. Existing DB with local 8c sample (and no seeded.json): merges 16c seed sample in
+        //    memory -> calibrated 2-sample profile, leaving DB untouched at 1 sample.
+        {
+            let rw = Store::open(&db_path).unwrap();
+            let s8 = sample_for("seeded-pkg", 8, 6, 1000, "s8");
+            seed_pkg(&rw, "seeded-pkg", &[s8], 1050);
+        }
+        let ro = Store::open_read_only(&db_path).unwrap().unwrap();
+        let (mem_merged, warnings2) =
+            load_policy_seed_profiles_in_memory(Some(&ro), &state_dir, &paths, &caps, 2100)
+                .unwrap();
+        assert_eq!(warnings2.len(), 1);
+        let merged_prof = mem_merged.get(&PkgKey::from("seeded-pkg")).unwrap();
+        assert_eq!(merged_prof.sample_count, 2);
+        assert!(merged_prof.is_calibrated);
+
+        let persisted = ro
+            .get_pkg_profile(&PkgKey::from("seeded-pkg"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.sample_count, 1);
+        assert!(!seeded_state_path(&state_dir).exists());
     }
 }

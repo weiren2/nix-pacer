@@ -22,7 +22,8 @@ pub use bundle::{
     RebuildSummary, SeedSummary, SeededBundleRecord, SeededState, apply_policy_seed_profiles,
     compile_pkg_glob, export_profile_bundle, export_profile_bundle_for_target,
     format_import_summary, format_seed_summary, import_profile_bundle,
-    preview_policy_seed_profiles, preview_profile_import, rebuild_pkg_profiles, validate_bundle,
+    load_policy_seed_profiles_in_memory, preview_policy_seed_profiles, preview_profile_import,
+    rebuild_pkg_profiles, validate_bundle,
 };
 pub use cache_miss::{
     CacheMissReason, CacheMissReasonCount, CacheMissRoot, CacheMissSummary, CacheProbeSummary,

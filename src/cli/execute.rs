@@ -14,6 +14,7 @@ use crate::nix::gcroot::{
     sweep_stale_gcroots,
 };
 use crate::probe::default_probe;
+use crate::profiler::bundle::{apply_policy_seed_profiles, format_seed_summary};
 use crate::scheduler::engine::{SchedulerConfig, SchedulerEngine, SchedulerResult};
 use crate::store::Store;
 use crate::supervisor::lock::RunLock;
@@ -81,6 +82,27 @@ pub(crate) async fn cmd_execute(
             "nix-pacer: marked {} stale running session(s) as crashed",
             maint.crashed_runs
         );
+    }
+    if !policy.seed_profiles.is_empty() {
+        match apply_policy_seed_profiles(
+            &mut store,
+            &state_dir,
+            &policy.seed_profiles,
+            &startup_caps,
+            unix_now_secs(),
+        ) {
+            Ok(seed_summary) => {
+                for warning in &seed_summary.warnings {
+                    eprintln!("nix-pacer: warning: {warning}");
+                }
+                if seed_summary.newly_seeded_files > 0 {
+                    eprint!("nix-pacer: {}", format_seed_summary(&seed_summary));
+                }
+            }
+            Err(err) => {
+                eprintln!("nix-pacer: warning: failed to apply policy seed profiles: {err}");
+            }
+        }
     }
 
     // Keep `signal_handle` alive through eval, prefetch, build, and activation so SIGINT/SIGTERM
